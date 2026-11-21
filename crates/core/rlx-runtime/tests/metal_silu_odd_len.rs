@@ -20,6 +20,7 @@ use rlx_runtime::{Device, Session};
 
 #[test]
 fn silu_matches_cpu_for_every_tail_length() {
+    let _gpu = common::serialize_gpu();
     if skip_unless_available(Device::Metal, "metal_silu_odd_len") {
         return;
     }

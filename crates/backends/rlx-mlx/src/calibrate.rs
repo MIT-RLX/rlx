@@ -53,6 +53,21 @@ pub struct Calibration {
     pub reduce_gbps: f64,
 }
 
+/// Rounds each throughput probe is timed for; the fastest counts. One round
+/// can land on a GPU busy with other work (parallel tests, a model warming
+/// up) and read a small fraction of the peak — 0.5 GB/s copy bandwidth on an
+/// M4 Pro — which then sticks in the cache.
+const ROUNDS: usize = 5;
+
+/// The smallest of [`ROUNDS`] runs of `f`, in ns.
+fn best_ns(mut f: impl FnMut() -> Result<f64, MlxError>) -> Result<f64, MlxError> {
+    let mut best = f64::INFINITY;
+    for _ in 0..ROUNDS {
+        best = best.min(f()?);
+    }
+    Ok(best)
+}
+
 fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -114,14 +129,16 @@ impl Calibration {
 
             // Timed loop: chain N matmuls in one trace, eval all.
             const N_ITER: usize = 50;
-            let t0 = Tick::now();
-            let mut outs: Vec<Array> = Vec::with_capacity(N_ITER);
-            for _ in 0..N_ITER {
-                outs.push(ops::matmul(&lhs, &rhs)?);
-            }
-            let refs: Vec<&Array> = outs.iter().collect();
-            eval(&refs)?;
-            let total_ns = Tick::now().elapsed_ns(t0) as f64;
+            let total_ns = best_ns(|| {
+                let t0 = Tick::now();
+                let mut outs: Vec<Array> = Vec::with_capacity(N_ITER);
+                for _ in 0..N_ITER {
+                    outs.push(ops::matmul(&lhs, &rhs)?);
+                }
+                let refs: Vec<&Array> = outs.iter().collect();
+                eval(&refs)?;
+                Ok(Tick::now().elapsed_ns(t0) as f64)
+            })?;
             let total_s = total_ns / 1e9;
             let flops = 2.0 * m as f64 * k as f64 * n as f64 * N_ITER as f64;
             Ok(flops / total_s)
@@ -157,14 +174,16 @@ impl Calibration {
             let warm = ops::add(&a, &zero)?;
             eval(&[&warm])?;
             const N_ITER: usize = 20;
-            let t0 = Tick::now();
-            let mut outs = Vec::with_capacity(N_ITER);
-            for _ in 0..N_ITER {
-                outs.push(ops::add(&a, &zero)?);
-            }
-            let refs: Vec<&Array> = outs.iter().collect();
-            eval(&refs)?;
-            let total_ns = Tick::now().elapsed_ns(t0) as f64;
+            let total_ns = best_ns(|| {
+                let t0 = Tick::now();
+                let mut outs = Vec::with_capacity(N_ITER);
+                for _ in 0..N_ITER {
+                    outs.push(ops::add(&a, &zero)?);
+                }
+                let refs: Vec<&Array> = outs.iter().collect();
+                eval(&refs)?;
+                Ok(Tick::now().elapsed_ns(t0) as f64)
+            })?;
             // Per iteration: read N*4 bytes + write N*4 bytes.
             let bytes_per_iter = (N * 4 * 2) as f64;
             (bytes_per_iter * N_ITER as f64) / total_ns
@@ -188,14 +207,16 @@ impl Calibration {
             let warm = ops::attention(&q, &k, &v, scale, MlxMask::None, None)?;
             eval(&[&warm])?;
             const N_ITER: usize = 20;
-            let t0 = Tick::now();
-            let mut outs = Vec::with_capacity(N_ITER);
-            for _ in 0..N_ITER {
-                outs.push(ops::attention(&q, &k, &v, scale, MlxMask::None, None)?);
-            }
-            let refs: Vec<&Array> = outs.iter().collect();
-            eval(&refs)?;
-            let total_ns = Tick::now().elapsed_ns(t0) as f64;
+            let total_ns = best_ns(|| {
+                let t0 = Tick::now();
+                let mut outs = Vec::with_capacity(N_ITER);
+                for _ in 0..N_ITER {
+                    outs.push(ops::attention(&q, &k, &v, scale, MlxMask::None, None)?);
+                }
+                let refs: Vec<&Array> = outs.iter().collect();
+                eval(&refs)?;
+                Ok(Tick::now().elapsed_ns(t0) as f64)
+            })?;
             let total_s = total_ns / 1e9;
             // Q@K^T: 2*B*H*S*S*D, scores@V: 2*B*H*S*S*D (≈ ignoring softmax)
             let flops_per_iter = 4.0 * B as f64 * H as f64 * S as f64 * S as f64 * D as f64;
@@ -211,14 +232,16 @@ impl Calibration {
             let warm = ops::reduce(&a, MlxReduce::Sum, &[1], false)?;
             eval(&[&warm])?;
             const N_ITER: usize = 20;
-            let t0 = Tick::now();
-            let mut outs = Vec::with_capacity(N_ITER);
-            for _ in 0..N_ITER {
-                outs.push(ops::reduce(&a, MlxReduce::Sum, &[1], false)?);
-            }
-            let refs: Vec<&Array> = outs.iter().collect();
-            eval(&refs)?;
-            let total_ns = Tick::now().elapsed_ns(t0) as f64;
+            let total_ns = best_ns(|| {
+                let t0 = Tick::now();
+                let mut outs = Vec::with_capacity(N_ITER);
+                for _ in 0..N_ITER {
+                    outs.push(ops::reduce(&a, MlxReduce::Sum, &[1], false)?);
+                }
+                let refs: Vec<&Array> = outs.iter().collect();
+                eval(&refs)?;
+                Ok(Tick::now().elapsed_ns(t0) as f64)
+            })?;
             let bytes_per_iter = (M * N * 4) as f64;
             (bytes_per_iter * N_ITER as f64) / total_ns
         };

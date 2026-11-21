@@ -3059,10 +3059,10 @@ impl CudaExecutable {
                     out_off,
                 } => {
                     let kernel = topk_kernel(&self.ctx);
-                    let (grid, block) = dispatch_grid_1d(*outer, 256);
+                    // One block of 256 (`TOPK_BLOCK` in topk.cu) per row.
                     let cfg = LaunchConfig {
-                        grid_dim: (grid, 1, 1),
-                        block_dim: (block, 1, 1),
+                        grid_dim: ((*outer).max(1), 1, 1),
+                        block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     };
                     let mut launcher = stream.launch_builder(&kernel.function);

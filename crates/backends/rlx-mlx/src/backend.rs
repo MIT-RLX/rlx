@@ -652,6 +652,27 @@ impl MlxExecutable {
     /// each output's native dtype. Combines with `set_param_typed`
     /// for a true zero-widen path through the backend.
     pub fn run_typed(&mut self, inputs: &[(&str, &[u8], DType)]) -> Vec<(Vec<u8>, DType)> {
+        match self.run_typed_inner(inputs) {
+            Ok(o) => o,
+            // As `run_read_outputs`: a compiled kernel can fail only when its
+            // output is materialized (Metal's argument buffers exhausted by an
+            // over-fused region — a prime-length PocketFFT lowering). The
+            // readback used to swallow that and return empty bytes; disable
+            // compile and retry once in Lazy instead.
+            Err(e) if self.compile_disabled.is_none() => {
+                self.note_compile_disabled(e.to_string());
+                self.compiled = None;
+                self.run_typed_inner(inputs)
+                    .unwrap_or_else(|e| panic!("MLX run_typed failed: {e}"))
+            }
+            Err(e) => panic!("MLX run_typed failed: {e}"),
+        }
+    }
+
+    fn run_typed_inner(
+        &mut self,
+        inputs: &[(&str, &[u8], DType)],
+    ) -> Result<Vec<(Vec<u8>, DType)>, MlxError> {
         let _guard = crate::sync::runtime_guard();
         self.sync_pending_inner();
         self.maybe_disable_compile_for_graph_size();
@@ -721,13 +742,12 @@ impl MlxExecutable {
 
         self.inputs_typed.clear();
 
-        // Read back as native bytes.
+        // Read back as native bytes. A lazily failing kernel surfaces here.
         outs.iter()
             .enumerate()
             .map(|(i, a)| {
-                let bytes = a.to_bytes().unwrap_or_default();
                 let dt = *self.output_dtypes.get(i).unwrap_or(&DType::F32);
-                (bytes, dt)
+                Ok((a.to_bytes()?, dt))
             })
             .collect()
     }

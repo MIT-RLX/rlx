@@ -2282,6 +2282,11 @@ pub(crate) fn exec_concat(t: &Thunk, base: *mut u8) {
             let out = sl_mut(*dst, base, out_total);
             let mut cum: usize = 0;
             for (src_off, in_axis, in_numel) in inputs {
+                // an empty operand (a cache before its first row) adds nothing,
+                // and its arena offset is not a real slot: reading it overflowed
+                if *in_axis == 0 || *in_numel == 0 {
+                    continue;
+                }
                 let in_axis = *in_axis as usize;
                 let copy_per_row = in_axis * inner;
                 let dst_col_off = cum * inner;
@@ -2346,6 +2351,11 @@ pub(crate) fn exec_concat_f64(t: &Thunk, base: *mut u8) {
             let out = sl_mut_f64(*dst, base, out_total);
             let mut cum: usize = 0;
             for (src_off, in_axis, in_numel) in inputs {
+                // an empty operand (a cache before its first row) adds nothing,
+                // and its arena offset is not a real slot: reading it overflowed
+                if *in_axis == 0 || *in_numel == 0 {
+                    continue;
+                }
                 let in_axis = *in_axis as usize;
                 let copy_per_row = in_axis * inner;
                 let dst_col_off = cum * inner;
@@ -2388,6 +2398,9 @@ pub(crate) fn exec_concat_bytes(t: &Thunk, base: *mut u8) {
             let mut cum = 0usize;
             unsafe {
                 for (src_off, in_axis, in_numel) in inputs {
+                    if *in_axis == 0 || *in_numel == 0 {
+                        continue; // an empty operand adds nothing
+                    }
                     let in_axis = *in_axis as usize;
                     let inp = sl_typed::<$t>(*src_off, base, (*in_numel as usize).max(1));
                     $copy(
@@ -2433,6 +2446,9 @@ pub(crate) fn exec_concat_half(t: &Thunk, base: *mut u8) {
     let mut cum = 0usize;
     unsafe {
         for (src_off, in_axis, in_numel, kind) in inputs {
+            if *in_axis == 0 || *in_numel == 0 {
+                continue; // an empty operand adds nothing
+            }
             let in_axis = *in_axis as usize;
             let numel = (*in_numel as usize).max(1);
             let widened;

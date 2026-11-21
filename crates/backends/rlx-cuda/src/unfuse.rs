@@ -71,6 +71,10 @@ impl DecomposePolicy for CudaPolicy {
 }
 
 pub fn unfuse(graph: Graph) -> Graph {
+    use rlx_opt::pass::Pass as _;
+    // Asymmetric (MLA) attention to one head width first: the rank-4 attention
+    // promotion cannot reshape a V narrower or wider than Q / K.
+    let graph = rlx_opt::rlx_fusion::pad_attention_width::PadAttentionWidth.run(graph);
     let graph = expand_unsupported_fusions(graph);
     rlx_unfuse::unfuse(graph, &CudaPolicy)
 }

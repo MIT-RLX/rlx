@@ -25,6 +25,27 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- `rlx-tensor` MoE ops (`moe.rs`): `top_k`, `gather_elements`,
+  `grouped_matmul`, `dequant_matmul`, `dequant_grouped_matmul`,
+  `dequant_grouped_matmul_mlx` on `Tensor`, for graphs written with `rlx!`.
+- `QuantScheme::GgufQ2_0G64`: ggml's type-42 `Q2_0` (64-value blocks, 18
+  bytes) on CPU, Metal, wgpu, MLX and CoreML (the CUDA/ROCm kernels are
+  updated the same way but not run on hardware yet). Older 128-value files
+  under the same id are told apart by tensor span and read as `PQ2_0`.
+- Metal: fused NVFP4 GEMV (`nvfp4_mv_f32`) and routed MoE GEMVs
+  (`q8_0_mv_routed_f32`, `nvfp4_mv_routed_f32`, `q5k_mv_routed_f32`) that
+  read each row's expert index on the GPU (`RLX_METAL_ROUTED_MV_DISABLE=1`,
+  `RLX_METAL_NVFP4_MV_DISABLE=1` turn them off).
+- Metal: GGUF weights shared across the executables of one
+  `with_param_sharing_scope` through the shared weight buffer — Q8_0, NVFP4,
+  MXFP4 (dense and expert banks) and Q5_K banks; the Q8_0 GEMV / GEMM kernels
+  and the generic dequant take the weight buffer (`wbuf`). Schemes with
+  arena-only fused kernels stay in the arena. Off:
+  `RLX_METAL_SHARE_GGUF_DISABLE=1`.
+- MLX: packed `GgufBF16` and `MlxMxfp8` expert banks
+  (`DequantGroupedMatMulMlx`); CoreML: `DequantGroupedMatMulMlx` and
+  per-value grouped scales.
+
 - `RLX_WEBGL_PLAN_STATS=1`: each WebGL plan's cost at compile (the
   legalization stages' op histograms, steps, slots, planning time, index-table
   sizes, steps per IR op) — how the conv weight-gradient blow-up (Fixed, below) was
@@ -63,7 +84,41 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   `wasm_arch` alias: `core::arch::wasm32`, or `core::arch::wasm64` on wasm64,
   which needs nightly's `simd_wasm64`.
 
+### Changed
+
+- GGUF `NVFP4` (type 40) is now ggml's exact `block_nvfp4` (64 values / 36
+  bytes, four UE4M3 scales first, sub-block halves interleaved) and `MXFP4`
+  (type 39) ggml's halves nibble order, on every backend; the old layout pin in
+  `rlx-gguf` is gone. Decoders are checked against transcribed ggml code.
+
+- `Op::Conv` means one thing on every backend: `kernel_size[i]` / `stride[i]` /
+  `padding[i]` / `dilation[i]` apply to spatial axis `i`, whatever the input's
+  shape (`.rlxmodel` **opset 2**). rlx-cpu, Metal (thunks and MPSGraph), MLX,
+  CoreML and wgpu used to read a `[k, 1]` kernel over a one-row input
+  `[N, C, 1, W]` as a 1-D conv along W — the layout the ONNX importer once
+  emitted — so a genuine conv of that shape (an audio fingerprinter whose mel
+  axis had shrunk to one row: max error 3.1) was wrong there and right on
+  CUDA / ROCm / Vulkan. Graphs from before are migrated on load
+  (`rlx_ir::conv_layout::migrate_legacy_conv1d`): opset-1 `.rlxmodel` text,
+  bincode packages and `*.rlx` v1/v2 (now v3) have each such conv rewritten
+  to the plain `[1, k]` conv that computes what rlx-cpu computed for it, so
+  they now give that answer on every backend. `LIR_BIN_VERSION` is 3 (stale
+  AOT caches recompile). A `[1, k]` conv along W still takes the 1-D kernels
+  (CPU, Metal, wgpu `conv1d_tiled`) through an exact relabel. Tests:
+  `rlx-runtime/tests/conv_axis_semantics.rs` on every available device,
+  `rlx-ir/tests/rlxmodel_every_op.rs::opset_1_legacy_convs_are_migrated`.
+
 ### Fixed
+
+- `with_param_sharing_scope` is serialized process-wide: two models compiled
+  on different threads could map each other's weights, silently.
+- The unbound-param warning reported weights a sharing scope already held as
+  "never set — they read zeros" (`param_already_set` is now consulted).
+- MLX GGUF `DequantGroupedMatMul` copied every expert bank off the device per
+  call (`to_bytes`, sized 8 bytes per element); it reads the host bytes in place.
+- wgpu grouped `GgufBF16` returned zeros; Metal grouped MXFP8 read f32 scales
+  as bytes; CoreML grouped NVFP4 / K-quant scale shapes; new GPU scheme ids were
+  missing from the dequant kernels' super-block exclusion lists.
 
 - `rlx-cpu`: the thunk-level attention fusion (`FusedAttnBlock`, which fires
   when `batch · seq ≤ 64`) took one `has_bias` from the QKV projection for both
@@ -189,6 +244,23 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   external-data ones included.
 
 ### Performance
+
+- Metal, Inkling-2-Mini `UD-Q4_K_M` (16.6 GB, 128-expert MoE) decode:
+  ~3 s → 0.11 s per token on an M-series Mac — weights shared by the prefill
+  and decode executables (footprint 45 → 26 GB, second executable built in
+  2.5 s instead of 60 s), routed MoE GEMVs (no command-buffer flush per expert
+  matmul; zero per decode step), fused NVFP4 GEMV (1.19 → 0.76 s/token alone).
+- MLX GGUF expert matmuls on the same model's first 6 layers: 2.35 s → 0.24 s
+  per token.
+
+- `TopK` on CUDA / ROCm (shared `topk.cu`) and Vulkan: one 256-thread block /
+  workgroup per row, `k` passes of a block-wide argmax in (value desc, index
+  asc) order — the Metal and wgpu kernels' layout. The CUDA/HIP kernel ran one
+  thread per row and re-read every previous pick for each element; Vulkan
+  one invocation per row. 10 rows × 1.2 M scores, k = 10: CUDA 4.45 s → 19.5 ms,
+  Vulkan (NVIDIA) 1.59 s → 23 ms. Vulkan dispatches rows in 2-D, so more than
+  65535 rows work. `rlx-runtime/tests/topk_order_parity.rs` adds long rows
+  (5003, 300 001), few rows and 70 000 rows.
 
 - `rlx-wgpu`: attention over many query rows runs a tiled kernel
   (`attention_tiled.wgsl`): a 64-thread workgroup takes 64 rows of one

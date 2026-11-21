@@ -124,6 +124,9 @@ impl Harness {
         let cmd_buf = self.cmd_q.new_command_buffer();
         let enc = cmd_buf.new_compute_command_encoder();
         enc.set_buffer(0, Some(&arena), 0);
+        // Weights come from buffer 6 (GEMV) / 7 (GEMMs): the arena here.
+        enc.set_buffer(6, Some(&arena), 0);
+        enc.set_buffer(7, Some(&arena), 0);
         enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
         enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
         enc.set_bytes(3, 8, &dst_u as *const u64 as *const _);

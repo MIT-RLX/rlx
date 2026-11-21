@@ -962,8 +962,9 @@ pub fn variants(kind: OpKind) -> Vec<Op> {
             *scale_mode = ScaleMode::Fixed;
             true
         }
+        // Per-tensor scaling adds the max-magnitude operand.
         Op::RoundToFormat { scaling, .. } => {
-            *scaling = crate::number_format::FormatScaling::Block(32);
+            *scaling = crate::number_format::FormatScaling::PerTensor;
             true
         }
         Op::DequantMatMul { scheme } => {

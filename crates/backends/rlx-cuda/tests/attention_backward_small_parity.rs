@@ -73,7 +73,7 @@ fn attention_backward_matches_cpu_around_small_kernel_bounds() {
                 worst_rel = worst_rel.max((num / den).sqrt());
             }
             eprintln!("{mask:?} s{s} d{d}: worst relF = {worst_rel:.3e}");
-            if !(worst_rel < 1e-4) {
+            if worst_rel.is_nan() || worst_rel >= 1e-4 {
                 bad.push(format!("{mask:?} s{s} d{d}: {worst_rel:.3e}"));
             }
         }

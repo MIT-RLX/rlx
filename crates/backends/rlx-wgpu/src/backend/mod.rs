@@ -217,13 +217,15 @@ fn conv_im2col_col_elems(
     let c_out = out_shape.dim(1).unwrap_static() as u64;
     let h_in = in_shape.dim(2).unwrap_static() as u32;
     let w_in = in_shape.dim(3).unwrap_static() as u32;
+    // As the conv lowering: a `[1,k]` conv along W over a one-row input runs as
+    // `[k,1]` along H (same bytes).
     let one_d = h_in == 1
         && w_in > 1
-        && kernel_size[0] > 1
-        && kernel_size.get(1).copied().unwrap_or(1) == 1;
+        && kernel_size[0] == 1
+        && kernel_size.get(1).copied().unwrap_or(1) > 1;
     let (kh, kw, spatial) = if one_d {
         (
-            kernel_size[0] as u64,
+            kernel_size[1] as u64,
             1u64,
             out_shape.dim(3).unwrap_static() as u64,
         )

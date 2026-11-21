@@ -360,10 +360,22 @@ pub fn shard_rows_batched<T: Copy>(
 /// Collectives on a [`HirMut`] graph under a [`TpGroup`]. Each is the
 /// identity for [`TpGroup::single`], so a builder can call them
 /// unconditionally.
+///
+/// Collectives pair up across ranks **in the order they run**. Two that do
+/// not depend on each other may be scheduled in different orders on
+/// different ranks (their graphs differ, e.g. in how many rows a rank owns),
+/// and then each rank waits on the other's — a deadlock, not an error. Pack
+/// independent values into one collective (concatenate, reduce/gather, split)
+/// or make one depend on the other. Every rank must also reach every
+/// collective: a rank whose graph drops one (a dead branch, an early return)
+/// leaves the others waiting.
 pub trait HirTpExt {
     /// Sum `x` across the group (shape preserved) — finishes a row-parallel
     /// projection.
     fn tp_all_reduce(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId;
+    /// Elementwise max across the group (shape preserved) — the shared
+    /// softmax shift when ranks attend over different keys.
+    fn tp_all_reduce_max(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId;
     /// Concatenate each rank's `x` along axis 0 (extent × world).
     fn tp_all_gather(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId;
     /// Sum across the group, keep this rank's axis-0 slice (extent ÷ world).
@@ -410,6 +422,17 @@ impl HirTpExt for HirMut<'_> {
         let shape = self.shape(x).clone();
         let mut attrs = tp.group_id.to_le_bytes().to_vec();
         attrs.push(0); // ReduceKind::Sum
+        custom(self, ALL_REDUCE, attrs, x, shape)
+    }
+
+    fn tp_all_reduce_max(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId {
+        if tp.is_single() {
+            return x;
+        }
+        register();
+        let shape = self.shape(x).clone();
+        let mut attrs = tp.group_id.to_le_bytes().to_vec();
+        attrs.push(2); // ReduceKind::Max
         custom(self, ALL_REDUCE, attrs, x, shape)
     }
 

@@ -106,6 +106,6 @@ fn packed_gemv_achieved_bandwidth() {
         bench("Q8_0", n, rlx_gguf::GgmlType::Q8_0, QuantScheme::GgufQ8_0);
         // Ternary-Bonsai / Pestle-27B. `RLX_METAL_Q2_0_SCALAR=1` reverts the
         // inner loop to the byte-load version for an A/B on the same run.
-        bench("Q2_0", n, rlx_gguf::GgmlType::Q2_0, QuantScheme::GgufQ2_0);
+        bench("Q2_0", n, rlx_gguf::GgmlType::PQ2_0, QuantScheme::GgufQ2_0);
     }
 }

@@ -85,6 +85,13 @@ fn shared_cpu_weights_match_private_ones() {
                 c.set_param(name, data);
             }
         }
+        // A weight skipped because the scope already holds it is bound, not
+        // "never set" (that warned "they read zeros" on every later graph).
+        assert!(
+            c.check_bindings(&["ids"]).is_ok(),
+            "seq {seq}: {:?}",
+            c.check_bindings(&["ids"])
+        );
         shared.push((seq, c));
     }
     for (seq, c) in &mut shared {

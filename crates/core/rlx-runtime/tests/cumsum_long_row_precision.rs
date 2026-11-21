@@ -14,6 +14,8 @@
 use rlx_ir::{DType, Graph, Op, Shape};
 use rlx_runtime::{Device, Session, is_available};
 
+mod common;
+
 #[allow(clippy::vec_init_then_push)]
 fn devices() -> Vec<Device> {
     let mut v = vec![Device::Cpu];
@@ -35,6 +37,7 @@ fn devices() -> Vec<Device> {
 
 #[test]
 fn long_row_cumsum_matches_f64() {
+    let _gpu = common::serialize_gpu();
     let (rows, n) = (2usize, 81_600usize);
     let x: Vec<f32> = (0..rows * n)
         .map(|i| {

@@ -233,13 +233,14 @@ fn conv3d_networks_match_cpu() {
             .chain([(format!("decoder {d}^3"), decoder(d))]);
         for (label, case) in cases {
             let rel = check(&label, &case.run(Device::Cuda), &case.run(Device::Cpu));
-            if !(rel < 1e-4) {
+            if rel.is_nan() || rel >= 1e-4 {
                 failed.push(label);
             }
         }
     }
     for (label, case) in [("5^3 filter", wide_filter()), ("grouped 4^3", grouped())] {
-        if !(check(label, &case.run(Device::Cuda), &case.run(Device::Cpu)) < 1e-4) {
+        let rel = check(label, &case.run(Device::Cuda), &case.run(Device::Cpu));
+        if rel.is_nan() || rel >= 1e-4 {
             failed.push(label.to_string());
         }
     }
@@ -261,7 +262,7 @@ fn conv3d_networks_f16_match_cpu() {
                 CompileOptions::new().policy(PrecisionPolicy::AlwaysF16),
             );
             let rel = check(&format!("{label} f16"), &f16, &case.run(Device::Cpu));
-            if !(rel < 1e-2) {
+            if rel.is_nan() || rel >= 1e-2 {
                 failed.push(label);
             }
         }

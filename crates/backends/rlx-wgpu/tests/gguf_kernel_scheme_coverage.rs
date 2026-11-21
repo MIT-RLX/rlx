@@ -48,7 +48,9 @@ fn wgsl_branch_set_matches_kernel_supports_scheme() {
         !in_shader.is_empty(),
         "parsed no `{NEEDLE}Nu` branches — the shader or this parser changed shape"
     );
+    // The shared GGUF ids, plus wgpu's own packed-BF16 id (not a QuantScheme).
     let claimed: BTreeSet<u32> = (0u32..=64)
+        .chain([rlx_wgpu::gguf_host::BF16_SCHEME_ID])
         .filter(|id| rlx_wgpu::gguf_gpu::kernel_supports_scheme(*id))
         .collect();
 

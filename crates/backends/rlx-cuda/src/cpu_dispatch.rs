@@ -783,16 +783,8 @@ pub fn run_argmax(a: &mut [f32], outer: u32, inner: u32, io: u32, oo: u32) {
 }
 pub fn run_topk(a: &mut [f32], outer: u32, inner: u32, k: u32, io: u32, oo: u32) {
     unsafe {
-        launch_topk(
-            a.as_mut_ptr(),
-            outer,
-            inner,
-            k,
-            io,
-            oo,
-            grid_1d(outer),
-            BLOCK_X,
-        );
+        // One block of 256 (`TOPK_BLOCK` in topk.cu) per row.
+        launch_topk(a.as_mut_ptr(), outer, inner, k, io, oo, outer.max(1), 256);
     }
 }
 

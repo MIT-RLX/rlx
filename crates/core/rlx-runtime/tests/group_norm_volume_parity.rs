@@ -123,34 +123,40 @@ const LONG_SUM_TOL: f64 = 1e-4;
 
 #[test]
 fn cpu_rank5_layout() {
+    let _gpu = common::serialize_gpu();
     layout(Device::Cpu);
 }
 
 #[test]
 fn cpu_rank5_volume_precision() {
+    let _gpu = common::serialize_gpu();
     volume(Device::Cpu);
 }
 
 #[cfg(feature = "metal")]
 #[test]
 fn metal_rank5_layout() {
+    let _gpu = common::serialize_gpu();
     layout(Device::Metal);
 }
 
 #[cfg(feature = "metal")]
 #[test]
 fn metal_rank5_volume_precision() {
+    let _gpu = common::serialize_gpu();
     volume(Device::Metal);
 }
 
 #[cfg(feature = "gpu")]
 #[test]
 fn wgpu_rank5_layout() {
+    let _gpu = common::serialize_gpu();
     layout(Device::Gpu);
 }
 
 #[cfg(feature = "gpu")]
 #[test]
 fn wgpu_rank5_volume_precision() {
+    let _gpu = common::serialize_gpu();
     volume(Device::Gpu);
 }

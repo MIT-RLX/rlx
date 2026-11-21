@@ -18,7 +18,9 @@ use std::path::Path;
 pub const RLX_MAGIC: &[u8; 8] = b"RLXBAKE1";
 
 /// Current on-disk schema (v2 = graph + explicit weights table).
-pub const RLX_FORMAT_VERSION: u32 = 2;
+/// 3: graphs use opset 2 conv semantics (`rlx_ir::conv_layout`); v1/v2
+/// files are migrated on read.
+pub const RLX_FORMAT_VERSION: u32 = 3;
 
 /// Named tensor I/O metadata stored alongside the baked graph.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,7 +264,7 @@ pub fn to_bytes(file: &RlxFile) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode an [`RlxFile`] from the on-disk byte layout (v1 or v2).
+/// Decode an [`RlxFile`] from the on-disk byte layout (v1, v2 or v3).
 pub fn from_bytes(b: &[u8]) -> Result<RlxFile> {
     if b.len() < 12 {
         bail!("*.rlx too short ({} bytes)", b.len());
@@ -275,12 +277,13 @@ pub fn from_bytes(b: &[u8]) -> Result<RlxFile> {
     }
     let ver = u32::from_le_bytes(b[8..12].try_into().unwrap());
     let body = &b[12..];
-    match ver {
-        2 => bincode::deserialize(body).context("bincode deserialize RlxFile v2"),
+    let mut file: RlxFile = match ver {
+        3 => return bincode::deserialize(body).context("bincode deserialize RlxFile v3"),
+        2 => bincode::deserialize(body).context("bincode deserialize RlxFile v2")?,
         1 => {
             let v1: RlxFileV1 =
                 bincode::deserialize(body).context("bincode deserialize RlxFile v1")?;
-            Ok(RlxFile {
+            RlxFile {
                 meta: RlxMeta {
                     name: v1.meta.name,
                     inputs: v1.meta.inputs,
@@ -297,10 +300,14 @@ pub fn from_bytes(b: &[u8]) -> Result<RlxFile> {
                 },
                 graph: v1.graph,
                 weights: Vec::new(),
-            })
+            }
         }
         other => bail!("*.rlx schema version {other} unsupported (current {RLX_FORMAT_VERSION})"),
-    }
+    };
+    // v1/v2 predate opset 2: rewrite the legacy 1-D conv layout.
+    rlx_ir::conv_layout::migrate_legacy_conv1d(&mut file.graph)
+        .map_err(|e| anyhow::anyhow!("*.rlx v{ver} conv migration: {e}"))?;
+    Ok(file)
 }
 
 #[cfg(test)]

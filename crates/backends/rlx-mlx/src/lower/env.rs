@@ -1348,7 +1348,14 @@ pub fn lower_with_env_writeback(
                     }
                     (2, 4)
                         if (in_shape[2] == 1 || in_shape[3] == 1)
-                            && (kernel_size[0] == 1 || kernel_size[1] == 1) =>
+                            && (kernel_size[0] == 1 || kernel_size[1] == 1)
+                            // The kernel runs along the input's long axis (or is
+                            // 1x1). A `[k,1]` kernel over a one-row input convolves
+                            // the size-1 H axis — a plain 2-D conv, below. (The
+                            // legacy 1-D layout that once meant otherwise is
+                            // migrated on load; see `rlx_ir::conv_layout`.)
+                            && (kernel_size[0] == kernel_size[1]
+                                || (in_shape[2] == 1) == (kernel_size[0] == 1)) =>
                     {
                         // 1D conv expressed as 2D NCHW with a unit spatial axis.
                         // GUARD also requires a unit *kernel* dim: this fast path
@@ -1377,12 +1384,12 @@ pub fn lower_with_env_writeback(
                         // The kernel/stride/pad/dilation for the real (length) axis live
                         // at the conv-param index of the non-trivial kernel dimension —
                         // NOT the non-singleton *input* axis. rlx uses BOTH conventions:
-                        //   * ONNX-native 1D convs → `[N,C,1,L]` with kernel `[k,1]`,
-                        //     pad `[p,0]` at index 0 (VITS/TinyTTS text-enc & duration
-                        //     predictor: kernel-3 same-padded).
-                        //   * ONNX 2D-with-unit-H convs → `[N,C,1,L]` with kernel `[1,k]`,
-                        //     pad `[0,p]` at index 1 (EEGNet / U-Sleep / SeizureTransformer
-                        //     depthwise stages).
+                        //   * length in H: `[N,C,L,1]` with kernel `[k,1]`, params at
+                        //     index 0;
+                        //   * length in W: `[N,C,1,L]` with kernel `[1,k]`, params at
+                        //     index 1 (ONNX 1-D convs, EEGNet / U-Sleep depthwise
+                        //     stages). The legacy `[k,1]`-over-W form is migrated on
+                        //     load (`rlx_ir::conv_layout`) and never reaches here.
                         // Keying off the input singleton (old `in_shape[2]==1 ? 1 : 0`)
                         // read the wrong index for the first convention and silently
                         // dropped the length padding (11→9), crashing the next reshape.
@@ -2073,7 +2080,6 @@ pub fn lower_with_env_writeback(
                     ));
                 }
                 let x = lookup(&env, node.inputs[0])?;
-                let wq = lookup(&env, node.inputs[1])?;
                 let idx = lookup(&env, node.inputs[2])?;
                 let out_shape: Vec<usize> = node
                     .shape
@@ -2085,7 +2091,22 @@ pub fn lower_with_env_writeback(
                 let n = out_shape[out_shape.len() - 1];
                 let x_f32 = x.to_f32()?;
                 let k = x_f32.len() / m.max(1);
-                let w_bytes = wq.to_bytes()?;
+                // The bank is a weight: read its host bytes in place. Copying the
+                // device array out instead (`to_bytes`, sized 8 B per element)
+                // moved every bank whole on every call — 2.3 s per decoded
+                // token for six Inkling-2-Mini layers.
+                let host = match &graph.node(node.inputs[1]).op {
+                    rlx_ir::Op::Param { name } => params_typed.get(name.as_str()),
+                    _ => None,
+                };
+                let copied;
+                let w_bytes: &[u8] = match host {
+                    Some((b, _)) => b,
+                    None => {
+                        copied = lookup(&env, node.inputs[1])?.to_bytes()?;
+                        &copied
+                    }
+                };
                 let idx_f32 = idx.to_f32()?;
                 let block_elems = scheme.gguf_block_size() as usize;
                 let block_bytes = scheme.gguf_block_bytes() as usize;
@@ -2094,7 +2115,7 @@ pub fn lower_with_env_writeback(
                 let mut out_host = vec![0f32; m * n];
                 rlx_cpu::gguf_matmul::gguf_grouped_matmul_bt(
                     &x_f32,
-                    &w_bytes,
+                    w_bytes,
                     &idx_f32,
                     &mut out_host,
                     m,
@@ -4608,9 +4629,24 @@ pub fn lower_with_env_writeback(
                 let nh = *num_heads as i32;
                 let hd = *head_dim as i32;
                 let need_split = q_shape.len() == 3;
+                // Rank-4 tensors are BHSD or BSHD, told apart as the forward
+                // does (`attention_geom`). The backward kernel is BHSD: a BSHD
+                // tensor passed through as is attends across heads instead of
+                // positions (dQ off by 4x the gradient's scale).
+                let geom = rlx_ir::attention_geom(
+                    &graph.node(node.inputs[0]).shape,
+                    &graph.node(node.inputs[1]).shape,
+                    *num_heads,
+                    *head_dim,
+                );
+                let bshd_rank4 = q_shape.len() == 4 && !geom.bhsd;
                 let to_bhsd = |t: &Array, sh: &[i32]| -> Result<Array, MlxError> {
                     if sh.len() == 4 {
-                        return t.clone_handle();
+                        return if bshd_rank4 {
+                            ops::transpose(t, &[0, 2, 1, 3])
+                        } else {
+                            t.clone_handle()
+                        };
                     }
                     let b = sh[0];
                     let s = sh[1];
@@ -4666,6 +4702,9 @@ pub fn lower_with_env_writeback(
                     let s = q_shape[1];
                     let bsd = ops::transpose(&grad, &[0, 2, 1, 3])?;
                     ops::reshape(&bsd, &[b, s, nh * hd])?
+                } else if bshd_rank4 {
+                    let t = ops::transpose(&grad, &[0, 2, 1, 3])?;
+                    ops::contiguous(&t)?
                 } else {
                     grad
                 }

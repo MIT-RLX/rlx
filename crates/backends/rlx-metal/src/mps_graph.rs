@@ -2205,7 +2205,31 @@ unsafe fn mps_tensor_data_from_buffer(
         let cls = class!(MPSGraphTensorData);
         let alloc: *mut Object = msg_send![cls, alloc];
 
-        if offset == 0 {
+        if shape.contains(&0) {
+            // An empty tensor (a first decode step's zero-row cache): Metal
+            // returns nil for a zero-length no-copy view, and MPSGraph asserts
+            // on a nil buffer. Nothing is read, but MPS still checks the
+            // buffer against the shape with its zero axes counted as one.
+            let dev_ref: &crate::mtl::DeviceRef =
+                &crate::device::metal_device().expect("metal device").device;
+            let elem = if dtype == mps_dtype::Float16 || dtype == mps_dtype::BFloat16 {
+                2
+            } else {
+                4
+            };
+            let len = shape.iter().map(|&d| d.max(1)).product::<usize>() * elem;
+            let empty: *mut Object = msg_send![dev_ref,
+            newBufferWithLength: len.max(16) as u64
+            options: 0u64];
+            let td: *mut Object = msg_send![alloc,
+            initWithMTLBuffer: empty
+            shape: nsshape
+            dataType: dtype];
+            if !empty.is_null() {
+                let _: () = msg_send![empty, release];
+            }
+            td
+        } else if offset == 0 {
             let buf_ref: &crate::mtl::BufferRef = buf;
             msg_send![alloc,
             initWithMTLBuffer: buf_ref

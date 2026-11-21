@@ -5300,7 +5300,39 @@ macro_rules! sg_mv_encoder {
 // from llama.cpp's `mul_mv_q*_f32` (32-thread `simd_sum` reduction). NR0 = rows
 // per simdgroup; Q6_K/Q3_K reduce a whole 256-wide super-block row per simdgroup
 // so they emit one row each (NR0 = 1).
-sg_mv_encoder!(encode_q8_0_mv_f32_sg, q8_0_mv_f32_sg, 2, 4);
+sg_mv_encoder!(encode_q8_0_mv_f32_sg_arena, q8_0_mv_f32_sg, 2, 4);
+
+/// Simdgroup Q8_0 GEMV (`NSG = 2`, `NR0 = 4`) on the arena.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mv_f32_sg(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_q8_0_mv_f32_sg_wb(enc, k, buffer, buffer, x, w_q, dst, k_dim, n_dim)
+}
+
+/// [`encode_q8_0_mv_f32_sg`] reading the weight from `w_buffer`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mv_f32_sg_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_buffer(6, Some(w_buffer), 0);
+    encode_q8_0_mv_f32_sg_arena(enc, k, buffer, x, w_q, dst, k_dim, n_dim);
+}
 
 /// `fp8b128_mv_f32_sg`: the `sg_mv_encoder!` shape (NSG = 2, NR0 = 4) plus the
 /// format flag at buffer 6 (`e5`: E5M2 codes, else E4M3).
@@ -5422,8 +5454,26 @@ pub(crate) fn encode_q8_0_mm_f32_sg(
     k_dim: usize,
     n_dim: usize,
 ) {
+    encode_q8_0_mm_f32_sg_wb(enc, k, buffer, buffer, x, w_q, dst, m_dim, k_dim, n_dim)
+}
+
+/// [`encode_q8_0_mm_f32_sg`] reading the weight from `w_buffer`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mm_f32_sg_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
     enc.set_compute_pipeline_state(&k.q8_0_mm_f32_sg);
     enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
     let x_u = x as u64;
     enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
     let w_u = w_q as u64;
@@ -5461,8 +5511,29 @@ pub(crate) fn encode_qk_mm_f32_xs(
     k_dim: usize,
     n_dim: usize,
 ) {
+    encode_qk_mm_f32_xs_wb(
+        enc, pipeline, buffer, buffer, x, w_q, dst, m_dim, k_dim, n_dim,
+    )
+}
+
+/// [`encode_qk_mm_f32_xs`] binding `w_buffer` at index 7 — read by
+/// `q8_0_mm_f32_xs` (the K-quant xs kernels ignore it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_qk_mm_f32_xs_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
     let x_u = x as u64;
     enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
     let w_u = w_q as u64;
@@ -6420,8 +6491,133 @@ pub(crate) fn encode_q8_0_mv_f32(
     k_dim: usize,
     n_dim: usize,
 ) {
+    encode_q8_0_mv_f32_wb(enc, k, buffer, buffer, x, w_q, dst, k_dim, n_dim)
+}
+
+/// Whether [`encode_grouped_mv_routed`] covers `scheme` at width `k_dim`.
+pub(crate) fn grouped_mv_routed_ok(scheme: rlx_ir::quant::QuantScheme, k_dim: usize) -> bool {
+    if rlx_ir::env::flag("RLX_METAL_ROUTED_MV_DISABLE")
+        || rlx_ir::env::flag("RLX_METAL_GROUPED_GEMV_DISABLE")
+    {
+        return false;
+    }
+    match scheme {
+        rlx_ir::quant::QuantScheme::GgufQ8_0 => k_dim.is_multiple_of(32),
+        rlx_ir::quant::QuantScheme::GgufNVFP4 => {
+            k_dim.is_multiple_of(64) && !rlx_ir::env::flag("RLX_METAL_NVFP4_MV_DISABLE")
+        }
+        rlx_ir::quant::QuantScheme::GgufQ5K => k_dim.is_multiple_of(256),
+        _ => false,
+    }
+}
+
+/// MoE GEMV for `m` rows in one dispatch, row `r` against expert
+/// `expert_idx[r]` (f32, read on the GPU) of the bank at `w_q` in `w_buffer`.
+/// Unlike [`encode_dequant_grouped_matmul_gguf_per_row`] it needs no host read
+/// of the routing, so no flush of the command buffer before it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_grouped_mv_routed(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    input: usize,
+    w_q: usize,
+    expert_idx: usize,
+    dst: usize,
+    m: usize,
+    k_dim: usize,
+    n: usize,
+    num_experts: usize,
+    scheme: rlx_ir::quant::QuantScheme,
+) {
+    let pipeline = match scheme {
+        rlx_ir::quant::QuantScheme::GgufQ8_0 => &k.q8_0_mv_routed_f32,
+        rlx_ir::quant::QuantScheme::GgufNVFP4 => &k.nvfp4_mv_routed_f32,
+        rlx_ir::quant::QuantScheme::GgufQ5K => &k.q5k_mv_routed_f32,
+        _ => unreachable!("routed GEMV scheme guard"),
+    };
+    let slab = ((k_dim * n) / scheme.gguf_block_size() as usize
+        * scheme.gguf_block_bytes() as usize) as u64;
+    enc.set_compute_pipeline_state(pipeline);
+    enc.set_buffer(0, Some(buffer), 0);
+    for (i, v) in [input as u64, w_q as u64, dst as u64].iter().enumerate() {
+        enc.set_bytes(1 + i as u64, 8, v as *const u64 as *const _);
+    }
+    let (k_u, n_u, e_u) = (k_dim as u32, n as u32, num_experts as u32);
+    enc.set_bytes(4, 4, &k_u as *const u32 as *const _);
+    enc.set_bytes(5, 4, &n_u as *const u32 as *const _);
+    enc.set_buffer(6, Some(w_buffer), 0);
+    let idx_u = expert_idx as u64;
+    enc.set_bytes(7, 8, &idx_u as *const u64 as *const _);
+    enc.set_bytes(8, 8, &slab as *const u64 as *const _);
+    enc.set_bytes(9, 4, &e_u as *const u32 as *const _);
+    let grid = crate::mtl::MTLSize {
+        width: n as u64,
+        height: m as u64,
+        depth: 1,
+    };
+    let tg = crate::mtl::MTLSize {
+        width: 256.min(n) as u64,
+        height: 1,
+        depth: 1,
+    };
+    enc.dispatch_threads(grid, tg);
+}
+
+/// Fused NVFP4 GEMV (`k % 64 == 0`), weight from `w_buffer` (the arena or
+/// the shared weight buffer, `w_q` an offset into it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_nvfp4_mv_f32_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(&k.nvfp4_mv_f32);
+    enc.set_buffer(0, Some(buffer), 0);
+    for (i, v) in [x as u64, w_q as u64, dst as u64].iter().enumerate() {
+        enc.set_bytes(1 + i as u64, 8, v as *const u64 as *const _);
+    }
+    let (k_u, n_u) = (k_dim as u32, n_dim as u32);
+    enc.set_bytes(4, 4, &k_u as *const u32 as *const _);
+    enc.set_bytes(5, 4, &n_u as *const u32 as *const _);
+    enc.set_buffer(6, Some(w_buffer), 0);
+    let grid = crate::mtl::MTLSize {
+        width: n_dim as u64,
+        height: 1,
+        depth: 1,
+    };
+    let tg = crate::mtl::MTLSize {
+        width: 256.min(n_dim) as u64,
+        height: 1,
+        depth: 1,
+    };
+    enc.dispatch_threads(grid, tg);
+}
+
+/// [`encode_q8_0_mv_f32`] reading the weight from `w_buffer` (the shared
+/// weight buffer, `w_q` a raw offset into it) instead of the arena.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mv_f32_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
     enc.set_compute_pipeline_state(&k.q8_0_mv_f32);
     enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(6, Some(w_buffer), 0);
     let x_u = x as u64;
     enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
     let w_u = w_q as u64;
@@ -7087,6 +7283,11 @@ pub(crate) fn dequant_grouped_can_encode_per_row(
         rlx_ir::quant::QuantScheme::GgufQ6K => {
             k_dim.is_multiple_of(256) && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE")
         }
+        // Reads the packed blocks directly instead of dequantizing each
+        // routed expert to an f32 slab first. Off: RLX_METAL_NVFP4_MV_DISABLE.
+        rlx_ir::quant::QuantScheme::GgufNVFP4 => {
+            k_dim.is_multiple_of(64) && !rlx_ir::env::flag("RLX_METAL_NVFP4_MV_DISABLE")
+        }
         _ => false,
     }
 }
@@ -7100,6 +7301,7 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf_per_row(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
     buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
     input: usize,
     w_q: usize,
     expert_idx: usize,
@@ -7111,6 +7313,15 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf_per_row(
     scheme: rlx_ir::quant::QuantScheme,
 ) {
     debug_assert!(dequant_grouped_can_encode_per_row(scheme, k_dim));
+    // Only the Q8_0 / NVFP4 GEMVs read a weight outside the arena.
+    let w_external = !std::ptr::eq(w_buffer, buffer);
+    debug_assert!(
+        !w_external
+            || matches!(
+                scheme,
+                rlx_ir::quant::QuantScheme::GgufQ8_0 | rlx_ir::quant::QuantScheme::GgufNVFP4
+            )
+    );
     let block_elems = scheme.gguf_block_size() as usize;
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab_bytes = (k_dim * n) / block_elems * block_bytes;
@@ -7127,7 +7338,10 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf_per_row(
         let w_off = w_q + e * slab_bytes;
         match scheme {
             rlx_ir::quant::QuantScheme::GgufQ8_0 => {
-                encode_q8_0_mv_f32(enc, k, buffer, x_off, w_off, y_off, k_dim, n)
+                encode_q8_0_mv_f32_wb(enc, k, buffer, w_buffer, x_off, w_off, y_off, k_dim, n)
+            }
+            rlx_ir::quant::QuantScheme::GgufNVFP4 => {
+                encode_nvfp4_mv_f32_wb(enc, k, buffer, w_buffer, x_off, w_off, y_off, k_dim, n)
             }
             rlx_ir::quant::QuantScheme::GgufQ4_0 => {
                 encode_q4_0_mv_f32(enc, k, buffer, x_off, w_off, y_off, k_dim, n)
@@ -7150,6 +7364,7 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
     queue: &crate::mtl::CommandQueueRef,
     k: &crate::kernels::Kernels,
     buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
     scratch_off: usize,
     input: usize,
     w_q: usize,
@@ -7192,19 +7407,25 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
             c == 0 || c == 1
         });
         let fused_off = rlx_ir::env::flag("RLX_METAL_GROUPED_GEMV_DISABLE");
+        // A bank in the shared weight buffer: only the generic dequant and the
+        // Q8_0 GEMV bind it; the other fused kernels read the arena alone.
+        let w_external = !std::ptr::eq(w_buffer, buffer);
         let use_fused_q40_gemv = !fused_off
             && all_singleton
             && k_dim.is_multiple_of(32)
-            && matches!(
-                scheme,
-                rlx_ir::quant::QuantScheme::GgufQ4_0 | rlx_ir::quant::QuantScheme::GgufQ8_0
-            );
-        let use_fused_q4k_gemv = !fused_off
+            && match scheme {
+                rlx_ir::quant::QuantScheme::GgufQ8_0 => true,
+                rlx_ir::quant::QuantScheme::GgufQ4_0 => !w_external,
+                _ => false,
+            };
+        let use_fused_q4k_gemv = !w_external
+            && !fused_off
             && all_singleton
             && k_dim.is_multiple_of(256)
             && matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ4K)
             && !rlx_ir::env::flag("RLX_METAL_Q4K_FUSED_DISABLE");
-        let use_fused_qk_mm = !fused_off
+        let use_fused_qk_mm = !w_external
+            && !fused_off
             && k_dim.is_multiple_of(256)
             && match scheme {
                 rlx_ir::quant::QuantScheme::GgufQ4K => {
@@ -7238,9 +7459,9 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
                 let y_off = pack_out_off + offsets[e] * n * 4;
                 let w_off = w_q + e * slab_bytes;
                 match scheme {
-                    rlx_ir::quant::QuantScheme::GgufQ8_0 => {
-                        encode_q8_0_mv_f32(enc, k, buffer, x_off, w_off, y_off, k_dim, n)
-                    }
+                    rlx_ir::quant::QuantScheme::GgufQ8_0 => encode_q8_0_mv_f32_wb(
+                        enc, k, buffer, w_buffer, x_off, w_off, y_off, k_dim, n,
+                    ),
                     rlx_ir::quant::QuantScheme::GgufQ4_0 => {
                         encode_q4_0_mv_f32(enc, k, buffer, x_off, w_off, y_off, k_dim, n)
                     }
@@ -7294,7 +7515,7 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
                     enc,
                     k,
                     buffer,
-                    buffer,
+                    w_buffer,
                     w_q + e * slab_bytes,
                     dequant_off,
                     scheme,

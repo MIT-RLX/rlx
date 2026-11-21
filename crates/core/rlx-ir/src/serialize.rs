@@ -34,7 +34,8 @@ pub fn lir_from_json(s: &str) -> Result<LirModule, serde_json::Error> {
 /// so stale AOT caches fail with a clear error instead of a serde variant panic.
 const LIR_BIN_MAGIC: &[u8; 8] = b"RLXLIR01";
 /// Monotonic schema id for the bincode body (not the magic string).
-pub const LIR_BIN_VERSION: u32 = 2;
+/// 3: conv semantics of `rlxmodel` opset 2 (stale caches recompile).
+pub const LIR_BIN_VERSION: u32 = 3;
 
 /// Serialize a [`LirModule`] to compact binary (the AOT-cache format). Far
 /// smaller and much faster to load than JSON — the big baked constants (STFT

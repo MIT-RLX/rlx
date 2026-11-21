@@ -464,6 +464,7 @@ impl MetalExecutable {
             .filter(|n| {
                 matches!(n.shape.dtype(), rlx_ir::DType::F32 | rlx_ir::DType::F16)
                     || is_shareable_fp8_weight(&fused, n)
+                    || is_shareable_gguf_weight(&fused, n)
             })
             .map(|n| n.shape.num_elements().unwrap_or(0) * n.shape.dtype().size_bytes())
             .filter(|nb| *nb >= EXTERNAL_WEIGHT_MIN)
@@ -479,7 +480,7 @@ impl MetalExecutable {
             share_split_bytes >= share_split_min && !rlx_ir::env::flag("RLX_METAL_NO_WEIGHT_SPLIT");
         if verbose && share_split {
             eprintln!(
-                "[rlx-metal] share-driven weight split: {:.2} GB of large F32/F16 params",
+                "[rlx-metal] share-driven weight split: {:.2} GB of large shareable params",
                 share_split_bytes as f64 / 1e9
             );
         }
@@ -563,9 +564,15 @@ impl MetalExecutable {
                 // dequant. So an FP8 weight read only by FP8 `DequantMatMul`s
                 // can be shared across executables like an f32 one.
                 let fp8_weight = is_shareable_fp8_weight(&fused, node);
+                // GGUF blocks read only by GPU-dequant GGUF ops whose every path
+                // binds the weight buffer (generic dequant, Q8_0 GEMV): shared
+                // across executables like f32 weights, instead of one arena copy
+                // each (Inkling-2-Mini's prefill + decode: 16.6 GB twice).
+                let gguf_weight = is_shareable_gguf_weight(&fused, node);
                 let is_quant = matches!(dt, rlx_ir::DType::U8 | rlx_ir::DType::I8)
                     && !ext_quant
-                    && !fp8_weight;
+                    && !fp8_weight
+                    && !gguf_weight;
                 // The external weight buffer is only read back correctly by ops
                 // whose Metal thunk resolves the WEIGHT_BUF_TAG (matmul + gather,
                 // via `resolve_off`). Ops like `Rope` bind the activation arena
@@ -593,6 +600,7 @@ impl MetalExecutable {
                             matches!(c.op, Op::MatMul | Op::DotGeneral { .. } | Op::Gather { .. })
                                 || folded_t(c)
                                 || fp8_weight
+                                || gguf_weight
                                 || (ext_quant
                                     && match &c.op {
                                         Op::DequantMatMul { scheme } => {
@@ -1641,6 +1649,53 @@ fn sharing_weights() -> bool {
 /// Every Metal path such a matmul takes (the fused decode GEMV, dequant to
 /// scratch) binds the weight buffer, and requiring GPU dequant rules out the
 /// host fallback, which reads the activation arena.
+/// A GGUF-packed weight every reader of which is an f32 `DequantMatMul` /
+/// `DequantGroupedMatMul` taking it as the weight, in a scheme whose encoders
+/// all bind the weight buffer (generic dequant + MPS sgemm, the Q8_0 kernels),
+/// never the host kernel that reads the arena. `RLX_METAL_SHARE_GGUF_DISABLE=1`
+/// keeps every packed weight in the arena.
+fn is_shareable_gguf_weight(graph: &rlx_ir::Graph, param: &rlx_ir::Node) -> bool {
+    if !matches!(param.op, Op::Param { .. })
+        || crate::runtime_config().dequant_gpu_disable
+        || rlx_ir::env::flag("RLX_METAL_SHARE_GGUF_DISABLE")
+    {
+        return false;
+    }
+    let f32_io = |c: &rlx_ir::Node| {
+        c.shape.dtype() == rlx_ir::DType::F32
+            && graph.node(c.inputs[0]).shape.dtype() == rlx_ir::DType::F32
+    };
+    let mut readers = graph
+        .nodes()
+        .iter()
+        .filter(|c| c.inputs.contains(&param.id))
+        .peekable();
+    readers.peek().is_some()
+        && readers.all(|c| {
+            use rlx_ir::quant::QuantScheme as Q;
+            // Schemes whose every encoder path for the op binds the weight
+            // buffer: Q8_0's GEMVs / GEMMs and the generic dequant, which is
+            // all NVFP4 / MXFP4 (and Q5_K banks) ever take. A scheme with an
+            // arena-only fused kernel (Q4_K, Q6_K, the IQ family, …) stays in
+            // the arena rather than lose that kernel.
+            let scheme = match &c.op {
+                Op::DequantMatMul { scheme } => match scheme {
+                    Q::GgufQ8_0 | Q::GgufNVFP4 | Q::GgufMXFP4 => *scheme,
+                    _ => return false,
+                },
+                Op::DequantGroupedMatMul { scheme } => match scheme {
+                    Q::GgufQ8_0 | Q::GgufNVFP4 | Q::GgufMXFP4 | Q::GgufQ5K => *scheme,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            crate::backend::encode::has_metal_dequant_kernel(scheme)
+                && c.inputs.get(1) == Some(&param.id)
+                && c.inputs.first() != Some(&param.id)
+                && f32_io(c)
+        })
+}
+
 fn is_shareable_fp8_weight(graph: &rlx_ir::Graph, param: &rlx_ir::Node) -> bool {
     use rlx_ir::quant::QuantScheme;
     if !matches!(param.op, Op::Param { .. }) || crate::runtime_config().dequant_gpu_disable {

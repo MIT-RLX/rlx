@@ -286,6 +286,14 @@ impl CompiledGraph {
                     io.mark_input_bound(b);
                 }
             }
+            // A weight the backend already holds (shared within a
+            // `with_param_sharing_scope`, so the binder skipped it) is bound.
+            let held: Vec<String> = io
+                .unset_params()
+                .into_iter()
+                .filter(|n| self.inner.param_already_set(n))
+                .collect();
+            io.mark_params(&held);
             io.warn_unbound_once(inputs.map(|(n, _)| n));
         }
         Ok(())
@@ -361,10 +369,14 @@ impl CompiledGraph {
             return Ok(());
         };
         match io.unbound(supplied.iter().copied()) {
-            crate::io_check::IoError::Unbound { inputs, params }
-                if inputs.is_empty() && params.is_empty() =>
-            {
-                Ok(())
+            crate::io_check::IoError::Unbound { inputs, mut params } => {
+                // Weights the backend already holds (shared) are bound.
+                params.retain(|n| !self.inner.param_already_set(n));
+                if inputs.is_empty() && params.is_empty() {
+                    Ok(())
+                } else {
+                    Err(crate::io_check::IoError::Unbound { inputs, params })
+                }
             }
             e => Err(e),
         }

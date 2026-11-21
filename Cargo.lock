@@ -6103,6 +6103,7 @@ dependencies = [
  "anyhow",
  "minijinja",
  "rlx-gguf",
+ "rlx-ir",
  "rlx-runtime",
  "serde",
  "serde_json",

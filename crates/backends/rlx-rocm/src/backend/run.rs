@@ -1097,12 +1097,12 @@ impl RocmExecutable {
                     out_off,
                 } => {
                     let kernel = topk_kernel(&self.ctx);
-                    let (grid, block) = dispatch_grid_1d(*outer, 256);
+                    // One block of 256 (`TOPK_BLOCK` in topk.cu) per row.
                     crate::launch_kernel!(
                         kernel,
                         stream,
-                        (grid, 1, 1),
-                        (block, 1, 1),
+                        ((*outer).max(1), 1, 1),
+                        (256, 1, 1),
                         [&mut arena_ptr, outer, inner, k, in_off, out_off]
                     );
                 }

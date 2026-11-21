@@ -15553,6 +15553,12 @@ pub struct Kernels {
     pub q4_0_mv_f32: ComputePipelineState,
     pub q4_1_mv_f32: ComputePipelineState,
     pub q8_0_mv_f32: ComputePipelineState,
+    /// Fused NVFP4 GEMV (ggml blocks, weights at buffer 6).
+    pub nvfp4_mv_f32: ComputePipelineState,
+    /// Routed MoE GEMVs (expert per row read on the GPU).
+    pub q8_0_mv_routed_f32: ComputePipelineState,
+    pub nvfp4_mv_routed_f32: ComputePipelineState,
+    pub q5k_mv_routed_f32: ComputePipelineState,
     /// Fused Q1_0 (Bonsai-27B 1-bit) GEMV (decode) + GEMM (prefill): read the
     /// packed weight directly, skipping the dequant-to-f32 scratch + MPS sgemm
     /// path (whose shared scratch raced and zeroed large-n Q1_0 projections).
@@ -16366,6 +16372,10 @@ impl Kernels {
             q4_0_mv_f32: pipeline("q4_0_mv_f32"),
             q4_1_mv_f32: pipeline("q4_1_mv_f32"),
             q8_0_mv_f32: pipeline("q8_0_mv_f32"),
+            nvfp4_mv_f32: pipeline("nvfp4_mv_f32"),
+            q8_0_mv_routed_f32: pipeline("q8_0_mv_routed_f32"),
+            nvfp4_mv_routed_f32: pipeline("nvfp4_mv_routed_f32"),
+            q5k_mv_routed_f32: pipeline("q5k_mv_routed_f32"),
             iq4_nl_mv_f32: pipeline("iq4_nl_mv_f32"),
             iq2_xxs_mv_f32: pipeline("iq2_xxs_mv_f32"),
             synth_matmul_codebook: pipeline("synth_matmul_codebook"),

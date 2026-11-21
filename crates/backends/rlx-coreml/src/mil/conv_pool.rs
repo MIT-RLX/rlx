@@ -176,41 +176,50 @@ impl<'a> LowerCtx<'a> {
                 shape.dims()
             );
         }
-        // rlx lowers ONNX 1D convs as 2D NCHW with a unit H axis and the length in W
-        // (`[N,C,1,L]`, weight `[Co,Ci,k,1]`). CoreML's 2D conv would run the k-tap
-        // kernel over the singleton H axis, so collapse to a real rank-3 1D conv over
-        // the length (matching CPU/MLX/wgpu and onnxruntime).
-        // 1D conv packed as 2D NCHW with ONE singleton spatial axis and the
-        // length in the other — either `[N,C,1,L]` (length-in-W) or
-        // `[N,C,L,1]` (length-in-H, e.g. Whisper's conv frontend) — with
-        // weight `[Co,Ci,k,1]`. Collapse to a real rank-3 1D conv over the
-        // length (matches CPU/MLX/wgpu/onnxruntime); CoreML's 2D conv over a
-        // singleton/degenerate spatial axis is not reliable here.
-        // Rank-5 NCDHW (`Conv3d`) skips this collapse and uses MIL `"conv"`
-        // with 3-length strides/pad/dilations.
-        let one_d = !transpose
-            && in_shape.rank() == 4
-            && w_shape.rank() == 4
-            && w_shape.dim(3).unwrap_static() == 1
-            && w_shape.dim(2).unwrap_static() > 1
-            && {
-                let in_h = in_shape.dim(2).unwrap_static();
-                let in_w = in_shape.dim(3).unwrap_static();
-                in_h == 1 || in_w == 1
-            };
+        // A 1-D conv packed as 2D NCHW: the length on one spatial axis, the
+        // other singleton, and the kernel along the length — `[N,C,L,1]` with
+        // weight `[Co,Ci,k,1]` (params at index 0; Whisper's conv frontend) or
+        // `[N,C,1,L]` with `[Co,Ci,1,k]` (index 1; ONNX 1-D convs). Collapse to a
+        // real rank-3 MIL conv over the length; CoreML's 2D conv over a
+        // singleton/degenerate spatial axis is not reliable here. A kernel
+        // across the singleton axis is a plain 2D conv and takes the general
+        // path. (The legacy `[N,C,1,L]` + `[k,1]` layout is migrated on load;
+        // see `rlx_ir::conv_layout`.) Rank-5 NCDHW (`Conv3d`) skips this
+        // collapse and uses MIL `"conv"` with 3-length strides/pad/dilations.
+        let one_d_axis = if transpose || in_shape.rank() != 4 || w_shape.rank() != 4 {
+            None
+        } else {
+            let (in_h, in_w) = (
+                in_shape.dim(2).unwrap_static(),
+                in_shape.dim(3).unwrap_static(),
+            );
+            let (kh, kw) = (
+                w_shape.dim(2).unwrap_static(),
+                w_shape.dim(3).unwrap_static(),
+            );
+            if in_w == 1 && kw == 1 && kh > 1 {
+                Some(0)
+            } else if in_h == 1 && kh == 1 && kw > 1 {
+                Some(1)
+            } else {
+                None
+            }
+        };
+        let one_d = one_d_axis.is_some();
         if one_d {
             let in_h = in_shape.dim(2).unwrap_static();
             let in_w = in_shape.dim(3).unwrap_static();
             let n = in_shape.dim(0).unwrap_static() as i32;
             let c = in_shape.dim(1).unwrap_static() as i32;
-            // length is the non-singleton input spatial axis
-            let l = if in_h == 1 { in_w } else { in_h } as i32;
+            let ax = one_d_axis.unwrap_or(0);
+            // The length is the kernel's axis.
+            let l = if ax == 1 { in_w } else { in_h } as i32;
             let co = w_shape.dim(0).unwrap_static() as i32;
             let ci = w_shape.dim(1).unwrap_static() as i32;
-            let k = w_shape.dim(2).unwrap_static() as i32;
+            let k = w_shape.dim(2 + ax).unwrap_static() as i32;
             let out_h = shape.dim(2).unwrap_static();
             let out_w = shape.dim(3).unwrap_static();
-            let lo = if out_h == 1 { out_w } else { out_h } as i32;
+            let lo = if ax == 1 { out_w } else { out_h } as i32;
             let xr = format!("{out_name}_x1d");
             self.emit(
                 "reshape",
@@ -239,10 +248,10 @@ impl<'a> LowerCtx<'a> {
                 vec![
                     ("x", bind_name(&xr)),
                     ("weight", bind_name(&wr)),
-                    ("strides", bind_value(vec_i32(&[stride[0] as i32]))),
+                    ("strides", bind_value(vec_i32(&[stride[ax] as i32]))),
                     ("pad_type", bind_value(scalar_str("custom"))),
-                    ("pad", bind_value(vec_i32(&pad_begin_end(&[padding[0]])))),
-                    ("dilations", bind_value(vec_i32(&[dilation[0] as i32]))),
+                    ("pad", bind_value(vec_i32(&pad_begin_end(&[padding[ax]])))),
+                    ("dilations", bind_value(vec_i32(&[dilation[ax] as i32]))),
                     ("groups", bind_value(scalar_i32(groups as i32))),
                 ],
             )?;

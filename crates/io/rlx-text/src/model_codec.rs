@@ -85,6 +85,7 @@ pub fn render_chat_json(t: &ChatTemplate, messages: &[Value], options: &Value) -
             add_generation_prompt: flag("add_generation_prompt", true),
             enable_thinking: flag("enable_thinking", false),
             tools,
+            ..Default::default()
         },
     )
 }

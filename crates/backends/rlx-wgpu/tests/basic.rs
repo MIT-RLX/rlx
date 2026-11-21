@@ -2057,10 +2057,11 @@ fn conv2d_general_matches_cpu_reference() {
 
 #[test]
 fn conv1d_tiled_one_d_matches_cpu_reference() {
-    // Exercises the `conv1d_tiled` fast path: a 1D conv lowered as 2D NCHW
-    // `[1, C, 1, L]` with kernel `[k, 1]` and a long length (h_out ≥ the tiled
-    // routing threshold), with stride/padding/dilation. Verifies bit-close
-    // parity with a hand-computed 1D reference in the same accumulation order.
+    // Exercises the `conv1d_tiled` fast path: a 1D conv as 2D NCHW
+    // `[1, C, 1, L]` with kernel `[1, k]` (the length in W, its params at
+    // index 1) and a long length (≥ the tiled routing threshold), with
+    // stride/padding/dilation. Verifies bit-close parity with a hand-computed
+    // 1D reference in the same accumulation order.
     if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
         return;
     }
@@ -2095,13 +2096,13 @@ fn conv1d_tiled_one_d_matches_cpu_reference() {
 
     let mut g = Graph::new("conv1d_tiled");
     let x = g.input("x", Shape::new(&[1, c_in, 1, l], DType::F32));
-    let wt = g.param("w", Shape::new(&[c_out, c_in, k, 1], DType::F32));
+    let wt = g.param("w", Shape::new(&[c_out, c_in, 1, k], DType::F32));
     let y = g.add_node(
         Op::Conv {
-            kernel_size: vec![k, 1],
-            stride: vec![s, 1],
-            padding: vec![p, 0],
-            dilation: vec![d, 1],
+            kernel_size: vec![1, k],
+            stride: vec![1, s],
+            padding: vec![0, p],
+            dilation: vec![1, d],
             groups: 1,
         },
         vec![x, wt],

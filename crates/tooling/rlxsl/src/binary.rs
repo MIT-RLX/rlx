@@ -112,23 +112,12 @@ fn mod_expr(lang: Lang) -> String {
     }
 }
 
-/// `a / b` as the CPU oracle's IEEE divide: WGSL calls the correctly-rounded
-/// [`crate::exact`] helper, GLSL inlines the same correction.
+/// `a / b` as the CPU oracle's IEEE divide: WGSL and GLSL call the
+/// correctly-rounded helper ([`crate::exact`]'s `rlx_div_rn`; GLSL's twin is
+/// [`GLSL_DIV_RN`]).
 fn div_expr(lang: Lang) -> (Vec<String>, String) {
     match lang {
-        Lang::Wgsl => (Vec::new(), "rlx_div_rn(a, b)".to_string()),
-        // GLSL has no hex float literals: 2^-100, 2^64 and 2^-64 are spelled
-        // out in decimal, each of which parses to the exact power of two.
-        Lang::Glsl => (
-            vec![
-                "bool _k = abs(a / b) < 7.888609052210118e-31;".to_string(),
-                "float _a = _k ? a * 18446744073709551616.0 : a;".to_string(),
-                "float _q = _a / b;".to_string(),
-                "float _c = (_q != 0.0 && abs(_q) <= 340282346638528859811704183484516925440.0) ? _q + fma(-b, _q, _a) / b : _q;"
-                    .to_string(),
-            ],
-            "_k ? _c * 5.421010862427522e-20 : _c".to_string(),
-        ),
+        Lang::Wgsl | Lang::Glsl => (Vec::new(), "rlx_div_rn(a, b)".to_string()),
         _ => (Vec::new(), "a / b".to_string()),
     }
 }
@@ -177,6 +166,51 @@ float rlx_fmod(float a, float b) {
         x = x - t;
     }
     return (floatBitsToUint(a) & 0x80000000u) != 0u ? -x : x;
+}
+";
+
+/// WGSL's `rlx_div_rn` (`src/wgsl/numeric_helpers.wgsl`) in GLSL: divide
+/// the significands, one correction step, then the midpoint test. The step
+/// alone — what GLSL ran before — rounds its correction first, so near a
+/// midpoint it kept the first quotient's rounding: `1 / 1.9999999` came out
+/// `0.5` on Vulkan where the IEEE quotient is `0.50000006`. `frexp` is
+/// spelled from the bits (a subnormal scaled by 2^64 first) and nothing is
+/// `precise`-qualified: naga's GLSL front end accepts neither, and both
+/// operands are finite and nonzero here.
+const GLSL_DIV_RN: &str = "\
+float rlx_frexp(float v, out int e) {
+    float s = v;
+    int bias = 126;
+    if ((floatBitsToUint(v) & 0x7f800000u) == 0u) {
+        s = v * 18446744073709551616.0;
+        bias = 190;
+    }
+    uint u = floatBitsToUint(s);
+    e = int((u >> 23) & 0xffu) - bias;
+    return uintBitsToFloat((u & 0x807fffffu) | 0x3f000000u);
+}
+float rlx_div_rn(float a, float b) {
+    float q0 = a / b;
+    uint bq = floatBitsToUint(q0) & 0x7fffffffu;
+    if (bq == 0u || bq >= 0x7f800000u) { return q0; }
+    int ea;
+    int eb;
+    float x = rlx_frexp(a, ea);
+    float y = rlx_frexp(b, eb);
+    float q = x / y;
+    float c = q + fma(-y, q, x) / y;
+    float r = fma(-y, c, x);
+    if (r != 0.0) {
+        bool up = (r > 0.0) == (y > 0.0);
+        uint cb = floatBitsToUint(c);
+        uint nb = (up == (c > 0.0)) ? cb + 1u : cb - 1u;
+        float n = uintBitsToFloat(nb);
+        float t = fma(-y, (n - c) * 0.5, r);
+        if ((t != 0.0 && ((t > 0.0) == (y > 0.0)) == up) || (t == 0.0 && (nb & 1u) == 0u)) { c = n; }
+    }
+    int e = ea - eb;
+    if (e < -100) { return ldexp(c, e + 64) * 5.421010862427522e-20; }
+    return ldexp(c, e);
 }
 ";
 
@@ -300,6 +334,12 @@ pub fn msl_binary_module() -> String {
     )
 }
 
+/// The GLSL `rlx_div_rn` (and its `rlx_frexp`) on its own, for shaders that
+/// divide outside the binary dispatch — rlx-vulkan's low-precision codec.
+pub fn glsl_div_rn() -> &'static str {
+    GLSL_DIV_RN
+}
+
 /// GLSL (native Vulkan) binary dispatch generated from the manifest.
 pub fn glsl_binary_module() -> String {
     let switch = binary_switch(
@@ -307,7 +347,7 @@ pub fn glsl_binary_module() -> String {
         "float rlx_binary_apply(uint op, float a, float b) {\n    switch (op) {\n",
         "        default: return 0.0;\n    }\n}\n",
     );
-    format!("{GLSL_FMOD}{switch}")
+    format!("{GLSL_FMOD}{GLSL_DIV_RN}{switch}")
 }
 
 /// OpenCL-C (Intel oneAPI) binary dispatch generated from the manifest.

@@ -253,6 +253,7 @@ fn compile_glsl_to_spirv(name: &str, src: &str, shader_dir: &Path) -> Vec<u32> {
         let codec = fs::read_to_string(shader_dir.join("lowp_codec.inc"))
             .unwrap_or_else(|e| panic!("rlx-vulkan: read lowp_codec.inc: {e}"));
         inc.push('\n');
+        inc.push_str(rlxsl::binary::glsl_div_rn());
         inc.push_str(&codec);
     }
     let src = inject_arena_include(src, &inc);

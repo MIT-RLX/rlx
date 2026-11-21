@@ -40,7 +40,9 @@ fn weight(seed: f32, k: usize, n: usize) -> Vec<u8> {
     let w: Vec<f32> = (0..k * n)
         .map(|i| ((i as f32) * seed).sin() * 0.5)
         .collect();
-    rlx_gguf::quantize(&w, rlx_gguf::GgmlType::Q2_0).expect("quantize Q2_0")
+    // The group-128 codec the fused kernels run (`QuantScheme::GgufQ2_0`);
+    // ggml type 42 is the group-64 one.
+    rlx_gguf::quantize(&w, rlx_gguf::GgmlType::PQ2_0).expect("quantize Q2_0")
 }
 
 /// RmsNorm → (gate, up) → SwiGLU → down → residual add: the decode MLP shape

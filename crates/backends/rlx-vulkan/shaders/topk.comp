@@ -1,10 +1,15 @@
 #version 450
 // Top-K indices along the last axis (f32-encoded), sorted descending, ties
-// broken by smaller index (torch.topk largest=True, sorted=True). One
-// invocation per row; array-free selection that carries the previous pick so
-// duplicate values still advance. Input [..., n] → output [..., k].
-layout(local_size_x = 64) in;
-
+// broken by smaller index (torch.topk largest=True, sorted=True). Input
+// [..., n] → output [..., k].
+//
+// One workgroup per row, dispatched 2-D (row = id.x + id.y · count.x) so rows
+// past the 65535-per-dimension minimum still fit. Pass `s` picks, across the
+// workgroup, the best element ranked after pick `s - 1` in (value desc, index
+// asc) order — a strict total order, so only the previous pick is carried:
+// O(k · n / 256) per invocation. (One invocation per row took 1.6 s for
+// k = 10 over 10 rows of 1.2 M.) Same layout as the Metal and wgpu kernels.
+layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
     uint rows;
@@ -14,32 +19,50 @@ layout(push_constant) uniform PC {
     uint out_off;
 } pc;
 
+const uint NONE = 0xffffffffu;
+shared float bv[256];
+shared uint bi[256];
+shared float pv;
+shared uint pi;
+
 void main() {
-    uint row = gl_GlobalInvocationID.x;
-    if (row >= pc.rows) { return; }
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= pc.rows) { return; } // uniform across the workgroup
+    uint t = gl_LocalInvocationID.x;
     uint base = pc.in_off + row * pc.n;
 
-    float prev_val = 3.402823466e38; // sentinel: everything is "below" this
-    uint prev_idx = 0u;
-    bool have_prev = false;
     for (uint s = 0u; s < pc.k; s++) {
-        float best = -3.402823466e38;
-        uint best_i = 0u;
-        bool found = false;
-        for (uint i = 0u; i < pc.n; i++) {
+        float best = 0.0;
+        uint besti = NONE;
+        for (uint i = t; i < pc.n; i += 256u) {
             float v = arena_load(base + i);
-            // Strictly after the previous pick in (value desc, index asc) order.
-            bool below = !have_prev || (v < prev_val) || (v == prev_val && i > prev_idx);
-            bool better = (v > best) || (v == best && i < best_i);
-            if (below && (!found || better)) {
+            bool after = s == 0u || v < pv || (v == pv && i > pi);
+            if (after && (besti == NONE || v > best)) {
                 best = v;
-                best_i = i;
-                found = true;
+                besti = i;
             }
         }
-        arena_store(pc.out_off + row * pc.k + s, float(best_i));
-        prev_val = best;
-        prev_idx = best_i;
-        have_prev = true;
+        bv[t] = best;
+        bi[t] = besti;
+        barrier();
+        for (uint w = 128u; w > 0u; w >>= 1u) {
+            if (t < w) {
+                float ov = bv[t + w];
+                uint oi = bi[t + w];
+                bool better = oi != NONE && (bi[t] == NONE || ov > bv[t] || (ov == bv[t] && oi < bi[t]));
+                if (better) {
+                    bv[t] = ov;
+                    bi[t] = oi;
+                }
+            }
+            barrier();
+        }
+        if (t == 0u) {
+            // k > n leaves no candidate: index 0, as the serial shader wrote.
+            arena_store(pc.out_off + row * pc.k + s, bi[0] == NONE ? 0.0 : float(bi[0]));
+            pv = bv[0];
+            pi = bi[0];
+        }
+        barrier();
     }
 }

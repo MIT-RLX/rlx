@@ -54,6 +54,10 @@ pub struct ChatRenderOptions {
     /// that passed tools got a model that had never been told about them — it
     /// answers in prose and the tools look broken rather than unsupported.
     pub tools: Vec<JsonValue>,
+    /// Any other template variables (HF `chat_template_kwargs`): Kimi-K3's
+    /// `thinking` / `thinking_effort` / `tool_choice`, … A key here shadows the
+    /// built-in variable of the same name.
+    pub extra: serde_json::Map<String, JsonValue>,
 }
 
 impl Default for ChatRenderOptions {
@@ -62,8 +66,31 @@ impl Default for ChatRenderOptions {
             add_generation_prompt: true,
             enable_thinking: false,
             tools: Vec::new(),
+            extra: serde_json::Map::new(),
         }
     }
+}
+
+/// Kimi-K3's chat template (`templates/kimi_k3.jinja`); the checkpoint ships
+/// its renderer as Python (`encoding_k3.py`) and no Jinja template.
+pub const KIMI_K3_TEMPLATE: &str = include_str!("../templates/kimi_k3.jinja");
+
+/// A bundled chat template for an HF `config.json` `model_type` whose
+/// checkpoint carries none (Kimi-K3 / K3.1).
+pub fn builtin_chat_template(model_type: &str) -> Option<ChatTemplate> {
+    match model_type {
+        "kimi_k3" | "kimi_k31" => ChatTemplate::from_source(KIMI_K3_TEMPLATE)
+            .ok()
+            .map(|t| t.with_tokens(Some("[BOS]".into()), Some("[EOS]".into()))),
+        _ => None,
+    }
+}
+
+/// [`builtin_chat_template`] for the `model_type` in `dir/config.json`.
+pub fn builtin_chat_template_for_dir(dir: &Path) -> Option<ChatTemplate> {
+    let cfg: JsonValue =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
+    builtin_chat_template(cfg.get("model_type")?.as_str()?)
 }
 
 impl ChatTemplate {
@@ -187,7 +214,10 @@ impl Object for GettableValue {
             .first()
             .and_then(|v| v.as_str())
             .ok_or_else(|| JinjaError::new(ErrorKind::InvalidOperation, "get() needs a key"))?;
-        let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+        // Python's `dict.get` returns `None` for a missing key, not undefined:
+        // templates test `d.get(k) is not none` (Kimi-K3), which is true of
+        // undefined and took the wrong branch.
+        let default = args.get(1).cloned().unwrap_or(Value::from(()));
         Ok(match &self.0 {
             JsonValue::Object(map) => map
                 .get(key)
@@ -373,6 +403,10 @@ fn build_env(source: String) -> Result<Environment<'static>> {
             // rather than positionally — taking it as `Option<usize>` makes
             // minijinja try to convert the whole kwargs map and the render dies.
             let indent: Option<usize> = kwargs.get("indent").ok();
+            // HF's `tojson` takes Python's `ensure_ascii` (its environment
+            // defaults it to false, which is what serde_json writes); true
+            // escapes every non-ASCII char as `\uXXXX`.
+            let ensure_ascii: bool = kwargs.get("ensure_ascii").unwrap_or(false);
             kwargs.assert_all_used()?;
             // A wrapped dict has to be unwrapped first: `GettableValue` exists to
             // give templates a `.get()` method, and serializing the wrapper
@@ -397,12 +431,34 @@ fn build_env(source: String) -> Result<Environment<'static>> {
                 }
                 _ => json.to_string(),
             };
-            Ok(out)
+            Ok(if ensure_ascii {
+                escape_non_ascii(&out)
+            } else {
+                out
+            })
         },
     );
     env.add_template_owned(TEMPLATE_NAME, source)
         .context("compiling chat template")?;
     Ok(env)
+}
+
+/// Python `json.dumps(ensure_ascii=True)`'s escaping: non-ASCII chars as
+/// `\uXXXX` (UTF-16 surrogate pairs above the BMP). Only valid on JSON text,
+/// where non-ASCII chars only occur inside strings.
+fn escape_non_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut buf = [0u16; 2];
+            for u in c.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// Python's `strftime` for the specifiers chat templates use, in UTC (this
@@ -793,13 +849,21 @@ impl ChatTemplate {
                     .collect::<Vec<_>>(),
             )
         };
+        let extra: std::collections::BTreeMap<String, Value> = opts
+            .extra
+            .into_iter()
+            .map(|(k, v)| (k, GettableValue::from_json(v)))
+            .collect();
         let ctx = minijinja::context! {
-            messages => Value::from(msgs),
-            add_generation_prompt => opts.add_generation_prompt,
-            enable_thinking => opts.enable_thinking,
-            tools => tools,
-            bos_token => self.bos_token.clone().unwrap_or_default(),
-            eos_token => self.eos_token.clone().unwrap_or_default(),
+            ..Value::from(extra),
+            ..minijinja::context! {
+                messages => Value::from(msgs),
+                add_generation_prompt => opts.add_generation_prompt,
+                enable_thinking => opts.enable_thinking,
+                tools => tools,
+                bos_token => self.bos_token.clone().unwrap_or_default(),
+                eos_token => self.eos_token.clone().unwrap_or_default(),
+            }
         };
         let tmpl = self
             .env

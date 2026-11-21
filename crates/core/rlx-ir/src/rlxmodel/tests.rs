@@ -37,7 +37,7 @@ fn affine() -> Graph {
 #[test]
 fn the_documented_example_is_what_prints() {
     let text = to_text(&affine()).unwrap();
-    let header = format!("rlxmodel 1\nopset 1\nrlx {RLX_VERSION}\n\n");
+    let header = format!("rlxmodel 1\nopset {OPSET}\nrlx {RLX_VERSION}\n\n");
     assert_eq!(
         text.strip_prefix(header.as_str()).unwrap_or(&text),
         "\

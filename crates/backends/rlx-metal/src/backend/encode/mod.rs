@@ -8283,6 +8283,103 @@ impl MetalExecutable {
                             n: n_u,
                             scheme: *scheme,
                         });
+                    } else if crate::thunk::is_weight_off(*w_q)
+                        // These fused kernels read the weight buffer themselves
+                        // (`resolve_off` below), and compile reserves them no
+                        // dequant scratch (`dequant_gguf_scratch_bytes`): sending
+                        // them here ran the generic dequant into a scratch of
+                        // size 0 (an fp8 decode GEMV wrote 1.3 MB into a 5.5 KB
+                        // arena — MPS: "buffer is not large enough").
+                        && !(use_fused_fp8b128_mv
+                            || use_fused_g8_0_mv
+                            || use_fused_ptq1_0_mv
+                            || use_q1_0_mv_sg
+                            || use_fused_q1_0_mv
+                            || use_fused_q1_0_mm)
+                    {
+                        // In the shared weight buffer: only the Q8_0 GEMV and the
+                        // generic dequant bind it (compile guarantees f32 x / dst).
+                        let (w_buf, w_raw) = self.resolve_off(*w_q);
+                        // Same Q8_0 kernel preference as the arena path below.
+                        if use_q8_0_mv_sg {
+                            let enc = e!();
+                            encode_q8_0_mv_f32_sg_wb(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                k_u,
+                                n_u,
+                            );
+                        } else if use_fused_q8_0_mv {
+                            let enc = e!();
+                            encode_q8_0_mv_f32_wb(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                k_u,
+                                n_u,
+                            );
+                        } else if use_q8_0_mm_sg {
+                            let enc = e!();
+                            encode_q8_0_mm_f32_sg_wb(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        } else if use_fused_q8_0_mm_xs {
+                            let enc = e!();
+                            encode_qk_mm_f32_xs_wb(
+                                enc,
+                                &k.q8_0_mm_f32_xs,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        } else {
+                            let enc = e!();
+                            encode_dequant_gguf(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                w_raw,
+                                self.dequant_scratch_off,
+                                *scheme,
+                                k_u,
+                                n_u,
+                            );
+                            end_msl!();
+                            crate::mps_blas::encode_mps_sgemm_bt(
+                                &cmd_buf,
+                                &self.arena.buffer,
+                                *x,
+                                self.dequant_scratch_off,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        }
                     } else if use_q4k_mv_sg {
                         let enc = e!();
                         encode_q4k_mv_f32_sg(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
@@ -8839,10 +8936,19 @@ impl MetalExecutable {
                     // Matches Thunk::DequantMatMulGguf above — GPU default,
                     // RLX_METAL_DEQUANT_GPU_DISABLE=1 to revert.
                     let use_gpu_dequant = !crate::runtime_config().dequant_gpu_disable;
+                    // The bank may sit in the shared weight buffer (compile
+                    // shares it only when every path below stays on the GPU).
+                    let w_ext = crate::thunk::is_weight_off(*w_q);
+                    let (w_buf, w_raw) = self.resolve_off(*w_q);
                     if !use_gpu_dequant
                         || self.dequant_scratch_off == 0
                         || !has_metal_dequant_kernel(*scheme)
                     {
+                        assert!(
+                            !w_ext,
+                            "{scheme:?} expert bank lives in the weight buffer but this \
+                             DequantGroupedMatMul took the host path"
+                        );
                         deferred_host.push(DeferredHostOp::DequantGroupedMatMulGguf {
                             input: *input,
                             w_q: *w_q,
@@ -8854,7 +8960,31 @@ impl MetalExecutable {
                             num_experts: ne,
                             scheme: *scheme,
                         });
-                    } else if dequant_grouped_can_encode_per_row(*scheme, k_u) {
+                    } else if grouped_mv_routed_ok(*scheme, k_u) {
+                        // Expert per row read on the GPU: no flush, one dispatch.
+                        encode_grouped_mv_routed(
+                            e!(),
+                            k,
+                            &self.arena.buffer,
+                            w_buf,
+                            *input,
+                            w_raw,
+                            *expert_idx,
+                            *dst,
+                            m_u,
+                            k_u,
+                            n_u,
+                            ne,
+                            *scheme,
+                        );
+                    } else if dequant_grouped_can_encode_per_row(*scheme, k_u)
+                        && (!w_ext
+                            || matches!(
+                                scheme,
+                                rlx_ir::quant::QuantScheme::GgufQ8_0
+                                    | rlx_ir::quant::QuantScheme::GgufNVFP4
+                            ))
+                    {
                         // Decode / K-quant fast path: per-token fused GEMV on the
                         // parent encoder — no host sort, no private cmd_buf.
                         //
@@ -8877,8 +9007,9 @@ impl MetalExecutable {
                             e!(),
                             k,
                             &self.arena.buffer,
+                            w_buf,
                             *input,
-                            *w_q,
+                            w_raw,
                             *expert_idx,
                             *dst,
                             m_u,
@@ -8899,9 +9030,10 @@ impl MetalExecutable {
                             &dev.queue,
                             k,
                             &self.arena.buffer,
+                            w_buf,
                             self.dequant_scratch_off,
                             *input,
-                            *w_q,
+                            w_raw,
                             *expert_idx,
                             *dst,
                             m_u,

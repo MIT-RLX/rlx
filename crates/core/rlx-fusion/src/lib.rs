@@ -50,6 +50,7 @@ pub mod lower_synth_matmul;
 pub mod lower_synth_matmul_backward;
 pub mod lower_synth_reconstruct;
 pub mod lower_vae_ops;
+pub mod pad_attention_width;
 pub mod pass;
 pub mod rewriter;
 pub mod unfuse;

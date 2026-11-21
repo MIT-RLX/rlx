@@ -29,6 +29,10 @@ tokenizers   = { version = "0.22", default-features = false, features = ["fancy-
 [target.'cfg(target_family = "wasm")'.dependencies]
 tokenizers   = { version = "0.22", default-features = false, features = ["unstable_wasm"] }
 
+[dev-dependencies]
+# `RLX_*` test settings go through `rlx_ir::env`.
+rlx-ir = { workspace = true }
+
 [lints]
 workspace = true
 

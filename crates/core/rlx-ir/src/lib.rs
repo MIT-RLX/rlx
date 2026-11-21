@@ -157,6 +157,9 @@ pub mod capability;
 pub mod compose;
 #[cfg(feature = "std")]
 pub mod const_check;
+/// The legacy 1-D conv layout and its migration (`rlxmodel` opset 2).
+#[cfg(feature = "std")]
+pub mod conv_layout;
 pub mod double_single;
 pub mod dtype;
 pub mod dynamic;

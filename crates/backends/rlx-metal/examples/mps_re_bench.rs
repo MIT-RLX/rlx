@@ -287,8 +287,13 @@ fn main() {
                 enc.set_bytes(3, 8, &do_ as *const u64 as *const _);
                 enc.set_bytes(4, 4, &k_u as *const u32 as *const _);
                 enc.set_bytes(5, 4, &n_u as *const u32 as *const _);
-                // IQ kernels read the codebook grid at buffer 6 (harmless for others).
-                enc.set_buffer(6, Some(kk.iq_grid_buffer()), 0);
+                // IQ kernels read the codebook grid at buffer 6; the Q8_0 GEMVs
+                // read their weights there (the arena here).
+                if label.trim().starts_with("Q8_0") {
+                    enc.set_buffer(6, Some(&arena), 0);
+                } else {
+                    enc.set_buffer(6, Some(kk.iq_grid_buffer()), 0);
+                }
                 match sg_mode {
                     1 => {
                         // q4k: 4 simdgroups/tg × 2 rows (encode_q4k_mv_f32_sg).

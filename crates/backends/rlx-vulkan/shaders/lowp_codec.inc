@@ -26,14 +26,10 @@ float rlx_pow2i(int e) {
     return uintBitsToFloat(uint(e + 127) << 23);
 }
 
-// Correctly-rounded a/b. `fma` forms the residual `a - b*q` exactly; correcting
-// by `r/b` lands on the correctly-rounded quotient (the second divide's error is
-// second order).
-float rlx_div_rn(float a, float b) {
-    float q = a / b;
-    float r = fma(-b, q, a);
-    return q + r / b;
-}
+// `rlx_div_rn(a, b)`, the correctly rounded quotient, is injected ahead of this
+// file by build.rs from `rlxsl::binary::glsl_div_rn()` — the same function the
+// binary kernel uses. (The single correction step this file had kept the first
+// quotient's rounding near a midpoint: 1e30 / scale came out 2 ULP off on AMD.)
 
 // naga's GLSL front end accepts isnan/isinf, but they are cheap to express and
 // this keeps the file independent of that.

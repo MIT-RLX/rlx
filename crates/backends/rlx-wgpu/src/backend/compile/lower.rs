@@ -6425,29 +6425,31 @@ fn compile_static_with(
                     (2, 4, 4, 4) => {
                         let h_in = in_shape[2].unwrap_static() as u32;
                         let w_in = in_shape[3].unwrap_static() as u32;
-                        // rlx lowers ONNX 1D convs as 2D NCHW with a unit H axis
-                        // and the length in W (`[N,C,1,L]`, kernel `[k,1]`). The 2D
-                        // conv kernel would run the k-tap kernel over the singleton
-                        // H axis. `[N,C,1,L]` and `[N,C,L,1]` share row-major layout,
-                        // so relabel the length onto H (no data copy) — matching the
-                        // CPU/MLX 1D paths and onnxruntime.
+                        // A 1-D conv along W (`[N,C,1,L]`, kernel `[1,k]`, no H
+                        // padding) is the same arithmetic as `[k,1]` along H over
+                        // `[N,C,L,1]` — same input and weight bytes — so relabel the
+                        // length onto H for the 1-D kernels below. (`Op::Conv` is a
+                        // plain NCHW conv: a `[k,1]` kernel over a one-row input
+                        // convolves H. The legacy layout that once meant otherwise
+                        // is migrated on load; see `rlx_ir::conv_layout`.)
                         let one_d = h_in == 1
                             && w_in > 1
-                            && kernel_size[0] > 1
-                            && kernel_size.get(1).copied().unwrap_or(1) == 1;
+                            && kernel_size[0] == 1
+                            && kernel_size.get(1).copied().unwrap_or(1) > 1
+                            && p(0) == 0;
                         let (h, w, h_out, w_out, kh, kw, sh, sw, ph, pw, dh, dw) = if one_d {
                             (
                                 w_in,
                                 1,
                                 out_shape[3].unwrap_static() as u32,
                                 1,
-                                kernel_size[0] as u32,
+                                kernel_size[1] as u32,
                                 1,
-                                s(0),
+                                s(1),
                                 1,
-                                p(0),
+                                p(1),
                                 0,
-                                d(0),
+                                d(1),
                                 1,
                             )
                         } else {

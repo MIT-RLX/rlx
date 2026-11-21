@@ -945,6 +945,153 @@ kernel void dequant_gguf(
     }
 }
 
+// ── Fused NVFP4 GEMV (m == 1, k % 64 == 0) ─────────────────────────────────
+// ggml block_nvfp4 decoded in registers: per 64 values, 4 UE4M3 scales then 32
+// nibble bytes; sub-block s, byte 8s+j holds 16s+j (low) and 16s+j+8 (high).
+// One thread per output row. Weights from `wbuf` (arena or weight buffer).
+kernel void nvfp4_mv_f32(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* wbuf      [[buffer(6)]],
+    uint gid                      [[thread_position_in_grid]]
+) {
+    if (gid >= n_dim) return;
+    const float FP4[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    const uint nblocks = k_dim / 64u;
+    device const float* x  = (device const float*)((device char*)arena + x_off);
+    device const uchar* w0 = wbuf + w_off + gid * nblocks * 36u;
+    device float*       dst = (device float*)((device char*)arena + dst_off);
+    float acc = 0.0f;
+    for (uint b = 0u; b < nblocks; ++b) {
+        device const uchar* blk = w0 + b * 36u;
+        device const float* xb = x + b * 64u;
+        for (uint sb = 0u; sb < 4u; ++sb) {
+            uint e = uint(blk[sb]);
+            uint exp_v = (e >> 3) & 0x0Fu;
+            uint mant = e & 0x7u;
+            float s;
+            if (e == 0u || e == 0x7Fu) {
+                s = 0.0f;
+            } else if (exp_v == 0u) {
+                s = float(mant) * exp2(-9.0f);
+            } else {
+                s = (1.0f + float(mant) / 8.0f) * exp2(float(int(exp_v) - 7));
+            }
+            device const uchar* qs = blk + 4u + sb * 8u;
+            device const float* xs = xb + sb * 16u;
+            float part = 0.0f;
+            for (uint j = 0u; j < 8u; ++j) {
+                uchar bx = qs[j];
+                part += xs[j] * FP4[bx & 0x0Fu] + xs[j + 8u] * FP4[bx >> 4];
+            }
+            acc += s * part;
+        }
+    }
+    dst[gid] = acc;
+}
+
+// ── Routed MoE GEMVs: row r uses expert expert_idx[r] ──────────────────────
+// One dispatch over (column, row); the expert is read on the GPU, so the
+// routing produced earlier in the command buffer needs no host sync.
+kernel void q8_0_mv_routed_f32(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* wbuf      [[buffer(6)]],
+    constant ulong& idx_off       [[buffer(7)]],
+    constant ulong& slab_bytes    [[buffer(8)]],
+    constant uint& n_experts      [[buffer(9)]],
+    uint2 gid                     [[thread_position_in_grid]]
+) {
+    const uint col = gid.x, row = gid.y;
+    if (col >= n_dim) return;
+    device const float* idx = (device const float*)((device char*)arena + idx_off);
+    device float* dst = (device float*)((device char*)arena + dst_off) + row * n_dim;
+    const uint e = uint(idx[row]);
+    if (e >= n_experts) { dst[col] = 0.0f; return; }
+    device const float* x = (device const float*)((device char*)arena + x_off) + row * k_dim;
+    const uint nblocks = k_dim / 32u;
+    device const uchar* w0 = wbuf + w_off + ulong(e) * slab_bytes + ulong(col) * nblocks * 34u;
+    float4 acc4 = float4(0.0f);
+    uint x_idx = 0u;
+    for (uint b = 0u; b < nblocks; ++b) {
+        uint off = b * 34u;
+        float d = dq_read_f16(w0, off);
+        device const char* qs = (device const char*)(w0 + off + 2u);
+        for (uint l = 0u; l < 32u; l += 4u) {
+            float4 ww = d * float4(float(qs[l]), float(qs[l + 1u]), float(qs[l + 2u]), float(qs[l + 3u]));
+            acc4 += *(device const float4*)(x + x_idx) * ww;
+            x_idx += 4u;
+        }
+    }
+    dst[col] = acc4.x + acc4.y + acc4.z + acc4.w;
+}
+
+kernel void nvfp4_mv_routed_f32(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* wbuf      [[buffer(6)]],
+    constant ulong& idx_off       [[buffer(7)]],
+    constant ulong& slab_bytes    [[buffer(8)]],
+    constant uint& n_experts      [[buffer(9)]],
+    uint2 gid                     [[thread_position_in_grid]]
+) {
+    const uint col = gid.x, row = gid.y;
+    if (col >= n_dim) return;
+    device const float* idx = (device const float*)((device char*)arena + idx_off);
+    device float* dst = (device float*)((device char*)arena + dst_off) + row * n_dim;
+    const uint e = uint(idx[row]);
+    if (e >= n_experts) { dst[col] = 0.0f; return; }
+    device const float* x = (device const float*)((device char*)arena + x_off) + row * k_dim;
+    const float FP4[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    const uint nblocks = k_dim / 64u;
+    device const uchar* w0 = wbuf + w_off + ulong(e) * slab_bytes + ulong(col) * nblocks * 36u;
+    float acc = 0.0f;
+    for (uint b = 0u; b < nblocks; ++b) {
+        device const uchar* blk = w0 + b * 36u;
+        device const float* xb = x + b * 64u;
+        for (uint sb = 0u; sb < 4u; ++sb) {
+            uint ev = uint(blk[sb]);
+            uint exp_v = (ev >> 3) & 0x0Fu;
+            uint mant = ev & 0x7u;
+            float s;
+            if (ev == 0u || ev == 0x7Fu) {
+                s = 0.0f;
+            } else if (exp_v == 0u) {
+                s = float(mant) * exp2(-9.0f);
+            } else {
+                s = (1.0f + float(mant) / 8.0f) * exp2(float(int(exp_v) - 7));
+            }
+            device const uchar* qs = blk + 4u + sb * 8u;
+            device const float* xs = xb + sb * 16u;
+            float part = 0.0f;
+            for (uint j = 0u; j < 8u; ++j) {
+                uchar bx = qs[j];
+                part += xs[j] * FP4[bx & 0x0Fu] + xs[j + 8u] * FP4[bx >> 4];
+            }
+            acc += s * part;
+        }
+    }
+    dst[col] = acc;
+}
+
 // ── Fused Q4_0 / Q8_0 GEMV (m == 1, k % 32 == 0) ───────────────────────────
 
 kernel void q4_0_mv_f32(
@@ -1149,13 +1296,15 @@ kernel void q8_0_mv_f32(
     constant ulong& dst_off       [[buffer(3)]],
     constant uint& k_dim          [[buffer(4)]],
     constant uint& n_dim          [[buffer(5)]],
+    // Weights: the arena, or the shared weight buffer (`w_off` into it).
+    device const uchar* wbuf      [[buffer(6)]],
     uint gid                     [[thread_position_in_grid]]
 ) {
     if (gid >= n_dim) return;
     const uint nblocks = k_dim / 32u;
     const uint BLK_BYTES = 34u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
     float4 acc4 = float4(0.0f);
     uint x_idx = 0u;
@@ -1203,6 +1352,8 @@ kernel void q8_0_mm_f32_xs(
     constant uint& m_dim   [[buffer(4)]],
     constant uint& k_dim   [[buffer(5)]],
     constant uint& n_dim   [[buffer(6)]],
+    // Weights: the arena, or the shared weight buffer (`w_off` into it).
+    device const uchar* wbuf [[buffer(7)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     ushort tid  [[thread_index_in_threadgroup]]
 ) {
@@ -1220,7 +1371,7 @@ kernel void q8_0_mm_f32_xs(
     // Clamp rather than return: out-of-range columns must still reach the
     // barriers. Dropped at the store.
     const uint colc = min(col, n_dim - 1u);
-    device const uchar* w0 = (device const uchar*)arena + w_off
+    device const uchar* w0 = wbuf + w_off
                            + (ulong)colc * nblocks * BLK_BYTES;
 
     float4 acc[Q80_MMX_TM];
@@ -1291,6 +1442,8 @@ kernel void q8_0_mm_f32_sg(
     constant uint& m_dim   [[buffer(4)]],
     constant uint& k_dim   [[buffer(5)]],
     constant uint& n_dim   [[buffer(6)]],
+    // Weights: the arena, or the shared weight buffer (`w_off` into it).
+    device const uchar* wbuf [[buffer(7)]],
     uint2 tgid  [[threadgroup_position_in_grid]],
     ushort sgid [[simdgroup_index_in_threadgroup]],
     ushort slid [[thread_index_in_simdgroup]]
@@ -1314,7 +1467,7 @@ kernel void q8_0_mm_f32_sg(
     const bool row_ok = row0 + lane < m_dim;
     const bool col_ok = col0 + lane < n_dim;
     device const float* xrow = x + (ulong)min(row0 + lane, m_dim - 1u) * k_dim;
-    device const uchar* wcol = (device const uchar*)arena + w_off
+    device const uchar* wcol = wbuf + w_off
                              + (ulong)min(col0 + lane, n_dim - 1u) * nblocks * 34u;
 
     simdgroup_float8x8 acc[8];
@@ -1388,6 +1541,8 @@ kernel void q8_0_mv_f32_sg(
     constant ulong& dst_off       [[buffer(3)]],
     constant uint& k_dim          [[buffer(4)]],
     constant uint& n_dim          [[buffer(5)]],
+    // Weights: the arena, or the shared weight buffer (`w_off` into it).
+    device const uchar* wbuf [[buffer(6)]],
     uint3 tgpig                   [[threadgroup_position_in_grid]],
     ushort tiisg                  [[thread_index_in_simdgroup]],
     ushort sgitg                  [[simdgroup_index_in_threadgroup]]
@@ -1397,7 +1552,7 @@ kernel void q8_0_mv_f32_sg(
     if (first_row >= n_dim) return;
 
     device const float* x_base = (device const float*)((device char*)arena + x_off);
-    device const uchar* w_base = (device const uchar*)arena + w_off;
+    device const uchar* w_base = wbuf + w_off;
     device float*       dst    = (device float*)((device char*)arena + dst_off);
 
     const uint ix = (uint)tiisg / 4u;            // 0..7 : block stride
@@ -2275,6 +2430,72 @@ kernel void q5k_mv_f32(
         }
     }
     dst[gid] = acc;
+}
+
+// Routed Q5_K GEMV (scalar `q5k_mv_f32` math, expert per row on the GPU).
+kernel void q5k_mv_routed_f32(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* wbuf      [[buffer(6)]],
+    constant ulong& idx_off       [[buffer(7)]],
+    constant ulong& slab_bytes    [[buffer(8)]],
+    constant uint& n_experts      [[buffer(9)]],
+    uint2 gid                     [[thread_position_in_grid]]
+) {
+    const uint col = gid.x, row = gid.y;
+    if (col >= n_dim) return;
+    device const float* idx = (device const float*)((device char*)arena + idx_off);
+    device float* dst = (device float*)((device char*)arena + dst_off) + row * n_dim;
+    const uint e = uint(idx[row]);
+    if (e >= n_experts) { dst[col] = 0.0f; return; }
+    device const float* x = (device const float*)((device char*)arena + x_off) + row * k_dim;
+    const uint nblocks   = k_dim / DQ_QK_K;
+    const uint BLK_BYTES = 2u + 2u + DQ_K_SCALE_SIZE + DQ_QK_K / 8u + DQ_QK_K / 2u; // 176
+
+    device const uchar* w0 = wbuf + w_off + ulong(e) * slab_bytes + ulong(col) * nblocks * BLK_BYTES;
+
+    float acc = 0.0f;
+    uint  x_idx = 0u;
+
+    for (uint b = 0u; b < nblocks; ++b) {
+        const uint off = b * BLK_BYTES;
+        const float d    = dq_read_f16(w0, off);
+        const float dmin = dq_read_f16(w0, off + 2u);
+        device const uchar* scales = w0 + off + 4u;
+        device const uchar* qh     = w0 + off + 4u + DQ_K_SCALE_SIZE;
+        device const uchar* ql     = qh + DQ_QK_K / 8u;
+
+        for (uint g = 0u; g < 4u; ++g) {
+            uint sc0, m0, sc1, m1;
+            dq_get_scale_min_k4(scales, 2u * g,      sc0, m0);
+            dq_get_scale_min_k4(scales, 2u * g + 1u, sc1, m1);
+            const float d0  = d * float(sc0);
+            const float m0f = dmin * float(m0);
+            const float d1  = d * float(sc1);
+            const float m1f = dmin * float(m1);
+            const uint u1 = 1u << (2u * g);
+            const uint u2 = 2u << (2u * g);
+            device const uchar* qlg = ql + g * 32u;
+
+            for (uint l = 0u; l < 32u; ++l) {
+                const uint hi = (qh[l] & u1) ? 16u : 0u;
+                const float ww = d0 * float((qlg[l] & 0x0Fu) + hi) - m0f;
+                acc += x[x_idx + l] * ww;
+            }
+            x_idx += 32u;
+            for (uint l = 0u; l < 32u; ++l) {
+                const uint hi = (qh[l] & u2) ? 16u : 0u;
+                const float ww = d1 * float((qlg[l] >> 4) + hi) - m1f;
+                acc += x[x_idx + l] * ww;
+            }
+            x_idx += 32u;
+        }
+    }
+    dst[col] = acc;
 }
 
 // ── Fused Q4_K_M GEMV: dst[n] = sum_k x[k] * dequant(w[n,k]) ─────────────

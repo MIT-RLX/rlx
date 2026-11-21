@@ -734,11 +734,16 @@ fn decode_graph(encoding: &str, bytes: &[u8]) -> Result<rlx_ir::rlxmodel::Module
             let text = std::str::from_utf8(bytes).context("graph is not UTF-8 text")?;
             rlx_ir::rlxmodel::read_module(text).context("read graph")
         }
-        crate::manifest::GRAPH_BINCODE => bincode::deserialize::<Graph>(bytes)
-            .map(|g| rlx_ir::rlxmodel::Module::new(vec![g]))
-            .context(
+        // Written before `.rlxmodel` (so before opset 2): migrate the legacy
+        // 1-D conv layout, as `read_module` does for opset-1 text.
+        crate::manifest::GRAPH_BINCODE => {
+            let mut g = bincode::deserialize::<Graph>(bytes).context(
                 "read graph (bincode_graph_v1: readable only by the rlx version that wrote it)",
-            ),
+            )?;
+            rlx_ir::conv_layout::migrate_legacy_conv1d(&mut g)
+                .map_err(|e| anyhow::anyhow!("bincode graph conv migration: {e}"))?;
+            Ok(rlx_ir::rlxmodel::Module::new(vec![g]))
+        }
         other => bail!("unsupported graph encoding {other:?}"),
     }
 }

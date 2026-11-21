@@ -1951,6 +1951,14 @@ pub enum Op {
     // ── Convolution ─────────────────────────────────────────────
     /// 2D convolution on NCHW tensors. Also exposed as [`OpKind::Conv`] / `conv2d`.
     /// Weight layout: `[C_out, C_in / groups, kH, kW]`.
+    ///
+    /// `kernel_size[i]`, `stride[i]`, `padding[i]` and `dilation[i]` apply to
+    /// spatial axis `i` (H, then W) on every backend, whatever the input's
+    /// shape: a `[k, 1]` kernel over a one-row input `[N, C, 1, W]` convolves
+    /// the size-1 H axis. A 1-D conv over a length in W is `[1, k]` with its
+    /// params at index 1. (Before `rlxmodel` opset 2, rlx-cpu, Metal and MLX
+    /// read `[k, 1]` over `[N, C, 1, W]` as a conv along W; graphs from then are
+    /// migrated on load — [`crate::conv_layout`].)
     Conv {
         kernel_size: Vec<usize>,
         stride: Vec<usize>,

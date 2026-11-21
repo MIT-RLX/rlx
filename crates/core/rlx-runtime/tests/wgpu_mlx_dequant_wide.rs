@@ -48,6 +48,7 @@ fn run(
 
 #[test]
 fn wide_and_tall_match_cpu() {
+    let _gpu = common::serialize_gpu();
     if skip_unless_available(Device::Gpu, "wgpu_mlx_dequant_wide") {
         return;
     }

@@ -137,7 +137,8 @@ pub fn packed_weights_bind_in_place(graph: &Graph) -> bool {
 /// adding a scheme id without a branch (or a branch without listing it here)
 /// fails the tests rather than shipping a silent mis-decode.
 pub fn kernel_supports_scheme(scheme_id: u32) -> bool {
-    matches!(scheme_id, 0..=31)
+    // 32: ggml's group-64 `Q2_0` (`QuantScheme::GgufQ2_0G64`).
+    matches!(scheme_id, 0..=32) || scheme_id == crate::gguf_host::BF16_SCHEME_ID
 }
 
 /// Max f32 scratch for dequantized weights `[n, k]` across all GGUF ops.

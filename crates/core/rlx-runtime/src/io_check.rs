@@ -290,6 +290,15 @@ impl IoSpec {
         self.set_params.extend(names.into_iter().cloned());
     }
 
+    /// Declared params no upload has marked set yet.
+    pub(crate) fn unset_params(&self) -> Vec<String> {
+        self.params
+            .keys()
+            .filter(|k| !self.set_params.contains(*k))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn mark_all_params(&mut self) {
         self.set_params.extend(self.params.keys().cloned());
     }

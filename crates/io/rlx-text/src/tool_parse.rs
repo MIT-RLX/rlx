@@ -14,6 +14,7 @@
 //!   - **JSON** — the whole text is an object (or array of objects) with
 //!     `name` + `arguments`/`parameters`.
 //!   - **Pythonic** — `[fn(a="x", b=2)]` (optionally wrapped in tags).
+//!   - **Kimi-K3** — XTML `<|open|>call tool="…"<|sep|>…` blocks ([`crate::kimi_k3`]).
 
 use serde_json::{Map, Value};
 
@@ -33,6 +34,9 @@ pub enum ToolFormat {
     Json,
     /// `[fn(arg="v", n=2)]` (Llama/`pythonic`).
     Pythonic,
+    /// Kimi-K3's `<|open|>tools<|sep|><|open|>call tool="…"<|sep|>…` blocks
+    /// (see [`crate::kimi_k3`]).
+    KimiK3,
 }
 
 /// Parse tool calls from `text` in a known `fmt`. Returns an empty vec when
@@ -42,13 +46,19 @@ pub fn parse(text: &str, fmt: ToolFormat) -> Vec<ToolCall> {
         ToolFormat::Hermes => parse_hermes(text),
         ToolFormat::Json => parse_json(text.trim()),
         ToolFormat::Pythonic => parse_pythonic(text),
+        ToolFormat::KimiK3 => crate::kimi_k3::split(text).calls,
     }
 }
 
 /// Try each known format, in order of specificity, and return the first that
 /// yields calls. Useful when the chat template's format isn't known up front.
 pub fn detect_and_parse(text: &str) -> Vec<ToolCall> {
-    for fmt in [ToolFormat::Hermes, ToolFormat::Pythonic, ToolFormat::Json] {
+    let formats: &[ToolFormat] = if crate::kimi_k3::is_kimi_output(text) {
+        &[ToolFormat::KimiK3]
+    } else {
+        &[ToolFormat::Hermes, ToolFormat::Pythonic, ToolFormat::Json]
+    };
+    for &fmt in formats {
         let calls = parse(text, fmt);
         if !calls.is_empty() {
             return calls;

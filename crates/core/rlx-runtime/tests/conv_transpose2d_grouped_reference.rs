@@ -13,6 +13,8 @@
 use rlx_ir::{DType, Graph, Shape};
 use rlx_runtime::{Device, Session, is_available};
 
+mod common;
+
 #[allow(clippy::vec_init_then_push)]
 fn devices() -> Vec<Device> {
     let mut v = vec![Device::Cpu];
@@ -84,6 +86,7 @@ fn reference(x: &[f32], w: &[f32], c: &Case) -> (Vec<f32>, [usize; 4]) {
 
 #[test]
 fn grouped_conv_transpose2d_matches_reference() {
+    let _gpu = common::serialize_gpu();
     let cases: [Case; 6] = [
         ([1, 4, 3, 5], [3, 3], 3, [2, 2], [1, 1], [1, 1], [1, 0], 2),
         ([2, 6, 4, 4], [2, 3], 1, [1, 2], [0, 1], [2, 1], [0, 1], 3),

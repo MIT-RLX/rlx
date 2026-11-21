@@ -211,48 +211,31 @@ pub(crate) fn compile_conv(
         {
             let (n, c_in, h, w_in) = conv_nchw_dims(in_shape);
             let (_, c_out, h_out, w_out) = conv_nchw_dims(out_shape);
-            // rlx lowers ONNX 1D convs as 2D NCHW with a unit H axis and the
-            // length in W (`[N,C,1,L]`), but keeps the length kernel/stride/pad/
-            // dilation at index 0 (`kernel=[k,1]`). A literal 2D conv would run
-            // the k-tap kernel over the singleton H axis and ignore the length.
-            // Since `[N,C,1,L]` and `[N,C,L,1]` share the same row-major layout,
-            // relabel the length onto the H axis (no data copy) so the kernel
-            // convolves it — matching the MLX 1D path and onnxruntime.
-            let one_d_w = h == 1
-                && w_in > 1
-                && kernel_size[0] > 1
-                && kernel_size.get(1).copied().unwrap_or(1) == 1;
-            let (h, w_in, h_out, w_out, kh, kw, sh, sw, ph, pw, dh, dw) = if one_d_w {
-                (
-                    w_in,
-                    1,
-                    w_out,
-                    1,
-                    kernel_size[0] as u32,
-                    1,
-                    stride.first().copied().unwrap_or(1) as u32,
-                    1,
-                    padding.first().copied().unwrap_or(0) as u32,
-                    0,
-                    dilation.first().copied().unwrap_or(1) as u32,
-                    1,
-                )
-            } else {
-                (
-                    h,
-                    w_in,
-                    h_out,
-                    w_out,
-                    kernel_size[0] as u32,
-                    kernel_size[1] as u32,
-                    stride.first().copied().unwrap_or(1) as u32,
-                    stride.get(1).copied().unwrap_or(1) as u32,
-                    padding.first().copied().unwrap_or(0) as u32,
-                    padding.get(1).copied().unwrap_or(0) as u32,
-                    dilation.first().copied().unwrap_or(1) as u32,
-                    dilation.get(1).copied().unwrap_or(1) as u32,
-                )
-            };
+            // A plain NCHW conv: `kernel_size[i]` etc. apply to spatial axis i.
+            // (The legacy 1-D layout — `[N,C,1,L]` with a `[k,1]` kernel — is
+            // migrated when such a graph is loaded; see `rlx_ir::conv_layout`.)
+            let (kh, kw) = (kernel_size[0] as u32, kernel_size[1] as u32);
+            let (sh, sw) = (
+                stride.first().copied().unwrap_or(1) as u32,
+                stride.get(1).copied().unwrap_or(1) as u32,
+            );
+            let (ph, pw) = (
+                padding.first().copied().unwrap_or(0) as u32,
+                padding.get(1).copied().unwrap_or(0) as u32,
+            );
+            let (dh, dw) = (
+                dilation.first().copied().unwrap_or(1) as u32,
+                dilation.get(1).copied().unwrap_or(1) as u32,
+            );
+            // A 1-D conv along W (`[N,C,1,L]`, kernel `[1,k]`, no H padding) is the
+            // same arithmetic as `[k,1]` along H over `[N,C,L,1]` (same bytes); run it
+            // as that, the layout the 1-D conv loops are fastest on.
+            let (h, w_in, h_out, w_out, kh, kw, sh, sw, ph, pw, dh, dw) =
+                if h == 1 && w_in > 1 && kh == 1 && kw > 1 && ph == 0 {
+                    (w_in, 1, w_out, 1, kw, 1, sw, 1, pw, 0, dw, 1)
+                } else {
+                    (h, w_in, h_out, w_out, kh, kw, sh, sw, ph, pw, dh, dw)
+                };
             Thunk::Conv2D {
                 src: node_offset(arena, node.inputs[0]),
                 weight: node_offset(arena, node.inputs[1]),

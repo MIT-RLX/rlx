@@ -89,6 +89,9 @@ impl CudaExecutable {
         // The attention kernels read K / V as `num_heads` heads: repeat shared
         // ones (grouped-query attention) first, or they return a wrong tensor.
         let graph = rlx_opt::rlx_fusion::expand_shared_kv::ExpandSharedKvHeads.run(graph);
+        // This kernel has one head width: asymmetric (MLA) attention is padded
+        // to it, exactly (`PadAttentionWidth`).
+        let graph = rlx_opt::rlx_fusion::pad_attention_width::PadAttentionWidth.run(graph);
         // A matmul operand broadcast along only some batch axes: expand it, the
         // batched GEMM takes the full batch or one repeated matrix only.
         let graph =

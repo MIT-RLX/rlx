@@ -357,7 +357,8 @@ fn graphs_are_rlxmodel_text_and_bincode_packages_still_open() {
     };
     package_from_bake(&out, &g, &[weight_f32()], opts).expect("write dir");
     let text = std::fs::read_to_string(out.join("graph/model.rlxmodel")).unwrap();
-    assert!(text.starts_with("rlxmodel 1\nopset 1\n"), "{text}");
+    let header = format!("rlxmodel 1\nopset {}\n", rlx_ir::rlxmodel::OPSET);
+    assert!(text.starts_with(&header), "{text}");
     assert!(text.contains("Binary(Mul) %x, %w : f32[4]"), "{text}");
     let fresh = Package::open(&out).unwrap().graph().unwrap();
     assert_eq!(fresh.len(), g.len());

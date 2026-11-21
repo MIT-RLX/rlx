@@ -86,3 +86,37 @@ fn files_written_at_opset_1_still_read() {
     }
     assert!(graphs.len() >= sample_ops::ALL_KINDS.len());
 }
+
+/// Opset 2 changed what `Op::Conv` means for one shape — a `[k, 1]` kernel
+/// over `[N, C, 1, W]` (`rlx_ir::conv_layout`). An opset-1 file holding that
+/// shape is read as the 1-D conv along W it meant; an opset-2 file as written.
+#[test]
+fn opset_1_legacy_convs_are_migrated() {
+    use rlx_ir::conv_layout::count_legacy_conv1d;
+    let mut g = Graph::new("legacy");
+    let x = g.input("x", Shape::new(&[1, 2, 1, 30], DType::F32));
+    let w = g.param("w".to_string(), Shape::new(&[3, 2, 5, 1], DType::F32));
+    let y = g.add_node(
+        rlx_ir::Op::Conv {
+            kernel_size: vec![5, 1],
+            stride: vec![1, 1],
+            padding: vec![2, 0],
+            dilation: vec![1, 1],
+            groups: 1,
+        },
+        vec![x, w],
+        Shape::new(&[1, 3, 1, 30], DType::F32),
+    );
+    g.set_outputs(vec![y]);
+    let text = rlxmodel::write_graphs(&[&g]).unwrap();
+    assert!(text.contains(&format!("opset {}", rlxmodel::OPSET)));
+    let now = rlxmodel::read_graphs(&text).unwrap();
+    assert_eq!(count_legacy_conv1d(&now[0]), 1, "opset 2: read as written");
+    let old = rlxmodel::read_graphs(&text.replacen("opset 2", "opset 1", 1)).unwrap();
+    assert_eq!(count_legacy_conv1d(&old[0]), 0, "opset 1: migrated");
+    assert_eq!(
+        old[0].nodes().len(),
+        now[0].nodes().len() + 1,
+        "one weight reshape"
+    );
+}

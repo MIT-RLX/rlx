@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! rlxmodel 1
-//! opset 1
+//! opset 2
 //! rlx 0.2.18
 //! model {name: "affine", version: "1.0.0"}
 //!
@@ -60,8 +60,14 @@ use crate::Graph;
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The op-set version: what the ops mean. Files from a newer opset are
-/// refused.
-pub const OPSET: u32 = 1;
+/// refused; files from an older one are read with its meaning.
+///
+/// - 2: [`Op::Conv`](crate::Op::Conv) is a plain NCHW conv on every backend.
+///   Opset-1 files may hold the legacy 1-D layout (`[N,C,1,L]` with a
+///   `[k,1]` kernel, which rlx-cpu, Metal and MLX read as a conv along L);
+///   [`read_module`] rewrites those with
+///   [`migrate_legacy_conv1d`](crate::conv_layout::migrate_legacy_conv1d).
+pub const OPSET: u32 = 2;
 
 /// The file extension, without the dot.
 pub const EXTENSION: &str = "rlxmodel";
@@ -111,7 +117,7 @@ pub const RLX_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// ```text
 /// rlxmodel 1
-/// opset 1
+/// opset 2
 /// rlx 0.2.18
 /// requires 0.2.18
 /// dims {seq: 0}
@@ -581,6 +587,7 @@ pub fn to_text(graph: &Graph) -> Result<String, RlxModelError> {
 /// `requires` newer than [`RLX_VERSION`].
 pub fn read_module(src: &str) -> Result<Module, RlxModelError> {
     let mut p = text::Parser::new(src)?;
+    let mut opset = OPSET;
     for (word, newest) in [("rlxmodel", FORMAT_VERSION), ("opset", OPSET)] {
         p.expect_ident(word)?;
         let n = p.number()?;
@@ -591,6 +598,9 @@ pub fn read_module(src: &str) -> Result<Module, RlxModelError> {
             return Err(RlxModelError::Version(format!(
                 "{word} {v} is newer than this rlx reads ({newest}); update rlx"
             )));
+        }
+        if word == "opset" {
+            opset = v;
         }
     }
     let mut module = Module::default();
@@ -663,17 +673,20 @@ pub fn read_module(src: &str) -> Result<Module, RlxModelError> {
         let attrs = sym_attrs_of(&mut g, dims).map_err(|e| at_error(&at, e))?;
         let vars = take_vars(&mut g);
         let output_names = take_output_names(&mut g);
-        module.graphs.push(
-            value::from_value::<Graph>(g)
-                .map(|mut graph| {
-                    graph.set_sym_attrs(attrs);
-                    graph.set_vars(vars);
-                    graph.set_output_names(output_names);
-                    graph.set_sym_defs(defs);
-                    graph
-                })
-                .map_err(|e| Error(format!("graph at {}:{}: {e}", at.line, at.column)))?,
-        );
+        let mut graph = value::from_value::<Graph>(g)
+            .map(|mut graph| {
+                graph.set_sym_attrs(attrs);
+                graph.set_vars(vars);
+                graph.set_output_names(output_names);
+                graph.set_sym_defs(defs);
+                graph
+            })
+            .map_err(|e| Error(format!("graph at {}:{}: {e}", at.line, at.column)))?;
+        if opset < 2 {
+            crate::conv_layout::migrate_legacy_conv1d(&mut graph)
+                .map_err(|e| at_error(&at, format!("opset {opset} conv migration: {e}")))?;
+        }
+        module.graphs.push(graph);
     }
     Ok(module)
 }

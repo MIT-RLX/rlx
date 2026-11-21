@@ -49,7 +49,26 @@ impl TokenizerHandle {
 }
 
 /// Load a HF-format `tokenizer.json` from disk.
+///
+/// A model directory, or a `tokenizer.json` path that does not exist beside a
+/// `tiktoken.model` (Kimi-K2/K3, …), loads that TikToken file instead
+/// ([`crate::tiktoken::load_tiktoken_dir`]).
 pub fn load_tokenizer(path: &Path) -> Result<TokenizerHandle> {
+    let dir = if path.is_dir() {
+        Some(path)
+    } else if !path.exists() {
+        path.parent()
+    } else {
+        None
+    };
+    if let Some(dir) = dir {
+        if dir.join("tokenizer.json").is_file() {
+            return load_tokenizer(&dir.join("tokenizer.json"));
+        }
+        if dir.join("tiktoken.model").is_file() {
+            return crate::tiktoken::load_tiktoken_dir(dir);
+        }
+    }
     let raw = RawTokenizer::from_file(path)
         .map_err(|e| anyhow::anyhow!("loading tokenizer at {path:?}: {e}"))
         .with_context(|| format!("tokenizer.json at {path:?}"))?;

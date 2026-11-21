@@ -1368,6 +1368,9 @@ impl VulkanExecutable {
         // K / V with fewer heads than Q: this kernel reads them as `num_heads`
         // heads, so repeat them first (`ExpandSharedKvHeads`).
         let graph = rlx_opt::rlx_fusion::expand_shared_kv::ExpandSharedKvHeads.run(graph);
+        // This kernel has one head width: asymmetric (MLA) attention is padded
+        // to it, exactly (`PadAttentionWidth`).
+        let graph = rlx_opt::rlx_fusion::pad_attention_width::PadAttentionWidth.run(graph);
         let graph = rlx_opt::legalize_or_rewrite_for_backend(graph, SUPPORTED_OPS)
             .unwrap_or_else(|errs| panic!("{}", rlx_opt::format_legalize_error("vulkan", &errs)));
         let graph = rlx_cpu::rlx_maybe_unroll_scans!(graph, scan_unroll_max_length);
@@ -6520,13 +6523,16 @@ fn build_schedule(
                     .u(binder.off(arena, x))
                     .u(binder.off(arena, out))
                     .bytes();
+                // A workgroup per row, 2-D past the per-dimension limit.
+                let gx = rows.clamp(1, 65535);
+                let gy = rows.div_ceil(gx).max(1);
                 push_gpu_step(
                     &mut binder,
                     &mut steps,
                     &mut deps,
                     "topk",
                     push,
-                    groups1d(rows, 64),
+                    (gx as u32, gy as u32, 1),
                 );
             }
 

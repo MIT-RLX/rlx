@@ -46,7 +46,7 @@ fn run_case(
     // rlx-cpu's single-row Q2_0 path quantizes the activation to int8 (as
     // llama.cpp does), so it is not a reference for an f32 kernel: compare
     // Q2_0 against the dequantized weights multiplied exactly instead.
-    let reference = if ggml == rlx_gguf::GgmlType::Q2_0 {
+    let reference = if matches!(ggml, rlx_gguf::GgmlType::Q2_0 | rlx_gguf::GgmlType::PQ2_0) {
         let w = rlx_gguf::dequant_typed(ggml, &packed, k * n, "w").expect("dequant");
         (0..m * n)
             .map(|i| {
@@ -217,12 +217,13 @@ fn wgpu_gguf_dequant_matmul_prefill_matches_cpu() {
             5120,
             2e-2,
         ),
-        // Q2_0 (ternary, 128-elem blocks) through the cooperative 32-weight
+        // Q2_0 (ternary, 128-elem blocks: `PQ2_0`; ggml type 42 is group 64)
+        // through the cooperative 32-weight
         // sub-block GEMV: decode width at KittenTTS 2's projection sizes, and a
         // few rows.
         (
             QuantScheme::GgufQ2_0,
-            rlx_gguf::GgmlType::Q2_0,
+            rlx_gguf::GgmlType::PQ2_0,
             1,
             2048,
             6144,
@@ -230,7 +231,7 @@ fn wgpu_gguf_dequant_matmul_prefill_matches_cpu() {
         ),
         (
             QuantScheme::GgufQ2_0,
-            rlx_gguf::GgmlType::Q2_0,
+            rlx_gguf::GgmlType::PQ2_0,
             1,
             6144,
             2048,
@@ -238,7 +239,7 @@ fn wgpu_gguf_dequant_matmul_prefill_matches_cpu() {
         ),
         (
             QuantScheme::GgufQ2_0,
-            rlx_gguf::GgmlType::Q2_0,
+            rlx_gguf::GgmlType::PQ2_0,
             3,
             512,
             384,
