@@ -44,12 +44,18 @@ pub use ops::*;
 pub(crate) fn check_cmd_buf_status(cmd_buf: &crate::mtl::CommandBufferRef, where_: &str) {
     let status = cmd_buf.status();
     if status == crate::mtl::MTLCommandBufferStatus::Error {
+        // Metal's own error (timeout vs page fault vs out of memory) tells a
+        // too-long submission from memory pressure; the status alone cannot.
+        let detail = cmd_buf
+            .error_string()
+            .unwrap_or_else(|| "no NSError".to_string());
         panic!(
-            "rlx-metal: command buffer failed ({where_}): status=Error. This is a GPU-side \
-             failure (timeout / page fault / device error), not a data bug — it usually means \
-             the GPU was heavily contended by another process (concurrent Metal/MLX/wgpu \
-             workload) or the system was under thermal/power pressure. Retry once the GPU is \
-             free; set RLX_METAL_CMDBUF_TRACE=1 to log non-fatal near-misses too."
+            "rlx-metal: command buffer failed ({where_}): status=Error ({detail}). This is a \
+             GPU-side failure (timeout / page fault / device error), not a data bug — it \
+             usually means the GPU was heavily contended by another process (concurrent \
+             Metal/MLX/wgpu workload) or the system was under thermal/power or memory \
+             pressure. Retry once the GPU is free; set RLX_METAL_CMDBUF_TRACE=1 to log \
+             non-fatal near-misses too."
         );
     } else if rlx_ir::env::flag("RLX_METAL_CMDBUF_TRACE") {
         eprintln!("[rlx-metal] {where_}: command buffer status={status:?}");
@@ -614,6 +620,7 @@ impl MetalExecutable {
         // dispatch overlap — if this is no faster than the barriered/serial
         // path, overlap fundamentally can't help this workload.
         let concurrent_no_barrier = rlx_ir::env::flag("RLX_METAL_CONCURRENT_NOBARRIER");
+        let split_enc = rlx_ir::env::flag("RLX_METAL_CONCURRENT_SPLIT_ENC");
         #[allow(unused_assignments)]
         let mut enc_opened = 0usize;
         #[allow(unused_assignments)]
@@ -1494,9 +1501,7 @@ impl MetalExecutable {
             // NOT gated on `concurrent`, so it can be run under Serial as the
             // control: if Serial+split is correct but Concurrent+split is not,
             // the dispatch *type* is implicated, not the splitting itself.
-            if rlx_ir::env::flag("RLX_METAL_CONCURRENT_SPLIT_ENC")
-                && let Some(active) = enc.take()
-            {
+            if split_enc && let Some(active) = enc.take() {
                 active.end_encoding();
             }
             // Per-thunk dispatch type for the IDX_LO/HI bisection.
@@ -1766,7 +1771,8 @@ impl MetalExecutable {
                         continue;
                     }
                     let use_mps = crate::cost::hw_model().pick_sgemm(mu, ku, nu)
-                        == crate::cost::SgemmVariant::Mps;
+                        == crate::cost::SgemmVariant::Mps
+                        && !(matches!(dt, HalfFlag::F32) && crate::blas::small_n_gemv(mu, nu));
                     if a_f16 && !b_f16 && matches!(dt, HalfFlag::F32) {
                         // Mixed-precision backward: A is f16, B (upstream grad) is
                         // f32, C is f32. Read A as half in-kernel with f32 accumulate
@@ -2028,7 +2034,8 @@ impl MetalExecutable {
                     }
                     let (mu, ku, nu) = (m_scaled as usize, *kk as usize, *n as usize);
                     let use_mps = crate::cost::hw_model().pick_sgemm(mu, ku, nu)
-                        == crate::cost::SgemmVariant::Mps;
+                        == crate::cost::SgemmVariant::Mps
+                        && !(matches!(dt, HalfFlag::F32) && crate::blas::small_n_gemv(mu, nu));
                     let weight_split = crate::thunk::is_weight_off(*w)
                         || crate::thunk::is_weight_off(*bias)
                         || crate::thunk::is_weight_off(*a)
@@ -6693,6 +6700,42 @@ impl MetalExecutable {
                     }
                     cmd_buf = dev.queue.new_command_buffer().to_owned();
                 }
+                Thunk::GatherElements {
+                    data,
+                    idx,
+                    dst,
+                    idx_i64,
+                    axis,
+                    out_dims,
+                    data_dims,
+                } => {
+                    let total: u32 = out_dims.iter().product();
+                    let mut meta = vec![out_dims.len() as u32, *axis, *idx_i64 as u32, total];
+                    meta.extend_from_slice(out_dims);
+                    meta.extend_from_slice(data_dims);
+                    let (d_buf, d_off) = self.resolve_off(*data);
+                    let (i_buf, i_off) = self.resolve_off(*idx);
+                    let (o_buf, o_off) = self.resolve_off(*dst);
+                    let enc = e!();
+                    enc.set_compute_pipeline_state(&k.gather_elements_b32);
+                    enc.set_buffer(0, Some(d_buf), d_off as u64);
+                    enc.set_buffer(1, Some(i_buf), i_off as u64);
+                    enc.set_buffer(2, Some(o_buf), o_off as u64);
+                    enc.set_bytes(3, (meta.len() * 4) as u64, meta.as_ptr() as *const _);
+                    enc.dispatch_threads(
+                        crate::mtl::MTLSize {
+                            width: total as u64,
+                            height: 1,
+                            depth: 1,
+                        },
+                        crate::mtl::MTLSize {
+                            width: 256u64.min(total as u64),
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                }
+
                 Thunk::CpuIndexing { thunk } => {
                     end_msl!();
                     cmd_buf.commit();
@@ -8072,6 +8115,11 @@ impl MetalExecutable {
                         && k_u.is_multiple_of(256)
                         && matches!(scheme, rlx_ir::QuantScheme::GgufIQ1M)
                         && !rlx_ir::env::flag("RLX_METAL_IQ1M_FUSED_DISABLE");
+                    let use_fused_iq4_xs_mv = use_gpu_dequant
+                        && m_u == 1
+                        && k_u.is_multiple_of(256)
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufIQ4XS)
+                        && !rlx_ir::env::flag("RLX_METAL_IQ4XS_FUSED_DISABLE");
                     // Simdgroup-cooperative variant: 8 outputs per simdgroup
                     // with simd_sum. Requires n%8==0. Off-switch:
                     // RLX_METAL_Q4K_SG_DISABLE=1.
@@ -8129,6 +8177,8 @@ impl MetalExecutable {
                     //            m=126 6128/5383
                     // 96 sits just below both crossovers. Shared by Q4_K, Q5_K,
                     // Q6_K and Q8_0 — same kernel shape, same measured knee.
+                    // `gguf_fused_gemm_max_m` (ops.rs) is the same cap, read by
+                    // `dequant_gguf_scratch_bytes` to size the f32 scratch.
                     let q4k_gemm_max_m = match (fused_gemm_max_m_env, q4k_xs_ok) {
                         (Some(v), _) => v,
                         (None, true) => 96,
@@ -8257,12 +8307,82 @@ impl MetalExecutable {
                     // no dequant scratch, so a zero `dequant_scratch_off` (left
                     // unallocated for Q1_0-only graphs to save ~5 GiB) must NOT
                     // divert them to the host path.
+                    // Packed BF16 (`[n, k]`, no generic dequant): the GEMV at
+                    // m == 1, else widened into the dequant scratch for an MPS
+                    // GEMM. Either reads the weight buffer, so such a weight
+                    // can be shared across executables.
+                    let f32_io = !*x_f16 && !*dst_f16;
+                    let bf16_gpu = use_gpu_dequant
+                        && f32_io
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufBF16);
+                    let decode_gemv = gguf_decode_gemv_taken(*scheme, m_u, k_u, f32_io);
                     let needs_scratch = !(use_fused_q1_0_mv
                         || use_fused_q1_0_mm
                         || use_fused_g8_0_mv
                         || use_fused_ptq1_0_mv
-                        || use_fused_fp8b128_mv);
-                    if !use_gpu_dequant
+                        || use_fused_fp8b128_mv
+                        || decode_gemv
+                        || gguf_fused_gemm_taken(*scheme, m_u, k_u));
+                    let (w_chain_buf, w_chain) = self.resolve_off(*w_q);
+                    if bf16_gpu && (decode_gemv || self.dequant_scratch_off != 0) {
+                        let (w_buf, w_raw) = self.resolve_off(*w_q);
+                        if decode_gemv {
+                            encode_bf16_mv_f32_sg(
+                                e!(),
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                k_u,
+                                n_u,
+                            );
+                        } else {
+                            // A row tile at a time (`gguf_scratch_tile_rows`).
+                            let rows = gguf_scratch_tile_rows(k_u, n_u);
+                            let mut n0 = 0;
+                            while n0 < n_u {
+                                let t = rows.min(n_u - n0);
+                                let len = (k_u * t) as u32;
+                                let enc = e!();
+                                enc.set_compute_pipeline_state(&k.bf16_unpack_f32);
+                                enc.set_buffer(0, Some(w_buf), (w_raw + n0 * k_u * 2) as u64);
+                                enc.set_buffer(
+                                    1,
+                                    Some(&self.arena.buffer),
+                                    self.dequant_scratch_off as u64,
+                                );
+                                enc.set_bytes(2, 4, &len as *const u32 as *const _);
+                                enc.dispatch_threads(
+                                    crate::mtl::MTLSize {
+                                        width: len as u64,
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                    crate::mtl::MTLSize {
+                                        width: 256u64.min(len as u64).max(1),
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                );
+                                end_msl!();
+                                crate::mps_blas::encode_mps_sgemm_bt_cols(
+                                    &cmd_buf,
+                                    &self.arena.buffer,
+                                    *x,
+                                    self.dequant_scratch_off,
+                                    *dst,
+                                    m_u,
+                                    k_u,
+                                    n_u,
+                                    n0,
+                                    t,
+                                );
+                                n0 += t;
+                            }
+                        }
+                    } else if !use_gpu_dequant
                         || (needs_scratch && self.dequant_scratch_off == 0)
                         || !has_metal_dequant_kernel(*scheme)
                     {
@@ -8295,7 +8415,14 @@ impl MetalExecutable {
                             || use_fused_ptq1_0_mv
                             || use_q1_0_mv_sg
                             || use_fused_q1_0_mv
-                            || use_fused_q1_0_mm)
+                            || use_fused_q1_0_mm
+                            // K-quant / IQ kernels below: `bind_gguf_weight`.
+                            || !matches!(
+                                scheme,
+                                rlx_ir::QuantScheme::GgufQ8_0
+                                    | rlx_ir::QuantScheme::GgufNVFP4
+                                    | rlx_ir::QuantScheme::GgufMXFP4
+                            ))
                     {
                         // In the shared weight buffer: only the Q8_0 GEMV and the
                         // generic dequant bind it (compile guarantees f32 x / dst).
@@ -8356,60 +8483,128 @@ impl MetalExecutable {
                                 n_u,
                             );
                         } else {
-                            let enc = e!();
-                            encode_dequant_gguf(
-                                enc,
-                                k,
-                                &self.arena.buffer,
-                                w_buf,
-                                w_raw,
-                                self.dequant_scratch_off,
-                                *scheme,
-                                k_u,
-                                n_u,
-                            );
-                            end_msl!();
-                            crate::mps_blas::encode_mps_sgemm_bt(
-                                &cmd_buf,
-                                &self.arena.buffer,
-                                *x,
-                                self.dequant_scratch_off,
-                                *dst,
-                                m_u,
-                                k_u,
-                                n_u,
-                            );
+                            // A row tile at a time (`gguf_scratch_tile_rows`): GGUF rows are
+                            // whole blocks, so a tile starts `n0 · row_bytes` into the weight.
+                            let rows = gguf_scratch_tile_rows(k_u, n_u);
+                            let row_bytes = k_u / scheme.gguf_block_size() as usize
+                                * scheme.gguf_block_bytes() as usize;
+                            let mut n0 = 0;
+                            while n0 < n_u {
+                                let t = rows.min(n_u - n0);
+                                let enc = e!();
+                                encode_dequant_gguf(
+                                    enc,
+                                    k,
+                                    &self.arena.buffer,
+                                    w_buf,
+                                    w_raw + n0 * row_bytes,
+                                    self.dequant_scratch_off,
+                                    *scheme,
+                                    k_u,
+                                    t,
+                                );
+                                end_msl!();
+                                // B is [t,k] row-major in scratch; use MPS with B^T.
+                                crate::mps_blas::encode_mps_sgemm_bt_cols(
+                                    &cmd_buf,
+                                    &self.arena.buffer,
+                                    *x,
+                                    self.dequant_scratch_off,
+                                    *dst,
+                                    m_u,
+                                    k_u,
+                                    n_u,
+                                    n0,
+                                    t,
+                                );
+                                n0 += t;
+                            }
                         }
                     } else if use_q4k_mv_sg {
                         let enc = e!();
-                        encode_q4k_mv_f32_sg(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q4k_mv_f32_sg(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_q4k_mv {
                         let enc = e!();
-                        encode_q4k_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q4k_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_q5k_mv_sg {
                         let enc = e!();
-                        encode_q5k_mv_f32_sg(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q5k_mv_f32_sg(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_q5k_mv {
                         let enc = e!();
-                        encode_q5k_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q5k_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_fused_q2k_mv {
                         let enc = e!();
-                        encode_q2k_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q2k_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_q3k_mv_sg {
                         let enc = e!();
-                        encode_q3k_mv_f32_sg(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q3k_mv_f32_sg(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_q3k_mv {
                         let enc = e!();
-                        encode_q3k_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q3k_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_q6k_mv_sg {
                         let enc = e!();
-                        encode_q6k_mv_f32_sg(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q6k_mv_f32_sg(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_q6k_mv {
                         let enc = e!();
-                        encode_q6k_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q6k_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_q8_0_mv_sg {
                         let enc = e!();
-                        encode_q8_0_mv_f32_sg(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q8_0_mv_f32_sg(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_fp8b128_mv {
                         let (w_buf, w_raw) = self.resolve_off(*w_q);
                         let enc = e!();
@@ -8428,51 +8623,168 @@ impl MetalExecutable {
                         );
                     } else if use_q4_0_mv_sg {
                         let enc = e!();
-                        encode_q4_0_mv_f32_sg(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q4_0_mv_f32_sg(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_q4_0_mv {
                         let enc = e!();
-                        encode_q4_0_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q4_0_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_q4_1_mv_sg {
                         let enc = e!();
-                        encode_q4_1_mv_f32_sg(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q4_1_mv_f32_sg(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_q4_1_mv {
                         let enc = e!();
-                        encode_q4_1_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q4_1_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_fused_q8_0_mv {
                         let enc = e!();
-                        encode_q8_0_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q8_0_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_fused_iq4_nl_mv {
                         let enc = e!();
-                        encode_iq4_nl_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq4_nl_mv_f32(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_iq2_xxs_mv {
                         let enc = e!();
-                        encode_iq2_xxs_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq2_xxs_mv_f32(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_iq2_xs_mv {
                         let enc = e!();
-                        encode_iq2_xs_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq2_xs_mv_f32(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_iq3_xxs_mv {
                         let enc = e!();
-                        encode_iq3_xxs_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq3_xxs_mv_f32(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_iq2_s_mv {
                         let enc = e!();
-                        encode_iq2_s_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq2_s_mv_f32(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_iq3_s_mv {
                         let enc = e!();
-                        encode_iq3_s_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq3_s_mv_f32(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_iq1_s_mv {
                         let enc = e!();
-                        encode_iq1_s_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq1_s_mv_f32(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_iq1_m_mv {
                         let enc = e!();
-                        encode_iq1_m_mv_f32(enc, k, &self.arena.buffer, *x, *w_q, *dst, k_u, n_u);
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq1_m_mv_f32(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
+                    } else if use_fused_iq4_xs_mv {
+                        let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_iq4_xs_mv_f32_sg(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            k_u,
+                            n_u,
+                        );
                     } else if use_fused_q4k_mm_xs {
                         let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
                         encode_qk_mm_f32_xs(
                             enc,
                             &k.q4k_mm_f32_xs,
                             &self.arena.buffer,
                             *x,
-                            *w_q,
+                            w_chain,
                             *dst,
                             m_u,
                             k_u,
@@ -8480,12 +8792,13 @@ impl MetalExecutable {
                         );
                     } else if use_q8_0_mm_sg {
                         let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
                         encode_q8_0_mm_f32_sg(
                             enc,
                             k,
                             &self.arena.buffer,
                             *x,
-                            *w_q,
+                            w_chain,
                             *dst,
                             m_u,
                             k_u,
@@ -8493,12 +8806,13 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q8_0_mm_xs {
                         let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
                         encode_qk_mm_f32_xs(
                             enc,
                             &k.q8_0_mm_f32_xs,
                             &self.arena.buffer,
                             *x,
-                            *w_q,
+                            w_chain,
                             *dst,
                             m_u,
                             k_u,
@@ -8506,12 +8820,13 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q5k_mm_xs {
                         let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
                         encode_qk_mm_f32_xs(
                             enc,
                             &k.q5k_mm_f32_xs,
                             &self.arena.buffer,
                             *x,
-                            *w_q,
+                            w_chain,
                             *dst,
                             m_u,
                             k_u,
@@ -8519,12 +8834,13 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q4k_mm {
                         let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
                         encode_qk_mm_f32(
                             enc,
                             &k.q4k_mm_f32,
                             &self.arena.buffer,
                             *x,
-                            *w_q,
+                            w_chain,
                             *dst,
                             m_u,
                             k_u,
@@ -8532,12 +8848,13 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q6k_mm_xs {
                         let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
                         encode_qk_mm_f32_xs(
                             enc,
                             &k.q6k_mm_f32_xs,
                             &self.arena.buffer,
                             *x,
-                            *w_q,
+                            w_chain,
                             *dst,
                             m_u,
                             k_u,
@@ -8545,12 +8862,13 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q6k_mm {
                         let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
                         encode_qk_mm_f32(
                             enc,
                             &k.q6k_mm_f32,
                             &self.arena.buffer,
                             *x,
-                            *w_q,
+                            w_chain,
                             *dst,
                             m_u,
                             k_u,
@@ -8717,30 +9035,42 @@ impl MetalExecutable {
                         );
                     } else {
                         let (w_buf, w_raw) = self.resolve_off(*w_q);
-                        let enc = e!();
-                        encode_dequant_gguf(
-                            enc,
-                            k,
-                            &self.arena.buffer,
-                            w_buf,
-                            w_raw,
-                            self.dequant_scratch_off,
-                            *scheme,
-                            k_u,
-                            n_u,
-                        );
-                        end_msl!();
-                        // B is [n,k] row-major in scratch; use MPS with B^T.
-                        crate::mps_blas::encode_mps_sgemm_bt(
-                            &cmd_buf,
-                            &self.arena.buffer,
-                            *x,
-                            self.dequant_scratch_off,
-                            *dst,
-                            m_u,
-                            k_u,
-                            n_u,
-                        );
+                        // A row tile at a time (`gguf_scratch_tile_rows`): GGUF rows are
+                        // whole blocks, so a tile starts `n0 · row_bytes` into the weight.
+                        let rows = gguf_scratch_tile_rows(k_u, n_u);
+                        let row_bytes = k_u / scheme.gguf_block_size() as usize
+                            * scheme.gguf_block_bytes() as usize;
+                        let mut n0 = 0;
+                        while n0 < n_u {
+                            let t = rows.min(n_u - n0);
+                            let enc = e!();
+                            encode_dequant_gguf(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                w_raw + n0 * row_bytes,
+                                self.dequant_scratch_off,
+                                *scheme,
+                                k_u,
+                                t,
+                            );
+                            end_msl!();
+                            // B is [t,k] row-major in scratch; use MPS with B^T.
+                            crate::mps_blas::encode_mps_sgemm_bt_cols(
+                                &cmd_buf,
+                                &self.arena.buffer,
+                                *x,
+                                self.dequant_scratch_off,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                                n0,
+                                t,
+                            );
+                            n0 += t;
+                        }
                     }
                 }
 
@@ -8784,28 +9114,36 @@ impl MetalExecutable {
                     {
                         // Simdgroup-cooperative Q4_K swiglu (~5× the naive
                         // one-thread-per-row path). f32 x/dst only.
+                        // Both weights come from one buffer (`fuse_decode_mlp`).
+                        let (w_buf, gate_raw) = self.resolve_off(*gate_w);
+                        let (_, up_raw) = self.resolve_off(*up_w);
                         let enc = e!();
-                        encode_q4k_swiglu_mv_f32_sg(
+                        bind_gguf_weight(enc, w_buf);
+                        encode_q4k_glu_mv_f32_sg(
                             enc,
-                            k,
+                            &k.q4k_swiglu_mv_f32_sg,
                             &self.arena.buffer,
                             *x,
-                            *gate_w,
-                            *up_w,
+                            gate_raw,
+                            up_raw,
                             *dst,
                             *kk as usize,
                             *n as usize,
                         );
                     } else {
+                        // Both weights come from one buffer (`fuse_decode_mlp`).
+                        let (w_buf, gate_raw) = self.resolve_off(*gate_w);
+                        let (_, up_raw) = self.resolve_off(*up_w);
                         let enc = e!();
+                        bind_gguf_weight(enc, w_buf);
                         encode_fused_mlp_gate_up_swiglu(
                             enc,
                             k,
                             &self.arena.buffer,
                             *scheme,
                             *x,
-                            *gate_w,
-                            *up_w,
+                            gate_raw,
+                            up_raw,
                             *dst,
                             *kk as usize,
                             *n as usize,
@@ -8822,19 +9160,39 @@ impl MetalExecutable {
                     n,
                     scheme,
                 } => {
+                    // Both weights come from one buffer (`fuse_decode_mlp`).
+                    let (w_buf, gate_raw) = self.resolve_off(*gate_w);
+                    let (_, up_raw) = self.resolve_off(*up_w);
                     let enc = e!();
-                    encode_fused_mlp_gate_up_gelu(
-                        enc,
-                        k,
-                        &self.arena.buffer,
-                        *scheme,
-                        *x,
-                        *gate_w,
-                        *up_w,
-                        *dst,
-                        *kk as usize,
-                        *n as usize,
-                    );
+                    bind_gguf_weight(enc, w_buf);
+                    if matches!(scheme, rlx_ir::QuantScheme::GgufQ4K)
+                        && rlx_ir::env::var("RLX_METAL_MLP_SG").as_deref() != Some("0")
+                    {
+                        encode_q4k_glu_mv_f32_sg(
+                            enc,
+                            &k.q4k_gelu_mv_f32_sg,
+                            &self.arena.buffer,
+                            *x,
+                            gate_raw,
+                            up_raw,
+                            *dst,
+                            *kk as usize,
+                            *n as usize,
+                        );
+                    } else {
+                        encode_fused_mlp_gate_up_gelu(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            *scheme,
+                            *x,
+                            gate_raw,
+                            up_raw,
+                            *dst,
+                            *kk as usize,
+                            *n as usize,
+                        );
+                    }
                 }
 
                 Thunk::FusedMlpDownResidual {
@@ -8871,25 +9229,34 @@ impl MetalExecutable {
                             *dst_f16,
                             *res_f16,
                         );
-                    } else if matches!(scheme, rlx_ir::QuantScheme::GgufQ4K)
-                        && !*x_f16
+                    } else if matches!(
+                        scheme,
+                        rlx_ir::QuantScheme::GgufQ4K | rlx_ir::QuantScheme::GgufQ6K
+                    ) && !*x_f16
                         && !*dst_f16
                         && !*res_f16
                         && rlx_ir::env::var("RLX_METAL_MLP_SG").as_deref() != Some("0")
                     {
-                        // Simdgroup-cooperative Q4_K down+residual (~5× the naive
+                        // Simdgroup-cooperative Q4_K / Q6_K down+residual (~5× the naive
                         // one-thread-per-row path). f32 x/dst/res only.
+                        let (pipeline, nr0) = match scheme {
+                            rlx_ir::QuantScheme::GgufQ4K => (&k.q4k_mv_residual_f32_sg, 2),
+                            _ => (&k.q6k_mv_residual_f32_sg, 1),
+                        };
+                        let (w_buf, w_raw) = self.resolve_off(*w);
                         let enc = e!();
-                        encode_q4k_mv_residual_f32_sg(
+                        bind_gguf_weight(enc, w_buf);
+                        encode_qk_mv_residual_f32_sg(
                             enc,
-                            k,
+                            pipeline,
                             &self.arena.buffer,
                             *x,
-                            *w,
+                            w_raw,
                             *res,
                             *dst,
                             *kk as usize,
                             *n as usize,
+                            nr0,
                         );
                         end_msl!();
                     } else {
@@ -8902,13 +9269,15 @@ impl MetalExecutable {
                                  (fuse_decode_mlp only emits Q4_K / Q5_0 / Q6_K / Q1_0)"
                             ),
                         };
+                        let (w_buf, w_raw) = self.resolve_off(*w);
                         let enc = e!();
+                        bind_gguf_weight(enc, w_buf);
                         encode_q4k_mv_residual_f32(
                             enc,
                             pipeline,
                             &self.arena.buffer,
                             *x,
-                            *w,
+                            w_raw,
                             *res,
                             *dst,
                             *kk as usize,
@@ -8940,9 +9309,13 @@ impl MetalExecutable {
                     // shares it only when every path below stays on the GPU).
                     let w_ext = crate::thunk::is_weight_off(*w_q);
                     let (w_buf, w_raw) = self.resolve_off(*w_q);
-                    if !use_gpu_dequant
-                        || self.dequant_scratch_off == 0
-                        || !has_metal_dequant_kernel(*scheme)
+                    // Checked first: the routed GEMV needs neither the dequant
+                    // scratch nor a generic dequant kernel (GGUF BF16 has none).
+                    let routed = use_gpu_dequant && grouped_mv_routed_ok(*scheme, k_u);
+                    if !routed
+                        && (!use_gpu_dequant
+                            || self.dequant_scratch_off == 0
+                            || !has_metal_dequant_kernel(*scheme))
                     {
                         assert!(
                             !w_ext,
@@ -8960,7 +9333,7 @@ impl MetalExecutable {
                             num_experts: ne,
                             scheme: *scheme,
                         });
-                    } else if grouped_mv_routed_ok(*scheme, k_u) {
+                    } else if routed {
                         // Expert per row read on the GPU: no flush, one dispatch.
                         encode_grouped_mv_routed(
                             e!(),
@@ -8977,14 +9350,7 @@ impl MetalExecutable {
                             ne,
                             *scheme,
                         );
-                    } else if dequant_grouped_can_encode_per_row(*scheme, k_u)
-                        && (!w_ext
-                            || matches!(
-                                scheme,
-                                rlx_ir::quant::QuantScheme::GgufQ8_0
-                                    | rlx_ir::quant::QuantScheme::GgufNVFP4
-                            ))
-                    {
+                    } else if dequant_grouped_can_encode_per_row(*scheme, k_u) {
                         // Decode / K-quant fast path: per-token fused GEMV on the
                         // parent encoder — no host sort, no private cmd_buf.
                         //

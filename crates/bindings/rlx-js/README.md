@@ -107,7 +107,19 @@ slower than the JS it replaced.
 `rlx.Trainer` differentiates the loss graph once, compiles it once, holds the
 weights, and returns a scalar loss per step. The optimizer is `rlx-optim`:
 Adam, AdamW, Lion, Muon, SOAP, Sophia, LAMB, MARS, RAdam, NAdamW, QHAdamW,
-Adafactor, SGD.
+Adafactor, SGD. They compose: `chain` builds an optimizer from pieces, `groups`
+gives parts of the model their own (first match wins):
+
+```js
+optimizer: {
+  kind: "groups",
+  default: { kind: "adamw", lr: 3e-4 },
+  groups: [
+    { ndim: 2, optimizer: { kind: "chain", lr: 0.02, pieces: [
+      { piece: "clipNorm", max: 1.0 }, "muon", { piece: "trustCap", rho: 0.05 }] } },
+  ],
+}
+```
 
 ```js
 const t = new rlx.Trainer(buildLoss(), {

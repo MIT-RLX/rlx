@@ -42,6 +42,8 @@ path = "src/lib.rs"
 # rlx-cuda's `cpp/cpu_dispatch.cpp` and HIP-CPU at `rlx-cuda/docker/vendor/HIP-CPU`.
 [features]
 default = []
+# RCCL device collectives (`rccl` module); librccl is opened at run time.
+rccl = []
 native-splat = []
 hip-cpu-validate = ["dep:cc"]
 # Build the tiled `matmul` entry point FROM a typed `KernelSchedule` (see

@@ -217,3 +217,196 @@ fn sample(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     }
     arena[params.out_off + row] = f32(picked);
 }
+
+// `sample` with a 256-thread workgroup per row (rlx-cuda's `sample_row`).
+// The serial kernel's top-k / top-p loop rescans the row once per kept
+// token; here the kept set — the m largest probabilities, ties by index, as
+// the serial picks — comes from a binary search over the (non-negative, so
+// monotone) f32 bit patterns, each probe one workgroup-wide count or sum.
+// Same temperature, softmax, Threefry key and Gumbel-max draw (ties to the
+// lower index). Reduction results are read with `workgroupUniformLoad`, so
+// the search loops stay in uniform control flow.
+var<workgroup> sr_f: array<f32, 256>;
+var<workgroup> sr_u: array<u32, 256>;
+var<workgroup> sr_res_f: f32;
+var<workgroup> sr_res_u: u32;
+
+fn sr_sum(v: f32, t: u32) -> f32 {
+    sr_f[t] = v;
+    workgroupBarrier();
+    for (var h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) { sr_f[t] = sr_f[t] + sr_f[t + h]; }
+        workgroupBarrier();
+    }
+    if (t == 0u) { sr_res_f = sr_f[0]; }
+    return workgroupUniformLoad(&sr_res_f);
+}
+
+fn sr_max(v: f32, t: u32) -> f32 {
+    sr_f[t] = v;
+    workgroupBarrier();
+    for (var h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) { sr_f[t] = max(sr_f[t], sr_f[t + h]); }
+        workgroupBarrier();
+    }
+    if (t == 0u) { sr_res_f = sr_f[0]; }
+    return workgroupUniformLoad(&sr_res_f);
+}
+
+fn sr_count(v: u32, t: u32) -> u32 {
+    sr_u[t] = v;
+    workgroupBarrier();
+    for (var h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) { sr_u[t] = sr_u[t] + sr_u[t + h]; }
+        workgroupBarrier();
+    }
+    if (t == 0u) { sr_res_u = sr_u[0]; }
+    return workgroupUniformLoad(&sr_res_u);
+}
+
+fn sr_count_ge(base: u32, x: u32, t: u32) -> u32 {
+    var c = 0u;
+    for (var i = t; i < params.inner; i += 256u) {
+        c += select(0u, 1u, bitcast<u32>(arena[base + i]) >= x);
+    }
+    return sr_count(c, t);
+}
+
+fn sr_sum_ge(base: u32, x: u32, t: u32) -> f32 {
+    var s = 0.0;
+    for (var i = t; i < params.inner; i += 256u) {
+        let p = arena[base + i];
+        if (bitcast<u32>(p) >= x) { s += p; }
+    }
+    return sr_sum(s, t);
+}
+
+@compute @workgroup_size(256)
+fn sample_row(
+    @builtin(local_invocation_index) t: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let row = wid.x;
+    let inner = params.inner;
+    let base = params.in_off + row * inner;
+    let temp = bitcast<f32>(params.temp_bits);
+    let top_p = bitcast<f32>(params.top_p_bits);
+    let inv_temp = rlx_div_rn(1.0, max(temp, 1e-6));
+
+    var m: f32 = NEG_INF;
+    for (var i = t; i < inner; i += 256u) {
+        let v = arena[base + i] * inv_temp;
+        arena[base + i] = v;
+        m = max(m, v);
+    }
+    m = sr_max(m, t);
+    var se: f32 = 0.0;
+    for (var i = t; i < inner; i += 256u) {
+        let e = rlx_exp(arena[base + i] - m);
+        arena[base + i] = e;
+        se += e;
+    }
+    let inv_sum = rlx_div_rn(1.0, sr_sum(se, t));
+    for (var i = t; i < inner; i += 256u) {
+        arena[base + i] = arena[base + i] * inv_sum;
+    }
+    storageBarrier();
+
+    let need_filter = (params.top_k > 0u) || (top_p < 1.0 && top_p > 0.0);
+    if (need_filter) {
+        var mm = select(inner, params.top_k, params.top_k > 0u && params.top_k < inner);
+        if (top_p < 1.0 && top_p > 0.0) {
+            if (sr_sum_ge(base, 0u, t) >= top_p) {
+                var lo = 0u;
+                var hi = 0x7f800000u;
+                loop {
+                    if (hi - lo <= 1u) { break; }
+                    let mid = lo + (hi - lo) / 2u;
+                    if (sr_sum_ge(base, mid, t) >= top_p) { lo = mid; } else { hi = mid; }
+                }
+                let above = sr_sum_ge(base, lo + 1u, t);
+                let c_above = sr_count_ge(base, lo + 1u, t);
+                let c_eq = sr_count_ge(base, lo, t) - c_above;
+                let val = bitcast<f32>(lo);
+                var need = c_eq;
+                if (val > 0.0) {
+                    let r = ceil((top_p - above) / val);
+                    need = select(select(u32(r), c_eq, r > f32(c_eq)), 1u, r < 1.0);
+                }
+                mm = min(mm, c_above + need);
+            }
+        }
+        var lo = 0u;
+        var hi = 0x7f800000u;
+        loop {
+            if (hi - lo <= 1u) { break; }
+            let mid = lo + (hi - lo) / 2u;
+            if (sr_count_ge(base, mid, t) >= mm) { lo = mid; } else { hi = mid; }
+        }
+        let c_above = sr_count_ge(base, lo + 1u, t);
+        let ties_kept = mm - c_above;
+        var kept: f32 = 0.0;
+        var tie_base = 0u;
+        for (var start = 0u; start < inner; start += 256u) {
+            let i = start + t;
+            var v: f32 = 0.0;
+            if (i < inner) { v = arena[base + i]; }
+            let b = bitcast<u32>(v);
+            let is_tie = select(0u, 1u, i < inner && b == lo);
+            sr_u[t] = is_tie;
+            workgroupBarrier();
+            for (var d = 1u; d < 256u; d <<= 1u) {
+                var x = 0u;
+                if (t >= d) { x = sr_u[t - d]; }
+                workgroupBarrier();
+                sr_u[t] = sr_u[t] + x;
+                workgroupBarrier();
+            }
+            let rank = tie_base + sr_u[t] - is_tie;
+            if (t == 255u) { sr_res_u = sr_u[255]; }
+            let chunk_ties = workgroupUniformLoad(&sr_res_u);
+            if (i < inner) {
+                if (b > lo || (is_tie == 1u && rank < ties_kept)) {
+                    kept += v;
+                } else {
+                    arena[base + i] = 0.0;
+                }
+            }
+            tie_base += chunk_ties;
+        }
+        let inv_new = rlx_div_rn(1.0, max(sr_sum(kept, t), 1e-12));
+        for (var i = t; i < inner; i += 256u) {
+            arena[base + i] = arena[base + i] * inv_new;
+        }
+        storageBarrier();
+    }
+
+    let key = threefry2x32_20(vec2<u32>(0u, 0u), vec2<u32>(params.seed_lo, params.seed_hi));
+    var best: f32 = NEG_INF;
+    var pick = 0u;
+    for (var i = t; i < inner; i += 256u) {
+        let p = arena[base + i];
+        if (p <= 0.0) { continue; }
+        let rng2 = threefry2x32_20(vec2<u32>(row, i), key);
+        let u: f32 = f32(rng2.x >> 8u) / 16777216.0;
+        let g: f32 = -rlx_log(-rlx_log(max(u, 1e-30)));
+        let score: f32 = rlx_log(p) + g;
+        if (score > best) { best = score; pick = i; }
+    }
+    // Workgroup argmax, ties to the lower index (the serial scan's first max).
+    sr_f[t] = best;
+    sr_u[t] = pick;
+    workgroupBarrier();
+    for (var h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) {
+            let a = sr_f[t];
+            let c = sr_f[t + h];
+            if (c > a || (c == a && sr_u[t + h] < sr_u[t])) {
+                sr_f[t] = c;
+                sr_u[t] = sr_u[t + h];
+            }
+        }
+        workgroupBarrier();
+    }
+    if (t == 0u) { arena[params.out_off + row] = f32(sr_u[0]); }
+}

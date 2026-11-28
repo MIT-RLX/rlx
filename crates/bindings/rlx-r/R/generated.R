@@ -2372,6 +2372,13 @@ Group <- .generator("Group", list(
     r <- .Call(R_rlx_model_embed, self, a_texts, length(a_texts), if (is.null(options)) NULL else .json(options))
     .check(r[[1]])
     .decode(r[[2]])
+  },
+  # The answer to JSON `params` (any JSON), for a package whose program
+  # answers `solve`.
+  `solve` = function(self, params, options = NULL) {
+    r <- .Call(R_rlx_model_solve, self, .json(params), if (is.null(options)) NULL else .json(options))
+    .check(r[[1]])
+    .decode(r[[2]])
   }
 )
 

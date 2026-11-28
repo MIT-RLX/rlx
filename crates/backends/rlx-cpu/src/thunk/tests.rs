@@ -7872,3 +7872,65 @@ fn decode_attention_lane_dots_are_bit_identical() {
         assert_eq!(g.to_bits(), dot.to_bits(), "key {ki}: {g} vs {dot}");
     }
 }
+
+/// Every permutation of a few rank-3–5 shapes equals the direct index
+/// transpose — covering each fast branch of `Thunk::Transpose` (row copies
+/// with an incrementally tracked source, the tiled plane transpose for a
+/// contiguous input axis that is not last, the strided-row walk), their
+/// partial tiles, and their parallel splits.
+#[test]
+fn transpose_permutations_match_index_reference() {
+    use rlx_ir::infer::GraphExt;
+    fn perms(n: usize) -> Vec<Vec<usize>> {
+        if n == 1 {
+            return vec![vec![0]];
+        }
+        let mut out = Vec::new();
+        for p in perms(n - 1) {
+            for at in 0..n {
+                let mut q = p.clone();
+                q.insert(at, n - 1);
+                out.push(q);
+            }
+        }
+        out
+    }
+    for dims in [
+        vec![8usize, 32, 2, 32],
+        vec![2, 1024, 8],
+        vec![3, 9, 17],
+        vec![5, 8, 3, 12],
+        vec![2, 3, 9, 4, 10],
+        // large enough for the parallel paths (chunks start mid-run)
+        vec![4, 701, 64],
+        vec![16, 64, 3, 49],
+    ] {
+        let rank = dims.len();
+        let total: usize = dims.iter().product();
+        let x: Vec<f32> = (0..total).map(|v| v as f32).collect();
+        let mut in_strides = vec![1usize; rank];
+        for d in (0..rank - 1).rev() {
+            in_strides[d] = in_strides[d + 1] * dims[d + 1];
+        }
+        for perm in perms(rank) {
+            let mut g = Graph::new("transpose");
+            let xi = g.input("x", Shape::new(&dims, DType::F32));
+            let y = g.transpose_(xi, perm.clone());
+            g.set_outputs(vec![y]);
+            let got = run_graph(&g, &[(xi, &x)], y, total);
+            let out_dims: Vec<usize> = perm.iter().map(|&p| dims[p]).collect();
+            let mut idx = vec![0usize; rank];
+            for (o, &v) in got.iter().enumerate() {
+                let src: usize = (0..rank).map(|d| idx[d] * in_strides[perm[d]]).sum();
+                assert_eq!(v, x[src], "dims {dims:?} perm {perm:?} at {o}");
+                for d in (0..rank).rev() {
+                    idx[d] += 1;
+                    if idx[d] < out_dims[d] {
+                        break;
+                    }
+                    idx[d] = 0;
+                }
+            }
+        }
+    }
+}

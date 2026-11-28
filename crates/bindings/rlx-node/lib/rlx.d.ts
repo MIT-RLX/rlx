@@ -1287,6 +1287,11 @@ export class Model {
    * One vector per text ([[f32, …], …]), for an embedding model.
    */
   embed(texts: string[], opts?: { options?: unknown }): unknown;
+  /**
+   * The answer to JSON `params` (any JSON), for a package whose program
+   * answers `solve`.
+   */
+  solve(params: unknown, opts?: { options?: unknown }): unknown;
 }
 
 /**

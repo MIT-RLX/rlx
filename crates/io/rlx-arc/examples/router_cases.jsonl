@@ -1,0 +1,90 @@
+{"entry": "units.length", "query": "the rope is 57 ft, I want it in metres", "params": {"value": 57, "from": "ft", "to": "m"}}
+{"entry": "units.length", "query": "3.9 kilometers come out to how many yards", "params": {"value": 3.9, "from": "km", "to": "yd"}}
+{"entry": "units.length", "query": "a shelf 112 cm wide, in inches?", "params": {"value": 112, "from": "cm", "to": "in"}}
+{"entry": "units.length", "query": "restate 16 yards as centimetres", "params": {"value": 16, "from": "yd", "to": "cm"}}
+{"entry": "units.length", "query": "our hike was 13.6 miles; tell me the kilometres", "params": {"value": 13.6, "from": "mi", "to": "km"}}
+{"entry": "units.length", "query": "a 250 mm pipe is how many feet", "params": {"value": 250, "from": "mm", "to": "ft"}}
+{"entry": "time.duration", "query": "the concert ran 155 minutes, hours?", "params": {"amount": 155, "from": "minutes", "to": "hours"}}
+{"entry": "time.duration", "query": "9 weeks comes to how many hours", "params": {"amount": 9, "from": "weeks", "to": "hours"}}
+{"entry": "time.duration", "query": "put 47 hours into minutes", "params": {"amount": 47, "from": "hours", "to": "minutes"}}
+{"entry": "time.duration", "query": "a 33 day trek in weeks", "params": {"amount": 33, "from": "days", "to": "weeks"}}
+{"entry": "time.duration", "query": "what is 4200 seconds in minutes", "params": {"amount": 4200, "from": "seconds", "to": "minutes"}}
+{"entry": "time.duration", "query": "13 days, how many hours is that", "params": {"amount": 13, "from": "days", "to": "hours"}}
+{"entry": "stats.sample_size", "query": "how many people must we test if the effect size is 0.52 and power 0.83", "params": {"d": 0.52, "power": 0.83}}
+{"entry": "stats.sample_size", "query": "with alpha .02 and 88% power, what sample finds an effect of 0.44", "params": {"d": 0.44, "power": 0.88, "alpha": 0.02}}
+{"entry": "stats.sample_size", "query": "study size for Cohen d of 0.68 with power 0.94", "params": {"d": 0.68, "power": 0.94}}
+{"entry": "stats.sample_size", "query": "detect d=1.3 at 0.77 power, significance 0.06, n?", "params": {"d": 1.3, "power": 0.77, "alpha": 0.06}}
+{"entry": "stats.sample_size", "query": "number of volunteers required, effect 0.24, power 81 percent", "params": {"d": 0.24, "power": 0.81}}
+{"entry": "stats.sample_size", "query": "recruits needed to see an effect size of 0.31 at alpha 0.035 with power 0.86", "params": {"d": 0.31, "power": 0.86, "alpha": 0.035}}
+{"entry": "finance.compound", "query": "what do I have after 7 years if 4300 earns 3.9% compounded quarterly", "params": {"principal": 4300, "rate_percent": 3.9, "years": 7, "compounds_per_year": 4}}
+{"entry": "finance.compound", "query": "11500 invested at 6.8 percent for 24 years, monthly compounding", "params": {"principal": 11500, "rate_percent": 6.8, "years": 24, "compounds_per_year": 12}}
+{"entry": "finance.compound", "query": "let 930 sit at 2.4% compounded annually for 18 years", "params": {"principal": 930, "rate_percent": 2.4, "years": 18, "compounds_per_year": 1}}
+{"entry": "finance.compound", "query": "a 5 year deposit of 27000 at 4.7% compounded daily", "params": {"principal": 27000, "rate_percent": 4.7, "years": 5, "compounds_per_year": 365}}
+{"entry": "finance.compound", "query": "value of 1650 in 12 years, 5.9% interest, compounded semiannually", "params": {"principal": 1650, "rate_percent": 5.9, "years": 12, "compounds_per_year": 2}}
+{"entry": "finance.compound", "query": "if 8200 grows 7.3% a year compounded yearly, what is it after 9 years", "params": {"principal": 8200, "rate_percent": 7.3, "years": 9, "compounds_per_year": 1}}
+{"entry": "algebra.quadratic", "query": "x^2 + 7x - 44 = 0, solve it", "params": {"a": 1, "b": 7, "c": -44}}
+{"entry": "algebra.quadratic", "query": "find both roots of 6x^2 + 17x + 5 = 0", "params": {"a": 6, "b": 17, "c": 5}}
+{"entry": "algebra.quadratic", "query": "what are the zeros of 16x^2 - 81", "params": {"a": 16, "b": 0, "c": -81}}
+{"entry": "algebra.quadratic", "query": "when does -2x^2 + 9x + 18 equal zero", "params": {"a": -2, "b": 9, "c": 18}}
+{"entry": "algebra.quadratic", "query": "solve for x: 11x^2 - 33x = 0", "params": {"a": 11, "b": -33, "c": 0}}
+{"entry": "algebra.quadratic", "query": "the equation 4x^2 - 19x + 12 = 0 has which solutions", "params": {"a": 4, "b": -19, "c": 12}}
+{"entry": "geometry.right_triangle", "query": "a rectangle 36 cm by 77 cm, how long is the diagonal", "params": {"find": "hypotenuse", "leg_a": 36, "leg_b": 77}}
+{"entry": "geometry.right_triangle", "query": "a 10.4 m ladder has its base 4 m from the wall, what height does it reach", "params": {"find": "leg", "leg_a": 4, "hypotenuse": 10.4}}
+{"entry": "geometry.right_triangle", "query": "walk 39 m west then 80 m north, how far are you from the start in a straight line", "params": {"find": "hypotenuse", "leg_a": 39, "leg_b": 80}}
+{"entry": "geometry.right_triangle", "query": "right triangle legs 26 and 15, area?", "params": {"find": "area", "leg_a": 26, "leg_b": 15}}
+{"entry": "geometry.right_triangle", "query": "hypotenuse 89 and leg 39, find the other leg", "params": {"find": "leg", "leg_a": 39, "hypotenuse": 89}}
+{"entry": "geometry.right_triangle", "query": "right triangle with legs 10 and 23, angle opposite the leg of 10", "params": {"find": "angle_a", "leg_a": 10, "leg_b": 23}}
+{"entry": "combinatorics.count", "query": "how many ways to line up 14 toy cars", "params": {"op": "arrange", "n": 14}}
+{"entry": "combinatorics.count", "query": "choose 6 cards from 29, how many ways", "params": {"op": "choose", "n": 29, "k": 6}}
+{"entry": "combinatorics.count", "query": "gold, silver and bronze among 23 swimmers: how many ways", "params": {"op": "permute", "n": 23, "k": 3}}
+{"entry": "combinatorics.count", "query": "how many ways can 15 flags be placed in a row", "params": {"op": "arrange", "n": 15}}
+{"entry": "combinatorics.count", "query": "select 9 of 21 stamps, order does not matter", "params": {"op": "choose", "n": 21, "k": 9}}
+{"entry": "combinatorics.count", "query": "a chair and a secretary from 26 members, how many ways", "params": {"op": "permute", "n": 26, "k": 2}}
+{"entry": "stats.describe", "query": "biggest of 37, 82, 19, 64", "params": {"stats": ["max"], "values": [37, 82, 19, 64]}}
+{"entry": "stats.describe", "query": "average of 5.5, 9.1, 7.3", "params": {"stats": ["mean"], "values": [5.5, 9.1, 7.3]}}
+{"entry": "stats.describe", "query": "my runs took 28, 31, 26 and 30 minutes, what is the average", "params": {"stats": ["mean"], "values": [28, 31, 26, 30]}}
+{"entry": "stats.describe", "query": "lowest value out of 45, 12, 78", "params": {"stats": ["min"], "values": [45, 12, 78]}}
+{"entry": "stats.describe", "query": "standard deviation for 60, 72, 66, 81", "params": {"stats": ["std"], "values": [60, 72, 66, 81]}}
+{"entry": "stats.describe", "query": "median and range of 7, 25, 16, 3, 40", "params": {"stats": ["median", "range"], "values": [7, 25, 16, 3, 40]}}
+{"entry": "percent.change", "query": "a share moved from 54 to 63, percent change?", "params": {"old": 54, "new": 63}}
+{"entry": "percent.change", "query": "tuition climbed from 8400 to 9240, by what percent", "params": {"old": 8400, "new": 9240}}
+{"entry": "percent.change", "query": "from 96 down to 84, percent decrease", "params": {"old": 96, "new": 84}}
+{"entry": "percent.change", "query": "it was 125 and now it is 110, what is the percent change", "params": {"old": 125, "new": 110}}
+{"entry": "percent.change", "query": "membership went from 480 to 624, percentage increase", "params": {"old": 480, "new": 624}}
+{"entry": "percent.change", "query": "percent drop when 3.2 becomes 2.4", "params": {"old": 3.2, "new": 2.4}}
+{"entry": "percent.of", "query": "compute 23 percent of 710", "params": {"percent": 23, "of": 710}}
+{"entry": "percent.of", "query": "48 percent of the 325 guests are children, how many children", "params": {"percent": 48, "of": 325}}
+{"entry": "percent.of", "query": "a 16% tip on an 82 dollar dinner", "params": {"percent": 16, "of": 82}}
+{"entry": "percent.of", "query": "if 65% of 1240 tickets sold, how many sold", "params": {"percent": 65, "of": 1240}}
+{"entry": "percent.of", "query": "6.25% of 480", "params": {"percent": 6.25, "of": 480}}
+{"entry": "percent.of", "query": "how many ml is 28 percent of a 750 ml bottle", "params": {"percent": 28, "of": 750}}
+{"entry": null, "query": "what makes a good leader", "params": null}
+{"entry": null, "query": "how many strings does a violin have", "params": null}
+{"entry": null, "query": "who was the first person on the moon", "params": null}
+{"entry": null, "query": "is 100 percent cotton better than linen", "params": null}
+{"entry": null, "query": "tell me a joke about triangles", "params": null}
+{"entry": null, "query": "which 3 cities should I visit in Portugal", "params": null}
+{"entry": null, "query": "convert me to your religion", "params": null}
+{"entry": null, "query": "what is the root cause of inflation", "params": null}
+{"entry": null, "query": "choose between tea and coffee for me", "params": null}
+{"entry": null, "query": "the mean streets of Chicago", "params": null}
+{"entry": null, "query": "how many days until summer", "params": null}
+{"entry": null, "query": "how do I change a flat tire", "params": null}
+{"entry": null, "query": "what is the range of an electric car", "params": null}
+{"entry": null, "query": "describe the plot of Hamlet", "params": null}
+{"entry": null, "query": "find my keys", "params": null}
+{"entry": null, "query": "how many people speak Welsh", "params": null}
+{"entry": null, "query": "what percent of the ocean is explored", "params": null}
+{"entry": null, "query": "how big is a soccer field", "params": null}
+{"entry": null, "query": "who won the 2006 world cup", "params": null}
+{"entry": null, "query": "how long did the Roman empire last", "params": null}
+{"entry": null, "query": "rank the planets by beauty", "params": null}
+{"entry": null, "query": "what power did the king have", "params": null}
+{"entry": null, "query": "arrange flowers in a vase", "params": null}
+{"entry": null, "query": "when is the 4th of July parade", "params": null}
+{"entry": null, "query": "compound words in German", "params": null}
+{"entry": null, "query": "a right to a fair trial", "params": null}
+{"entry": null, "query": "summarize chapter 12 of the book", "params": null}
+{"entry": null, "query": "how many teeth do adults have", "params": null}
+{"entry": null, "query": "solve my relationship problems", "params": null}
+{"entry": null, "query": "does 5 percent beer taste weak", "params": null}

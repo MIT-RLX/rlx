@@ -267,6 +267,23 @@ unsafe impl Encode for MTLSize {
     }
 }
 
+/// `MTLOrigin` (an MPS kernel's matrix origin, set by value).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MTLOrigin {
+    pub x: u64,
+    pub y: u64,
+    pub z: u64,
+}
+
+unsafe impl Encode for MTLOrigin {
+    fn encode() -> Encoding {
+        let u64_enc = u64::encode();
+        let encoding = format!("{{?={0}{0}{0}}}", u64_enc.as_str());
+        unsafe { Encoding::from_str(&encoding) }
+    }
+}
+
 /// `NSRange`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

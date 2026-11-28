@@ -658,7 +658,8 @@ unsafe impl Send for VulkanExecutable {}
 // drops the peak live set under the limit the same way wgpu does.
 
 fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
-    rlx_compile::memory::plan_memory_f32_uniform(graph, align)
+    // Keeps what a fused Gather step reads live until it runs (`gather_fold`, `fft_fold`).
+    rlx_compile::memory::plan_memory_f32_uniform_folds(graph, align)
 }
 
 /// Native-width sibling of [`plan_f32_uniform`] — every slot at its true dtype
@@ -1052,6 +1053,45 @@ fn matmul_kernel(m: usize, k: usize, n: usize) -> &'static str {
     }
 }
 
+/// Whether a last-axis row op runs a workgroup per row (`cumscan_row.comp`,
+/// `sce_row.comp`, `sce_backward_row.comp`): rows long enough to share one,
+/// few enough to dispatch. One thread per row walks it serially.
+fn workgroup_per_row(rows: usize, cols: usize) -> bool {
+    // Below 512, many short rows are as fast a thread each (4096 × 256).
+    cols >= 512 && rows <= COOP_ATTENTION_MAX_ROWS
+}
+
+/// Push block of `fused_residual_norm_row.comp` for a plain last-axis
+/// `Op::LayerNorm` / `Op::RmsNorm` (no residual), when its rows are long
+/// enough to share a workgroup each and few enough to dispatch: the
+/// one-thread-per-row `layernorm` / `rmsnorm` walk a row serially.
+fn norm_row_push(
+    rows: usize,
+    n: usize,
+    x: u32,
+    (gamma, beta, has_beta): (u32, u32, bool),
+    out: u32,
+    eps: f32,
+    rms: bool,
+) -> Option<Vec<u8>> {
+    (n >= 128 && rows <= COOP_ATTENTION_MAX_ROWS).then(|| {
+        Push::default()
+            .u(rows as u32)
+            .u(n as u32)
+            .u(x)
+            .u(x)
+            .u(x)
+            .u(gamma)
+            .u(beta)
+            .u(out)
+            .u(0)
+            .f(eps)
+            .u(u32::from(rms))
+            .u(1 | if has_beta { 0 } else { 2 })
+            .bytes()
+    })
+}
+
 /// 1-D workgroup count for `n` items at `local` threads/group. Assumes the
 /// device's `maxComputeWorkGroupCount[0]` is large (true on desktop GPUs;
 /// the Vulkan minimum of 65535 caps ~16M elements/dispatch — a follow-up
@@ -1326,6 +1366,20 @@ fn cmp_id(op: CmpOp) -> u32 {
     op.opcode()
 }
 
+/// `(outer, r, inner)` when `axes` is one contiguous run of `x`'s dims
+/// (the case `reduce.comp` handles), else `None`.
+fn reduce_axis_range(graph: &Graph, x: NodeId, axes: &[usize]) -> Option<(usize, usize, usize)> {
+    let d = dims(graph, x);
+    let mut ax = axes.to_vec();
+    ax.sort_unstable();
+    ax.dedup();
+    let (&lo, &hi) = (ax.first()?, ax.last()?);
+    if hi >= d.len() || hi - lo + 1 != ax.len() {
+        return None;
+    }
+    Some((numel(&d[..lo]), numel(&d[lo..=hi]), numel(&d[hi + 1..])))
+}
+
 fn reduce_id(op: ReduceOp) -> u32 {
     op.opcode()
 }
@@ -1394,6 +1448,21 @@ impl VulkanExecutable {
         // layer hand-off): a tail after the planned slots, on single-buffer
         // arenas only (a sharded arena binds one shard per op, and the tail
         // need not share it).
+        // Parameter blocks of the fused Gather steps and offset maps of the
+        // mapped FFTs (`gather_fold`), also a tail on single-buffer arenas;
+        // without one nothing is folded.
+        let mut fold_meta = None;
+        if plan.arena_size <= max_range {
+            let words = crate::gather_fold::tail_words(&graph, &crate::gather_fold::plan(&graph));
+            let start = plan.arena_size.div_ceil(256) * 256;
+            if words > 0 && start + words * 4 <= max_range {
+                plan.arena_size = start + words * 4;
+                fold_meta = Some(SlotSpan {
+                    start: (start / 4) as u32,
+                    len: words as u32,
+                });
+            }
+        }
         let mut attn_scratch = None;
         if plan.arena_size <= max_range {
             let elems = scratch_elems(&graph);
@@ -1419,7 +1488,7 @@ impl VulkanExecutable {
         // the arena in system RAM. Offsets come from the plan, not the memory,
         // so the same plan serves either buffer.
         if arena.in_vram() {
-            let (probe, _, _) = build_schedule(&graph, &arena, rng, attn_scratch);
+            let (probe, _, _) = build_schedule(&graph, &arena, rng, attn_scratch, fold_meta);
             if probe
                 .iter()
                 .any(|st| !matches!(st, Step::Gpu { .. } | Step::ActCopy { .. }))
@@ -1471,7 +1540,8 @@ impl VulkanExecutable {
             .map(|&id| graph.node(id).shape.dtype())
             .collect();
 
-        let (schedule, deps, static_once_steps) = build_schedule(&graph, &arena, rng, attn_scratch);
+        let (schedule, deps, static_once_steps) =
+            build_schedule(&graph, &arena, rng, attn_scratch, fold_meta);
         if rlx_ir::env::var("RLX_VULKAN_CHECK_CAST").as_deref() == Some("1") {
             let mut bad = 0usize;
             let mut ok = 0usize;
@@ -2990,6 +3060,7 @@ fn build_schedule(
     arena: &Arena,
     rng: RngOptions,
     attn_scratch: Option<SlotSpan>,
+    fold_meta: Option<SlotSpan>,
 ) -> (Vec<Step>, Vec<StepDep>, std::collections::HashSet<usize>) {
     let mut steps = Vec::new();
     let mut deps: Vec<StepDep> = Vec::new();
@@ -3071,10 +3142,113 @@ fn build_schedule(
         }
         eprintln!("[rlx-vulkan] op hist ({host_n} host-ish): {hist:?}");
     }
+    // Fused Gather steps and mapped FFTs (`gather_fold`), on a single-buffer
+    // arena with room for their parameter blocks and maps.
+    let folds = fold_meta
+        .filter(|_| !arena.is_sharded())
+        .map(|_| crate::gather_fold::plan(graph));
+    let mut next_meta = fold_meta.map_or(0, |m| m.start);
     for node in graph.nodes() {
         binder.reset_op();
         let out = node.id;
         let before = steps.len();
+        if let Some(f) = &folds {
+            if f.skip.contains(&out) {
+                continue;
+            }
+            if let Some(fold) = f.ffts.get(&out) {
+                let x = node.inputs[0];
+                let meta = rlx_ir::fft_meta(&graph.node(x).shape);
+                let Op::Fft { inverse, norm, .. } = &node.op else {
+                    unreachable!("FFT fold on {:?}", node.op)
+                };
+                let (in_map, out_map) = rlx_opt::fft_fold::fft_fold_maps(graph, out, fold);
+                let mut put = |map: Vec<u32>| {
+                    let at = next_meta;
+                    next_meta += map.len() as u32;
+                    let bytes: Vec<u8> = map.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    arena.write_bytes_at(at as usize * 4, &bytes);
+                    at
+                };
+                const NONE: u32 = u32::MAX;
+                let in_at = if fold.input.is_some() {
+                    put(in_map)
+                } else {
+                    NONE
+                };
+                let out_at = if fold.output.is_some() {
+                    put(out_map)
+                } else {
+                    NONE
+                };
+                let src = fold.input.map_or(x, |(s, _)| s);
+                let dst = fold.output.unwrap_or(out);
+                let scale =
+                    norm.output_scale(meta.n_complex, *inverse) as f32 * fold.scale.unwrap_or(1.0);
+                let push = Push::default()
+                    .u(arena.elem_offset(src))
+                    .u(arena.elem_offset(dst))
+                    .u(meta.n_complex as u32)
+                    .u((meta.n_complex as u32).trailing_zeros())
+                    .u(u32::from(*inverse))
+                    .f(scale)
+                    .u(meta.outer as u32)
+                    .u(in_at)
+                    .u(out_at)
+                    .bytes();
+                push_gpu_step(
+                    &mut binder,
+                    &mut steps,
+                    &mut deps,
+                    "fft_mapped",
+                    push,
+                    (meta.outer as u32, 1, 1),
+                );
+                let span = |id: NodeId| SlotSpan {
+                    start: crate::buffer::raw_elem_off(arena.elem_offset(id)),
+                    len: arena.slot_elems(id) as u32,
+                };
+                deps.push(StepDep {
+                    reads: vec![span(src)],
+                    write: span(dst),
+                });
+                continue;
+            }
+            if let Some(fold) = f.gathers.by_out.get(&out) {
+                let folds = &f.gathers;
+                let mut fused = crate::gather_fold::lower(graph, arena, folds, fold, out);
+                if let Some(t) = fused.through {
+                    let map = rlx_opt::fft_fold::write_through_map(graph, t);
+                    fused.meta[67] = next_meta;
+                    next_meta += map.len() as u32;
+                    let bytes: Vec<u8> = map.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    arena.write_bytes_at(fused.meta[67] as usize * 4, &bytes);
+                }
+                let at = next_meta;
+                next_meta += crate::gather_fold::META_WORDS as u32;
+                let bytes: Vec<u8> = fused.meta.iter().flat_map(|w| w.to_le_bytes()).collect();
+                arena.write_bytes_at(at as usize * 4, &bytes);
+                push_gpu_step(
+                    &mut binder,
+                    &mut steps,
+                    &mut deps,
+                    "gather_fused",
+                    Push::default().u(at).bytes(),
+                    fused.groups,
+                );
+                // It reads the Gathers' tables and indices, not its node's
+                // inputs: barriers must see those.
+                let span = |id: NodeId| SlotSpan {
+                    start: crate::buffer::raw_elem_off(arena.elem_offset(id)),
+                    len: arena.slot_elems(id) as u32,
+                };
+                deps.push(StepDep {
+                    reads: fused.reads.iter().map(|&id| span(id)).collect(),
+                    write: span(fused.through.unwrap_or(out)),
+                });
+                continue;
+            }
+        }
         match &node.op {
             // Leaves / view aliases — no dispatch when the planner colocated
             // the output with its parent. `Cast` is handled below: same-slot is
@@ -3607,10 +3781,35 @@ fn build_schedule(
                 }
             }
 
+            Op::Reduce { op, axes, .. }
+                if reduce_axis_range(graph, node.inputs[0], axes).is_some()
+                    && graph.node(node.inputs[0]).shape.dtype() == DType::F32
+                    && node.shape.dtype() == DType::F32 =>
+            {
+                // One contiguous range of reduced axes (any position): the input
+                // is [outer, r, inner] and `reduce.comp` strides over `r`.
+                let x = node.inputs[0];
+                let (outer, r, inner) = reduce_axis_range(graph, x, axes).unwrap();
+                let push = Push::default()
+                    .u(outer as u32)
+                    .u(r as u32)
+                    .u(inner as u32)
+                    .u(binder.off(arena, x))
+                    .u(binder.off(arena, out))
+                    .u(reduce_id(*op))
+                    .bytes();
+                // Few outputs over a long range: a workgroup each (one thread
+                // each summed [66848, 16] over axis 0 in 18.7 ms).
+                let (kernel, groups) = if r >= 256 && outer * inner < 16384 {
+                    ("reduce_tree", ((outer * inner) as u32, 1, 1))
+                } else {
+                    ("reduce", groups1d(outer * inner, 256))
+                };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
+            }
+
             Op::Reduce { .. } => {
-                // SPIR-V reduce is last-axis only and had no legalize for other
-                // axes; host every Reduce until a general kernel / rewrite lands
-                // (Supertonic: non-last Reduce → cos≈0.24).
+                // Non-contiguous axis sets and non-F32 dtypes stay on the host.
                 steps.push(Step::Host {
                     op: node.op.clone(),
                     out: node.id,
@@ -3633,14 +3832,15 @@ fn build_schedule(
                     .u(binder.off(arena, x))
                     .u(binder.off(arena, out))
                     .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "softmax",
-                    push,
-                    groups1d(outer * inner, 256),
-                );
+                // Long rows: a workgroup each, within the 65 535-workgroup
+                // dispatch limit (one thread each took 31.8 ms for [16, 65536]).
+                let (kernel, groups) =
+                    if axis_len >= 128 && outer * inner <= COOP_ATTENTION_MAX_ROWS {
+                        ("softmax_tree", ((outer * inner) as u32, 1, 1))
+                    } else {
+                        ("softmax", groups1d(outer * inner, 256))
+                    };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
             }
 
             Op::RmsNorm { axis, eps } => {
@@ -3653,23 +3853,42 @@ fn build_schedule(
                 debug_assert_eq!(ax, xd.len().saturating_sub(1), "rmsnorm expects last axis");
                 let n = xd[ax];
                 let rows = numel(&xd) / n.max(1);
-                let push = Push::default()
-                    .u(rows as u32)
-                    .u(n as u32)
-                    .u(binder.off(arena, x))
-                    .u(binder.off(arena, gamma))
-                    .u(binder.off(arena, beta))
-                    .u(binder.off(arena, out))
-                    .f(*eps)
-                    .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "rmsnorm",
-                    push,
-                    groups1d(rows, 64),
-                );
+                if let Some(row) = norm_row_push(
+                    rows,
+                    n,
+                    binder.off(arena, x),
+                    (binder.off(arena, gamma), binder.off(arena, beta), true),
+                    binder.off(arena, out),
+                    *eps,
+                    true,
+                ) {
+                    push_gpu_step(
+                        &mut binder,
+                        &mut steps,
+                        &mut deps,
+                        "fused_residual_norm_row",
+                        row,
+                        (rows as u32, 1, 1),
+                    );
+                } else {
+                    let push = Push::default()
+                        .u(rows as u32)
+                        .u(n as u32)
+                        .u(binder.off(arena, x))
+                        .u(binder.off(arena, gamma))
+                        .u(binder.off(arena, beta))
+                        .u(binder.off(arena, out))
+                        .f(*eps)
+                        .bytes();
+                    push_gpu_step(
+                        &mut binder,
+                        &mut steps,
+                        &mut deps,
+                        "rmsnorm",
+                        push,
+                        groups1d(rows, 64),
+                    );
+                }
             }
 
             Op::LayerNorm { axis, eps } => {
@@ -3681,24 +3900,43 @@ fn build_schedule(
                 let ax = norm_axis(*axis, xd.len());
                 let n = xd[ax];
                 let rows = numel(&xd) / n.max(1);
-                let push = Push::default()
-                    .u(rows as u32)
-                    .u(n as u32)
-                    .u(binder.off(arena, x))
-                    .u(binder.off(arena, gamma))
-                    .u(binder.off(arena, beta))
-                    .u(binder.off(arena, out))
-                    .u(if has_beta { 1 } else { 0 })
-                    .f(*eps)
-                    .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "layernorm",
-                    push,
-                    groups1d(rows, 64),
-                );
+                if let Some(row) = norm_row_push(
+                    rows,
+                    n,
+                    binder.off(arena, x),
+                    (binder.off(arena, gamma), binder.off(arena, beta), has_beta),
+                    binder.off(arena, out),
+                    *eps,
+                    false,
+                ) {
+                    push_gpu_step(
+                        &mut binder,
+                        &mut steps,
+                        &mut deps,
+                        "fused_residual_norm_row",
+                        row,
+                        (rows as u32, 1, 1),
+                    );
+                } else {
+                    let push = Push::default()
+                        .u(rows as u32)
+                        .u(n as u32)
+                        .u(binder.off(arena, x))
+                        .u(binder.off(arena, gamma))
+                        .u(binder.off(arena, beta))
+                        .u(binder.off(arena, out))
+                        .u(if has_beta { 1 } else { 0 })
+                        .f(*eps)
+                        .bytes();
+                    push_gpu_step(
+                        &mut binder,
+                        &mut steps,
+                        &mut deps,
+                        "layernorm",
+                        push,
+                        groups1d(rows, 64),
+                    );
+                }
             }
 
             Op::SoftmaxCrossEntropy | Op::SoftmaxCrossEntropyWithLogits => {
@@ -3716,14 +3954,12 @@ fn build_schedule(
                     .u(binder.off(arena, out))
                     .u(integer_labels)
                     .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "softmax_cross_entropy",
-                    push,
-                    groups1d(outer, 64),
-                );
+                let (kernel, groups) = if workgroup_per_row(outer, inner) {
+                    ("sce_row", (outer as u32, 1, 1))
+                } else {
+                    ("softmax_cross_entropy", groups1d(outer, 64))
+                };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
             }
 
             Op::SoftmaxCrossEntropyBackward => {
@@ -3741,14 +3977,12 @@ fn build_schedule(
                     .u(binder.off(arena, d_loss))
                     .u(binder.off(arena, out))
                     .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "softmax_cross_entropy_backward",
-                    push,
-                    groups1d(outer, 64),
-                );
+                let (kernel, groups) = if workgroup_per_row(outer, inner) {
+                    ("sce_backward_row", (outer as u32, 1, 1))
+                } else {
+                    ("softmax_cross_entropy_backward", groups1d(outer, 64))
+                };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
             }
 
             Op::GroupNorm { num_groups, eps } => {
@@ -3807,14 +4041,15 @@ fn build_schedule(
                     .u(binder.off(arena, out))
                     .f(*eps)
                     .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "group_norm_backward_input",
-                    push,
-                    groups1d(n * (*num_groups), 64),
-                );
+                // A workgroup per (batch, group): one invocation walked the
+                // whole group (cpg · H · W) four times.
+                let blocks = n * (*num_groups);
+                let (kernel, groups) = if blocks <= COOP_ATTENTION_MAX_ROWS {
+                    ("group_norm_backward_input_row", (blocks as u32, 1, 1))
+                } else {
+                    ("group_norm_backward_input", groups1d(blocks, 64))
+                };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
             }
 
             Op::GroupNormBackwardGamma { num_groups, eps } => {
@@ -3906,7 +4141,7 @@ fn build_schedule(
                 let (kernel, push, groups) = if outer <= 65535 {
                     (
                         "fused_residual_norm_row",
-                        push.u(u32::from(is_rms)).bytes(),
+                        push.u(u32::from(is_rms)).u(0).bytes(),
                         (outer.max(1) as u32, 1, 1),
                     )
                 } else if is_rms {
@@ -5330,16 +5565,13 @@ fn build_schedule(
                     .u(cols as u32)
                     .u(binder.off(arena, x))
                     .u(binder.off(arena, out))
-                    .u(if *exclusive { 1 } else { 0 })
-                    .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "cumsum",
-                    push,
-                    groups1d(rows, 64),
-                );
+                    .u(if *exclusive { 1 } else { 0 });
+                let (kernel, push, groups) = if workgroup_per_row(rows, cols) {
+                    ("cumscan_row", push.u(0).u(0).bytes(), (rows as u32, 1, 1))
+                } else {
+                    ("cumsum", push.bytes(), groups1d(rows, 64))
+                };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
             }
 
             Op::CumProd { axis, exclusive } | Op::CumMax { axis, exclusive } => {
@@ -5349,22 +5581,24 @@ fn build_schedule(
                 debug_assert_eq!(ax, xd.len().saturating_sub(1), "cum_scan expects last axis");
                 let cols = *xd.get(ax).unwrap_or(&1);
                 let rows = numel(&xd) / cols.max(1);
+                let is_max = matches!(node.op, Op::CumMax { .. });
                 let push = Push::default()
                     .u(rows as u32)
                     .u(cols as u32)
                     .u(binder.off(arena, x))
                     .u(binder.off(arena, out))
-                    .u(if *exclusive { 1 } else { 0 })
-                    .u(matches!(node.op, Op::CumMax { .. }) as u32)
-                    .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "cum_scan",
-                    push,
-                    groups1d(rows, 64),
-                );
+                    .u(if *exclusive { 1 } else { 0 });
+                let (kernel, push, groups) = if workgroup_per_row(rows, cols) {
+                    let op = if is_max { 2 } else { 1 };
+                    ("cumscan_row", push.u(op).u(0).bytes(), (rows as u32, 1, 1))
+                } else {
+                    (
+                        "cum_scan",
+                        push.u(is_max as u32).bytes(),
+                        groups1d(rows, 64),
+                    )
+                };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
             }
 
             Op::Reverse { axes } => {
@@ -6005,14 +6239,13 @@ fn build_schedule(
                     .u(binder.off(arena, out))
                     .f(*eps)
                     .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "layer_norm_backward_input",
-                    push,
-                    groups1d(rows, 64),
-                );
+                // Long rows: a workgroup each, as the forward norms.
+                let (kernel, groups) = if h >= 128 && rows <= COOP_ATTENTION_MAX_ROWS {
+                    ("layer_norm_backward_input_row", (rows as u32, 1, 1))
+                } else {
+                    ("layer_norm_backward_input", groups1d(rows, 64))
+                };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
             }
 
             Op::LayerNormBackwardGamma { eps, .. } => {
@@ -6764,16 +6997,14 @@ fn build_schedule(
                     .u(cols as u32)
                     .u(binder.off(arena, dy))
                     .u(binder.off(arena, out))
-                    .u(if *exclusive { 1 } else { 0 })
-                    .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "cumsum_backward",
-                    push,
-                    groups1d(rows, 64),
-                );
+                    .u(if *exclusive { 1 } else { 0 });
+                // A suffix sum: the row scan run from the end.
+                let (kernel, push, groups) = if workgroup_per_row(rows, cols) {
+                    ("cumscan_row", push.u(0).u(1).bytes(), (rows as u32, 1, 1))
+                } else {
+                    ("cumsum_backward", push.bytes(), groups1d(rows, 64))
+                };
+                push_gpu_step(&mut binder, &mut steps, &mut deps, kernel, push, groups);
             }
 
             Op::GatherBackward { axis } => {

@@ -556,6 +556,40 @@ fn every_optimizer_kind_constructs_and_steps() {
 
 #[cfg(feature = "training")]
 #[test]
+fn composed_optimizers_train() {
+    let out = eval(
+        r#"
+        const step = (opt) => opt.step({
+          w: { param: new Float32Array([1, 1, 1, 1]), grad: new Float32Array([1, -2, 3, 0.5]), shape: [2, 2] },
+        }).w;
+        const a = step(new rlx.Optimizer("adamw", { lr: 0.1, weightDecay: 0.01 }));
+        const b = step(new rlx.Optimizer({ kind: "chain", lr: 0.1,
+          pieces: ["adam", { piece: "decay", weightDecay: 0.01 }] }));
+        const same = a.every((v, i) => Math.abs(v - b[i]) < 1e-6);
+
+        const g = new rlx.Graph("mse");
+        const x = g.input("x", [1, 2], "f32");
+        const t = g.input("t", [1, 2], "f32");
+        const w = g.param("w", [2, 2], "f32");
+        const d = g.sub(g.matmul(x, w), t);
+        g.setOutputs([g.mean(g.mul(d, d), [0, 1], false)]);
+        const trainer = new rlx.Trainer(g, {
+          wrt: ["w"], init: { w: new Float32Array([0.3, -0.2, 0.1, 0.4]) }, device: "cpu",
+          optimizer: { kind: "groups", default: { kind: "adamw", lr: 0.1 }, groups: [
+            { ndim: 2, optimizer: { kind: "chain", lr: 0.02,
+              pieces: [{ piece: "clipNorm", max: 1.0 }, "muon", { piece: "trustCap", rho: 0.5 }] } }] },
+        });
+        const batch = { x: new Float32Array([1, 1]), t: new Float32Array([1, -1]) };
+        const first = trainer.step(batch);
+        for (let i = 0; i < 100; i++) trainer.step(batch);
+        same && trainer.evaluate(batch) < first * 0.2 ? "ok" : `same ${same}, ${first} -> ${trainer.evaluate(batch)}`;
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[cfg(feature = "training")]
+#[test]
 fn trainer_learns_a_linear_map() {
     let out = eval(
         r#"

@@ -195,6 +195,7 @@ int rlx_model_chat(void* a0, const(char)* a1, const(char)* a2, void* a3);
 int rlx_model_transcribe(void* a0, const(void)* a1, size_t a2, uint a3, const(char)* a4, void* a5);
 int rlx_model_synthesize(void* a0, const(char)* a1, const(char)* a2, void* a3, void* a4);
 int rlx_model_embed(void* a0, const(void)* a1, size_t a2, const(char)* a3, void* a4);
+int rlx_model_solve(void* a0, const(char)* a1, const(char)* a2, void* a3);
 int rlx_graph_input(void* a0, const(char)* a1, const(void)* a2, size_t a3, const(char)* a4, void* a5);
 int rlx_graph_param(void* a0, const(char)* a1, const(void)* a2, size_t a3, const(char)* a4, void* a5);
 int rlx_graph_constant(void* a0, double a1, const(char)* a2, void* a3);

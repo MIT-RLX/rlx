@@ -82,6 +82,8 @@ pub mod op_registry;
 pub mod supported_ops;
 pub use supported_ops::SUPPORTED_OPS;
 pub mod pool;
+#[cfg(all(feature = "spin-pool", not(target_family = "wasm")))]
+pub mod spin_pool;
 #[cfg(rlx_cpu_sparse_lu)]
 pub mod sparse_lu;
 pub mod splat;

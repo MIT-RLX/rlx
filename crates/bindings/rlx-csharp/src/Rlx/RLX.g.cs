@@ -4096,6 +4096,20 @@ public static partial class RLX
             }
         }
 
+        /// <summary>
+        /// The answer to JSON `params` (any JSON), for a package whose program
+        /// answers `solve`.
+        /// </summary>
+        public unsafe JsonNode? Solve(object @params, object? options = null) {
+            IntPtr o0 = default;
+            fixed (byte* p_params = Support.Json(@params))
+            fixed (byte* p_options = Support.Json(options))
+            {
+                Support.Check(Native.rlx_model_solve(H, (IntPtr)p_params, (IntPtr)p_options, (IntPtr)(&o0)));
+                return JsonNode.Parse(Support.TakeString(o0));
+            }
+        }
+
     }
 
     internal static partial class Native
@@ -4491,5 +4505,6 @@ public static partial class RLX
         [DllImport(Lib, EntryPoint = "rlx_model_transcribe")] internal static extern int rlx_model_transcribe(IntPtr a0, IntPtr a1, nuint a2, uint a3, IntPtr a4, IntPtr a5);
         [DllImport(Lib, EntryPoint = "rlx_model_synthesize")] internal static extern int rlx_model_synthesize(IntPtr a0, IntPtr a1, IntPtr a2, IntPtr a3, IntPtr a4);
         [DllImport(Lib, EntryPoint = "rlx_model_embed")] internal static extern int rlx_model_embed(IntPtr a0, IntPtr a1, nuint a2, IntPtr a3, IntPtr a4);
+        [DllImport(Lib, EntryPoint = "rlx_model_solve")] internal static extern int rlx_model_solve(IntPtr a0, IntPtr a1, IntPtr a2, IntPtr a3);
     }
 }

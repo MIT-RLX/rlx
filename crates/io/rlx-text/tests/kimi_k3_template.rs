@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The bundled Kimi-K3 chat template renders vLLM's golden requests exactly as
+//! The bundled Kimi-K3 chat template renders vLLM's reference requests exactly as
 //! Moonshot's `encoding_k3.py` does (`fixtures/kimi_k3/*`): tools, tool history
 //! with `tool_choice`, thinking on/off and effort, images, response format.
 

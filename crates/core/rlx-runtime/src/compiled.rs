@@ -901,11 +901,21 @@ impl CompiledGraph {
         self.inner.capabilities()
     }
 
-    /// GPU-resident MLX input (no-op on non-MLX backends).
+    /// Keep input `name` resident on the device across runs, starting from
+    /// `data` (false where the backend has no device handles).
+    ///
+    /// An input that is the state of a carry op and also a graph output (a
+    /// recurrent state threaded through decode steps) takes that output back
+    /// after every run, on every backend: the arena backends otherwise
+    /// re-upload `data` each run and MLX arrays are immutable, so each step
+    /// would restart from the first state.
     pub fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
         let ok = self.inner.bind_gpu_handle(name, data);
         if ok && let Some(io) = self.io.as_mut() {
             io.mark_input_bound(name);
+            if let Some(idx) = io.carried_output(name) {
+                self.inner.set_gpu_handle_feed(name, idx);
+            }
         }
         ok
     }

@@ -319,6 +319,51 @@ pub fn encode_mps_sgemm_bt(
     );
 }
 
+/// `C[:, n0 .. n0 + t] = A · Bᵀ`: `A` is `[m, k]`, `B` the `[t, k]` row tile at
+/// `b_off`, `C` the whole `[m, n]` result at `c_off`. MPS writes the tile's
+/// columns at a result origin, so a weight dequantized a row tile at a time
+/// (`RLX_METAL_DEQUANT_TILE_BYTES`) needs no whole-weight f32 scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mps_sgemm_bt_cols(
+    cmd_buf: &CommandBufferRef,
+    arena: &Buffer,
+    a_off: usize,
+    b_off: usize,
+    c_off: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    n0: usize,
+    t: usize,
+) {
+    if n0 == 0 && t == n {
+        return encode_mps_sgemm_bt(cmd_buf, arena, a_off, b_off, c_off, m, k, n);
+    }
+    let _guard = CACHE_GUARD.read().expect("MPS cache guard poisoned");
+    unsafe {
+        let a_mat = get_or_build_matrix(arena, a_off, m, k, mps_dtype::Float32);
+        let b_mat = get_or_build_matrix(arena, b_off, t, k, mps_dtype::Float32);
+        let c_mat = get_or_build_matrix(arena, c_off, m, n, mps_dtype::Float32);
+        // The kernel is cached per thread and shared with whole-matrix GEMMs
+        // of the same shape: set the origin for this encode only.
+        let kernel = get_or_build_kernel(m, k, t, false, true);
+        let origin = crate::mtl::MTLOrigin {
+            x: 0,
+            y: n0 as u64,
+            z: 0,
+        };
+        let _: () = msg_send![kernel, setResultMatrixOrigin: origin];
+        let _: () = msg_send![kernel,
+            encodeToCommandBuffer: cmd_buf
+            leftMatrix: a_mat
+            rightMatrix: b_mat
+            resultMatrix: c_mat
+        ];
+        let zero = crate::mtl::MTLOrigin::default();
+        let _: () = msg_send![kernel, setResultMatrixOrigin: zero];
+    }
+}
+
 /// Encode `C = A @ B` at half-precision via MPS.
 pub fn encode_mps_hgemm(
     cmd_buf: &CommandBufferRef,

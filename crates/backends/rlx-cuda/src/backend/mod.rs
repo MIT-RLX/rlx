@@ -476,19 +476,25 @@ impl CudaExecutable {
                 }
             }
         }
-        if self.gpu_handle_resident.contains(name) {
-            if let Some(&id) = self.input_offsets.get(name) {
-                let stream = self.ctx.default_stream();
-                let off_f32 = self.arena.offset(id) / 4;
-                let n_f32 = self.arena.len_of(id) / 4;
-                let mut host = vec![0f32; n_f32];
-                let src = self.arena.f32_buf().slice(off_f32..off_f32 + n_f32);
-                if stream.memcpy_dtoh(&src, host.as_mut_slice()).is_ok() {
-                    return Some(host);
-                }
-            }
+        if let Some(held) = self.read_resident_handle(name) {
+            return Some(held);
         }
         self.gpu_handles.get(name).cloned()
+    }
+
+    /// A resident handle's contents, from the device.
+    fn read_resident_handle(&self, name: &str) -> Option<Vec<f32>> {
+        if !self.gpu_handle_resident.contains(name) {
+            return None;
+        }
+        let &id = self.input_offsets.get(name)?;
+        let stream = self.ctx.default_stream();
+        let off_f32 = self.arena.offset(id) / 4;
+        let n_f32 = self.arena.len_of(id) / 4;
+        let mut host = vec![0f32; n_f32];
+        let src = self.arena.f32_buf().slice(off_f32..off_f32 + n_f32);
+        stream.memcpy_dtoh(&src, host.as_mut_slice()).ok()?;
+        Some(host)
     }
 
     /// Mark a graph input as device-resident without a host mirror or H2D upload.
@@ -756,7 +762,11 @@ impl CudaExecutable {
         exe.exact_f32_matmul = self.exact_f32_matmul;
         exe.set_conv_f16(self.conv_f16);
         for (k, v) in &self.gpu_handles {
-            exe.bind_gpu_handle(k, v);
+            // A fed handle's host mirror is empty: its rows are on the device.
+            match self.read_resident_handle(k) {
+                Some(held) => exe.bind_gpu_handle(k, &held),
+                None => exe.bind_gpu_handle(k, v),
+            };
         }
         for (k, &idx) in &self.gpu_handle_feeds {
             exe.set_gpu_handle_feed(k, idx);
@@ -920,6 +930,22 @@ impl CudaExecutable {
         }
     }
 }
+/// An f32-element index into the arena, for a step field that is `u32` (the
+/// kernels take 32-bit element indices). That covers 16 GiB; a tensor past
+/// it would wrap onto another one silently, so refuse instead — large-memory
+/// GPUs (H200 141 GB, B200 192 GB, MI300X 192 GB) can hold arenas that big.
+pub(crate) fn elem_off_u32(byte_off: usize) -> u32 {
+    u32::try_from(byte_off / 4).unwrap_or_else(|_| {
+        panic!(
+            "{}: a tensor is {:.1} GiB into the arena, past the 16 GiB a 32-bit \
+             element index reaches. Split the graph (pipeline / tensor parallel) \
+             or keep the weights out of the arena.",
+            env!("CARGO_PKG_NAME"),
+            byte_off as f64 / (1u64 << 30) as f64
+        )
+    })
+}
+
 mod tests {
     //! Pure-function tests for the multi-stream scheduler analysis and
     //! the element-wise fusion pass. Both are pure Rust against

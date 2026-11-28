@@ -4260,6 +4260,17 @@ int32_t rlx_model_embed(
     char** out
 );
 
+/*
+ * The answer to `params_json` (any JSON), as JSON, for a package whose
+ * program answers `solve`.
+ */
+int32_t rlx_model_solve(
+    RlxModel* m,
+    const char* params_json,
+    const char* options_json,
+    char** out
+);
+
 
 /* ── linked model plugins */
 

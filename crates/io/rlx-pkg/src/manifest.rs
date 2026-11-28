@@ -68,6 +68,13 @@ pub struct Manifest {
     pub producer: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// The `features` a reader must know to read the package
+    /// ([`crate::format`]); a reader that does not know one refuses it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// The rlx-pkg and format revision that wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_by: Option<crate::format::WrittenBy>,
     pub graph: GraphRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights: Option<WeightsRef>,
@@ -91,6 +98,8 @@ impl Manifest {
             name: name.into(),
             producer: None,
             features: Vec::new(),
+            requires: Vec::new(),
+            written_by: Some(crate::format::WrittenBy::current()),
             graph: GraphRef {
                 path: "graph/model.rlxmodel".into(),
                 encoding: GRAPH_RLXMODEL.into(),
@@ -128,6 +137,7 @@ impl Manifest {
                 COMPAT_VERSION
             );
         }
+        crate::format::check_requires(&self.requires, &format!("package {:?}", self.name))?;
         if ![GRAPH_RLXMODEL, GRAPH_BINCODE, "none"].contains(&self.graph.encoding.as_str()) {
             anyhow::bail!("unsupported graph encoding {:?}", self.graph.encoding);
         }

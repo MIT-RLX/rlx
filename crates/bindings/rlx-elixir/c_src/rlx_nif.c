@@ -2462,6 +2462,22 @@ static ERL_NIF_TERM n_rlx_model_embed(ErlNifEnv* env, int argc, const ERL_NIF_TE
     return rlx_ex_ok(env, rlx_ex_string(env, o4));
 }
 
+static ERL_NIF_TERM n_rlx_model_solve(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    void* c0 = NULL;
+    if (!rlx_ex_ptr(env, RES_model, argv[0], &c0)) return rlx_ex_badarg(env, 0, "an rlx model or nil");
+    RlxExStr c1 = rlx_ex_cstr(env, argv[1]);
+    if (!c1.ok) return rlx_ex_badarg(env, 1, "a string or nil");
+    RlxExStr c2 = rlx_ex_cstr(env, argv[2]);
+    if (!c2.ok) return rlx_ex_badarg(env, 2, "a string or nil");
+    char* o3 = NULL;
+    int32_t rc = rlx_model_solve((RlxModel*)c0, c1.s, c2.s, &o3);
+    free(c2.s);
+    free(c1.s);
+    if (rc != RLX_OK) return rlx_ex_error(env, rc);
+    return rlx_ex_ok(env, rlx_ex_string(env, o3));
+}
+
 static ERL_NIF_TERM n_rlx_graph_input(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     void* c0 = NULL;
@@ -5177,6 +5193,7 @@ static ErlNifFunc FUNCS[] = {
     {"rlx_model_transcribe", 5, n_rlx_model_transcribe, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_model_synthesize", 3, n_rlx_model_synthesize, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_model_embed", 4, n_rlx_model_embed, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"rlx_model_solve", 3, n_rlx_model_solve, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_input", 5, n_rlx_graph_input, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_param", 5, n_rlx_graph_param, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_constant", 3, n_rlx_graph_constant, ERL_NIF_DIRTY_JOB_IO_BOUND},

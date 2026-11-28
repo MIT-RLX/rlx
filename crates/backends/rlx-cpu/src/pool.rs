@@ -149,6 +149,21 @@ pub fn outer_chunk(units: usize) -> usize {
     (units / num_threads().max(1)).max(1)
 }
 
+/// [`crate::spin_pool::split`] when the `spin-pool` feature is on: `f` run
+/// over `0..units` on an engaged spin pool, `true` if it ran. Without the
+/// feature (or with no engaged pool) `false`, and the caller takes its usual
+/// path.
+#[inline]
+pub fn spin_split(units: usize, work: usize, f: &(dyn Fn(usize, usize) + Sync)) -> bool {
+    #[cfg(all(feature = "spin-pool", not(target_family = "wasm")))]
+    return crate::spin_pool::split(units, work, f);
+    #[cfg(not(all(feature = "spin-pool", not(target_family = "wasm"))))]
+    {
+        let _ = (units, work, f);
+        false
+    }
+}
+
 #[inline]
 pub fn par_for<F: Fn(usize, usize) + Sync>(total: usize, min_per_thread: usize, f: &F) {
     if total == 0 {

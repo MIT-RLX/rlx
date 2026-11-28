@@ -14,13 +14,12 @@ use cudarc::driver::{CudaContext, CudaStream, DriverError, PinnedHostSlice};
 /// flags), as opposed to cudarc's [`PinnedHostSlice`] which hardcodes
 /// `CU_MEMHOSTALLOC_WRITECOMBINED`.
 ///
-/// Write-combined pinned memory is the right choice for **H2D** staging (the
-/// host only ever writes it, and WC gives faster streaming writes + no cache
-/// pollution). But for **D2H** output staging the host *reads* the buffer back
-/// (`to_vec` / `copy_into`), and reads from WC memory are uncached — measured
+/// For **D2H** output staging the host *reads* the buffer back (`to_vec` /
+/// `copy_into`), and reads from write-combined memory are uncached — measured
 /// at ~240 MB/s, which made a 33 MB FFT readback take ~138 ms (vs ~3 ms for the
 /// DMA itself). Cacheable pinned memory keeps the fast pinned DMA *and* restores
-/// full-bandwidth host reads.
+/// full-bandwidth host reads. (Input staging is cacheable too, for the same
+/// reason on the driver's side: see [`F32HostSlot::Pinned`].)
 pub struct CacheablePinnedSlice {
     ptr: *mut f32,
     len: usize,
@@ -90,7 +89,12 @@ fn warn_once(msg: &str) {
 /// Host-side f32 buffer used for input upload / output download.
 pub enum F32HostSlot {
     Pageable(Vec<f32>),
-    /// Write-combined pinned — for H2D input staging (host writes only).
+    /// Pinned H2D input staging (host writes only), allocated **cacheable**.
+    ///
+    /// Not write-combined: the driver appears to copy small transfers on the CPU
+    /// rather than by DMA, and reading WC memory is uncached — an 8 KB input
+    /// spent ~57 µs inside `cuMemcpyHtoDAsync` (RTX 3080 Ti), vs ~1.3 µs from
+    /// cacheable memory. Only inputs up to `PINNED_INPUT_MAX_BYTES` are staged.
     ///
     /// `ctx` is retained so the slot can drain in-flight DMA before falling back
     /// (see [`F32HostSlot::copy_from_host`]).
@@ -110,8 +114,10 @@ pub enum F32HostSlot {
 
 impl F32HostSlot {
     pub fn new(ctx: &Arc<CudaContext>, len: usize, pinned: bool) -> Self {
-        if pinned {
-            match unsafe { ctx.alloc_pinned::<f32>(len) } {
+        // Nothing to pin for an empty tensor (a zero-length pinned alloc is a
+        // null pointer, which cudarc rejects).
+        if pinned && len > 0 {
+            match unsafe { ctx.alloc_pinned_with_flags::<f32>(len, 0) } {
                 Ok(p) => Self::Pinned(p, ctx.clone()),
                 // Pinned staging is a bandwidth optimization, never a
                 // correctness requirement — a host-alloc failure (typically
@@ -133,7 +139,7 @@ impl F32HostSlot {
     /// the host-read side of the D2H readback runs at full bandwidth (see
     /// [`CacheablePinnedSlice`]). Falls back to pageable on alloc failure.
     pub fn new_output(ctx: &Arc<CudaContext>, len: usize, pinned: bool) -> Self {
-        if pinned {
+        if pinned && len > 0 {
             match CacheablePinnedSlice::new(ctx, len) {
                 Ok(s) => Self::PinnedCacheable(s),
                 Err(_) => Self::Pageable(vec![0.0f32; len]),
@@ -252,7 +258,7 @@ impl F32HostSlot {
 
     /// Read the staged bytes back — the **output** path (`copy_into`, `to_vec`).
     ///
-    /// [`Self::Pinned`] is the write-combined *input* staging variant, produced
+    /// [`Self::Pinned`] is the *input* staging variant, produced
     /// only by [`Self::new`]; output slots come from [`Self::new_output`], which
     /// yields [`Self::PinnedCacheable`] or [`Self::Pageable`]. So the `Pinned`
     /// arm is unreachable by construction, and reaching it means an input slot
@@ -266,7 +272,7 @@ impl F32HostSlot {
             Self::Demoted { host, .. } => host.as_slice(),
             Self::PinnedCacheable(p) => p.as_slice(),
             Self::Pinned(p, _) => p.as_slice().expect(
-                "rlx-cuda: read-back from a write-combined INPUT staging slot — \
+                "rlx-cuda: read-back from an INPUT staging slot — \
                  output slots must be built with F32HostSlot::new_output",
             ),
         }

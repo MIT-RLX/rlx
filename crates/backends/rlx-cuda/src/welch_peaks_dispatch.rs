@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::kernels::{dispatch_grid_1d, welch_peaks_gpu_kernel};
+use crate::kernels::welch_peaks_row_kernel;
 
-/// Native GPU WelchPeaks on the device arena (f32 block-layout spectra).
+/// Native GPU WelchPeaks on the device arena (f32 block-layout spectra), a
+/// block per `welch_batch` row.
 pub fn run_welch_peaks_gpu(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
@@ -21,11 +22,12 @@ pub fn run_welch_peaks_gpu(
     k: u32,
     n_bins: u32,
 ) {
-    let kernel = welch_peaks_gpu_kernel(ctx);
-    let (grid, block) = dispatch_grid_1d(welch_batch, 64);
+    // A block per row (`welch_peaks_row`; `welch_peaks_gpu` ran a row per
+    // thread over a local-memory PSD).
+    let kernel = welch_peaks_row_kernel(ctx);
     let cfg = LaunchConfig {
-        grid_dim: (grid, 1, 1),
-        block_dim: (block, 1, 1),
+        grid_dim: (welch_batch, 1, 1),
+        block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
     let mut launcher = stream.launch_builder(&kernel.function);

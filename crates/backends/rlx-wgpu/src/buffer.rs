@@ -677,7 +677,8 @@ fn note_structural_hosting() {
 /// with liveness-aware slot reuse (see `rlx_compile::memory::plan_memory_f32_uniform`).
 pub fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
     note_structural_hosting();
-    rlx_compile::memory::plan_memory_f32_uniform(graph, align)
+    // Keeps what a fused Gather step reads live until it runs (`gather_fold`, `fft_fold`).
+    rlx_compile::memory::plan_memory_f32_uniform_folds(graph, align)
 }
 
 /// Native-width sibling of [`plan_f32_uniform`] — every slot at its true dtype

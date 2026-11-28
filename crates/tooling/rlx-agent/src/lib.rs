@@ -204,6 +204,16 @@ impl AgentRun {
 
     /// Create the run directory and workspace and write the MCP config.
     pub fn prepare(&self) -> Result<(), String> {
+        // The Claude CLI drops a server it reserves the name of, with only a
+        // debug-log warning: the agent would run with no tools.
+        if self.cli == AgentCli::Claude
+            && let Some(s) = self.servers.iter().find(|s| s.name == "workspace")
+        {
+            return Err(format!(
+                "MCP server name '{}' is reserved by the Claude CLI (it is not loaded): name it otherwise",
+                s.name
+            ));
+        }
         std::fs::create_dir_all(&self.workspace)
             .map_err(|e| format!("{}: {e}", self.workspace.display()))?;
         let cfg = format!("{:#}\n", self.mcp_config());

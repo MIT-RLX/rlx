@@ -26,6 +26,50 @@ pub(crate) fn row_grid(outer: u32) -> (u32, u32) {
     (y, z)
 }
 
+/// [`run_fft_gpu`]'s single-kernel radix-2 path (`n` ≤ 1024) reading and
+/// writing through per-element offset maps (`Step::FftMapped`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_fft_mapped(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    buffer: &mut CudaSlice<f32>,
+    src_off: u32,
+    dst_off: u32,
+    in_map: &CudaSlice<u32>,
+    out_map: &CudaSlice<u32>,
+    outer: u32,
+    n: u32,
+    inverse: bool,
+    norm_scale: f32,
+) {
+    let kernel = crate::kernels::fft_radix2_mapped_kernel(ctx);
+    let inv = u32::from(inverse);
+    let log2n = n.trailing_zeros();
+    let (row_y, row_z) = row_grid(outer);
+    let cfg = LaunchConfig {
+        grid_dim: (1, row_y, row_z),
+        block_dim: (n.min(256), 1, 1),
+        shared_mem_bytes: 8192,
+    };
+    let mut launcher = stream.launch_builder(&kernel.function);
+    launcher
+        .arg(&mut *buffer)
+        .arg(&src_off)
+        .arg(&dst_off)
+        .arg(in_map)
+        .arg(out_map)
+        .arg(&n)
+        .arg(&log2n)
+        .arg(&inv)
+        .arg(&norm_scale)
+        .arg(&outer);
+    unsafe {
+        launcher
+            .launch(cfg)
+            .expect("rlx-cuda: fft_radix2_mapped launch failed");
+    }
+}
+
 /// Run native GPU FFT on the device arena (f32, pow-2 `n`).
 pub fn run_fft_gpu(
     ctx: &Arc<CudaContext>,

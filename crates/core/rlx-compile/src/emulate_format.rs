@@ -202,11 +202,18 @@ pub fn emulate_number_format(
 
 /// Nodes whose every consumer is a `Softmax`, or another such node reached
 /// through an elementwise or movement op (`scores · scale + mask → softmax`).
+///
+/// A fused `Attention`'s mask / additive bias (operands from index 3 on) is
+/// the same thing — it is added to `Q·Kᵀ` inside the kernel's softmax — so a
+/// value used only there counts too. A bias built in-graph (relative-position
+/// scores plus a `-1e9` key mask) otherwise gets block-scaled to 8 bits and
+/// its real entries flush to zero. `Q`, `K` and `V` (operands 0–2) are still
+/// rounded.
 fn softmax_feeds(graph: &Graph) -> std::collections::HashSet<NodeId> {
-    let mut consumers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut consumers: HashMap<NodeId, Vec<(NodeId, usize)>> = HashMap::new();
     for n in graph.nodes() {
-        for &i in &n.inputs {
-            consumers.entry(i).or_default().push(n.id);
+        for (slot, &i) in n.inputs.iter().enumerate() {
+            consumers.entry(i).or_default().push((n.id, slot));
         }
     }
     let outputs: std::collections::HashSet<NodeId> = graph.outputs.iter().copied().collect();
@@ -218,9 +225,10 @@ fn softmax_feeds(graph: &Graph) -> std::collections::HashSet<NodeId> {
         if outputs.contains(&n.id) {
             continue;
         }
-        let all_feed = users.iter().all(|&u| {
+        let all_feed = users.iter().all(|&(u, slot)| {
             let op = &graph.node(u).op;
             matches!(op, Op::Softmax { .. })
+                || (matches!(op, Op::Attention { .. }) && slot >= 3)
                 || (feeds.contains(&u)
                     && (matches!(op, Op::Binary(_) | Op::Activation(_)) || is_data_movement(op)))
         });
@@ -417,6 +425,92 @@ mod tests {
             },
         );
         assert_eq!(count_rounds(&all), 3);
+    }
+
+    #[test]
+    fn attention_bias_stays_f32_but_qkv_round() {
+        let mut g = Graph::new("attn_bias");
+        let s = Shape::new(&[1, 4, 8], DType::F32);
+        let x = g.input("x", s.clone());
+        let key_mask = g.input("key_mask", Shape::new(&[1, 1, 1, 4], DType::F32));
+        let w = g.add_node(
+            Op::Param { name: "w".into() },
+            vec![],
+            Shape::new(&[8, 8], DType::F32),
+        );
+        let q = g.add_node(Op::MatMul, vec![x, w], s.clone());
+        let k = g.add_node(Op::MatMul, vec![x, w], s.clone());
+        let v = g.add_node(Op::MatMul, vec![x, w], s.clone());
+        // An in-graph position bias: q-derived scores, reshaped, plus the mask.
+        let pos = g.add_node(Op::MatMul, vec![q, w], s.clone());
+        let pos = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, 2, 4, 4],
+            },
+            vec![pos],
+            Shape::new(&[1, 2, 4, 4], DType::F32),
+        );
+        let bias = g.binary(
+            rlx_ir::op::BinaryOp::Add,
+            pos,
+            key_mask,
+            Shape::new(&[1, 2, 4, 4], DType::F32),
+        );
+        let attn = g.add_node(
+            Op::Attention {
+                num_heads: 2,
+                head_dim: 4,
+                v_head_dim: None,
+                mask_kind: rlx_ir::op::MaskKind::Bias,
+                score_scale: None,
+                attn_logit_softcap: None,
+            },
+            vec![q, k, v, bias],
+            s.clone(),
+        );
+        let y = g.add_node(Op::MatMul, vec![attn, w], s.clone());
+        g.set_outputs(vec![y]);
+        let rounded = |g: &Graph| -> std::collections::HashSet<NodeId> {
+            g.nodes()
+                .iter()
+                .filter(|n| matches!(n.op, Op::RoundToFormat { .. }))
+                .map(|n| n.inputs[0])
+                .collect()
+        };
+        let out = emulate_float_format(
+            g.clone(),
+            FloatFormat::F16,
+            FormatScaling::None,
+            &EmulateOptions::default(),
+        );
+        // q, k, v and the attention output are rounded; the position scores,
+        // their reshape and the masked bias are not.
+        assert_eq!(count_rounds(&out), 4, "{:?}", rounded(&out));
+        let attn_out = out
+            .nodes()
+            .iter()
+            .find(|n| matches!(n.op, Op::Attention { .. }))
+            .unwrap();
+        assert!(
+            !matches!(out.node(attn_out.inputs[3]).op, Op::RoundToFormat { .. }),
+            "the attention bias must reach the kernel unrounded"
+        );
+        for i in 0..3 {
+            assert!(
+                matches!(out.node(attn_out.inputs[i]).op, Op::RoundToFormat { .. }),
+                "attention operand {i} should be rounded"
+            );
+        }
+        let all = emulate_float_format(
+            g,
+            FloatFormat::F16,
+            FormatScaling::None,
+            &EmulateOptions {
+                round_softmax_inputs: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(count_rounds(&all), 6);
     }
 
     #[test]

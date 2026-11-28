@@ -20,6 +20,8 @@ pub enum AttentionVariant {
     Auto,
     Scalar,
     Wmma,
+    /// The split-precision (f16 hi + lo) Tensor-Core kernel.
+    Precise,
     Row,
 }
 
@@ -143,6 +145,7 @@ impl CudaRuntimeConfig {
         let attention = match reg::var("RLX_CUDA_ATTENTION").as_deref() {
             Some(v) if v.eq_ignore_ascii_case("scalar") => AttentionVariant::Scalar,
             Some(v) if v.eq_ignore_ascii_case("wmma") => AttentionVariant::Wmma,
+            Some(v) if v.eq_ignore_ascii_case("precise") => AttentionVariant::Precise,
             Some(v) if v.eq_ignore_ascii_case("row") => AttentionVariant::Row,
             Some(v) if v.eq_ignore_ascii_case("auto") => AttentionVariant::Auto,
             // Back-compat: the old boolean opt-in forces the WMMA variant.

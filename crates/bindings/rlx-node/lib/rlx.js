@@ -2980,6 +2980,16 @@ class Model extends S.Handle {
     return JSON.parse(S.takeString(o0[0]));
   }
 
+  /**
+   * The answer to JSON `params` (any JSON), for a package whose program
+   * answers `solve`.
+   */
+  solve(params, opts = {}) {
+    const o0 = [null];
+    S.check(S.fn("rlx_model_solve", "int32_t rlx_model_solve(void*, const char*, const char*, _Out_ void**)")(this.handle, JSON.stringify(params), S.json((opts.options ?? null)), o0));
+    return JSON.parse(S.takeString(o0[0]));
+  }
+
 }
 
 /**

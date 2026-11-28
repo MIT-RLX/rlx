@@ -1015,7 +1015,39 @@ impl MlxExecutable {
         let data = lower::broadcast_leaf_data(name, data, &shape)?;
         let arr = Array::from_f32_slice(&data, &shape, DType::F32)?;
         self.gpu_handles.insert(name.to_string(), arr);
+        // A carried state (`GatedDeltaNet { carry_state }`) is updated in place
+        // in its bound input buffer on the arena backends. MLX arrays are
+        // immutable: the carry hands the new state to the input's node, which
+        // the graph also lists as an output, so feed that output back into the
+        // handle after every run for the same result.
+        if let Some(idx) = self.carried_output_index(name) {
+            self.set_gpu_handle_feed(name, idx);
+        }
         Ok(())
+    }
+
+    /// The graph output index of input `name` when it is the state a carry op
+    /// updates (and the graph returns it), else `None`.
+    fn carried_output_index(&self, name: &str) -> Option<usize> {
+        let id = self
+            .graph
+            .nodes()
+            .iter()
+            .find(|n| matches!(&n.op, rlx_ir::Op::Input { name: nme } if nme == name))?
+            .id;
+        let carried = self.graph.nodes().iter().any(|n| {
+            matches!(
+                n.op,
+                rlx_ir::Op::GatedDeltaNet {
+                    carry_state: true,
+                    ..
+                }
+            ) && n.inputs.get(5) == Some(&id)
+        });
+        if !carried {
+            return None;
+        }
+        self.graph.outputs.iter().position(|&o| o == id)
     }
 
     pub fn has_gpu_handle(&self, name: &str) -> bool {

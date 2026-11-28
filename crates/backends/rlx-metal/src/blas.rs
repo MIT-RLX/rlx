@@ -191,6 +191,22 @@ pub fn buffers_sgemm_sync(a: &Buffer, b: &Buffer, c: &Buffer, m: usize, k: usize
 /// two passes at eight rows lost to the sgemm (38 vs 31 ms a step).
 const GEMV_ROWS_MAX: usize = 4;
 
+/// The most outputs (`m · n`) a narrow product runs as `gemv_small_n_f32`, one
+/// threadgroup each. There the tiled sgemm is occupancy-starved (one
+/// threadgroup walking all of K: ~0.65 ms for 3 × 2304 × 1 on an M4 Pro) and
+/// MPS pays an encoder end per call; these are the loop-residual and routing
+/// products of looped / MoE decoders.
+const GEMV_SMALL_N_OUTPUTS_MAX: usize = 1024;
+
+/// Whether [`metal_sgemm_bufs`] runs an `m × k × n` product with `n < 64` as
+/// `gemv_small_n_f32`. `RLX_METAL_GEMV_SMALL_N=0` restores MPS / the tiled sgemm.
+pub(crate) fn small_n_gemv(m: usize, n: usize) -> bool {
+    n < 64
+        && m >= 1
+        && m * n <= GEMV_SMALL_N_OUTPUTS_MAX
+        && rlx_ir::env::var("RLX_METAL_GEMV_SMALL_N").as_deref() != Some("0")
+}
+
 pub fn metal_sgemm_bufs(
     enc: &ComputeCommandEncoderRef,
     a: &Buffer,
@@ -228,6 +244,24 @@ pub fn metal_sgemm_bufs(
     // which does not saturate bandwidth. Route to the deterministic K-split kernel
     // (threadgroup reduction, not the atomic-accumulate Simd64SplitK). Mirrors the
     // f16 gate above. `RLX_METAL_GEMV_SPLITK=0` opts out.
+    if small_n_gemv(m, n) {
+        enc.set_compute_pipeline_state(&kernels().gemv_small_n_f32);
+        enc.set_bytes(3, 4, &k_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (m * n) as u64,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        return;
+    }
     if m == 1 && n >= 64 && rlx_ir::env::var("RLX_METAL_GEMV_SPLITK").as_deref() != Some("0") {
         const KSPLIT: u64 = 32;
         let kk = kernels();

@@ -4836,6 +4836,41 @@ kernel void transpose_nd(
     dst[gid] = src[src_idx];
 }
 
+// `Op::GatherElements` for 4-byte elements, one thread per output element:
+//   out[i] = data[i with its `axis` coordinate replaced by idx[i]]
+// Index rules match rlx-cpu's `gather_elements_f32`: i64 indices, or f32 ones
+// truncated; negatives wrap once, then clamp to the axis; other coordinates
+// clamp to the data's extent. `meta` = [rank, axis, idx_i64, total,
+// out_dims[rank], data_dims[rank]], rank ≤ 8.
+kernel void gather_elements_b32(
+    device const uint* data  [[buffer(0)]],
+    device const uchar* idx  [[buffer(1)]],
+    device uint* dst         [[buffer(2)]],
+    constant uint* meta      [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint rank = meta[0], axis = meta[1], total = meta[3];
+    if (gid >= total) return;
+    constant uint* out_dims = meta + 4;
+    constant uint* data_dims = meta + 4 + rank;
+    long ix = meta[2] != 0u ? ((device const long*)idx)[gid]
+                            : long(((device const float*)idx)[gid]);
+    const long ad = long(max(data_dims[axis], 1u));
+    if (ix < 0) ix += ad;
+    ix = clamp(ix, 0l, ad - 1);
+    uint rem = gid;
+    ulong off = 0, stride = 1;
+    for (int k = int(rank) - 1; k >= 0; --k) {
+        const uint od = max(out_dims[k], 1u), dd = max(data_dims[k], 1u);
+        const uint c = rem % od;
+        rem /= od;
+        const uint coord = uint(k) == axis ? uint(ix) : min(c, dd - 1u);
+        off += ulong(coord) * stride;
+        stride *= dd;
+    }
+    dst[gid] = data[off];
+}
+
 // F16 reindex — same index math as `transpose_nd`, half elements. Emitted for
 // Expand/Transpose/repeat_kv on an F16-resident KV cache (`RLX_QWEN3_F16_KV`).
 kernel void transpose_nd_h(
@@ -5134,6 +5169,37 @@ kernel void gemv_f32_splitk(
         float s = 0.0f;
         for (uint j = 0u; j < KSPLIT; ++j) s += partial[tid.x][j];
         C[col] = s;
+    }
+}
+
+// Narrow product (`n < 64`, a few rows): one threadgroup of 256 threads per
+// output element, each thread striding K, `simd_sum` then a fixed-order sum of
+// the eight simdgroups (deterministic). The split-K GEMVs launch ONE
+// threadgroup when n < 32, so the whole product ran on one core (3 × 2304 × 1:
+// ~0.2 ms); here the m·n outputs spread across the GPU.
+kernel void gemv_small_n_f32(
+    device const float* A [[buffer(0)]],
+    device const float* B [[buffer(1)]],
+    device float*       C [[buffer(2)]],
+    constant uint& K      [[buffer(3)]],
+    constant uint& N      [[buffer(4)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup float part[8];
+    const uint row = tgid / N, col = tgid % N;
+    device const float* a = A + row * K;
+    float acc = 0.0f;
+    for (uint k = tid; k < K; k += 256u) acc += a[k] * B[k * N + col];
+    acc = simd_sum(acc);
+    if (lane == 0u) part[sgid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint j = 0u; j < 8u; ++j) s += part[j];
+        C[row * N + col] = s;
     }
 }
 
@@ -15442,6 +15508,7 @@ pub struct Kernels {
     pub grouped_gemv_splitk_bt: ComputePipelineState,
     pub gemv_f32_splitk: ComputePipelineState,
     pub gemv_f32_splitk_rows: ComputePipelineState,
+    pub gemv_small_n_f32: ComputePipelineState,
     pub scatter_add_zero: ComputePipelineState,
     pub scatter_add_accumulate: ComputePipelineState,
     pub transpose_nd: ComputePipelineState,
@@ -15558,7 +15625,26 @@ pub struct Kernels {
     /// Routed MoE GEMVs (expert per row read on the GPU).
     pub q8_0_mv_routed_f32: ComputePipelineState,
     pub nvfp4_mv_routed_f32: ComputePipelineState,
+    /// Simdgroup IQ4_XS GEMV (m == 1).
+    pub iq4_xs_mv_f32_sg: ComputePipelineState,
+    /// BF16 `[n, k]` decode GEMV, weight at buffer 6 (arena or weight buffer).
+    pub bf16_mv_f32_sg: ComputePipelineState,
+    /// `Op::GatherElements` (4-byte elements) on the GPU.
+    pub gather_elements_b32: ComputePipelineState,
     pub q5k_mv_routed_f32: ComputePipelineState,
+    /// The same for the K-quant / IQ / Q2_0 / MXFP4 banks (`DQ_MV_ROUTED`).
+    pub q3k_mv_routed_f32: ComputePipelineState,
+    pub iq4_nl_mv_routed_f32: ComputePipelineState,
+    pub mxfp4_mv_routed_f32: ComputePipelineState,
+    pub q2_0_g64_mv_routed_f32: ComputePipelineState,
+    pub iq2_xxs_mv_routed_f32: ComputePipelineState,
+    pub iq2_xs_mv_routed_f32: ComputePipelineState,
+    pub iq2_s_mv_routed_f32: ComputePipelineState,
+    pub iq3_xxs_mv_routed_f32: ComputePipelineState,
+    pub iq3_s_mv_routed_f32: ComputePipelineState,
+    pub iq1_s_mv_routed_f32: ComputePipelineState,
+    pub iq1_m_mv_routed_f32: ComputePipelineState,
+    pub bf16_mv_routed_f32: ComputePipelineState,
     /// Fused Q1_0 (Bonsai-27B 1-bit) GEMV (decode) + GEMM (prefill): read the
     /// packed weight directly, skipping the dequant-to-f32 scratch + MPS sgemm
     /// path (whose shared scratch raced and zeroed large-n Q1_0 projections).
@@ -15647,12 +15733,14 @@ pub struct Kernels {
     /// Simdgroup-cooperative Q4_K gate+up+SwiGLU (`_sg`): ~40% of peak vs the
     /// naive `q4k_swiglu_mv_f32`'s ~8% (one-thread-per-row).
     pub q4k_swiglu_mv_f32_sg: ComputePipelineState,
+    pub q4k_gelu_mv_f32_sg: ComputePipelineState,
     pub q4k_gelu_mv_f32: ComputePipelineState,
     pub q5_0_swiglu_mv_f32: ComputePipelineState,
     pub q5_0_gelu_mv_f32: ComputePipelineState,
     pub q4k_mv_residual_f32: ComputePipelineState,
     /// Simdgroup-cooperative Q4_K down+residual (`_sg`), sibling of the above.
     pub q4k_mv_residual_f32_sg: ComputePipelineState,
+    pub q6k_mv_residual_f32_sg: ComputePipelineState,
     pub q6k_mv_residual_f32: ComputePipelineState,
     pub q5_0_mv_residual_f32: ComputePipelineState,
     /// Fused Q1_0 decode MLP (Bonsai): gate+up+SwiGLU and down+residual.
@@ -16258,6 +16346,7 @@ impl Kernels {
             grouped_gemv_splitk_bt: pipeline("grouped_gemv_splitk_bt"),
             gemv_f32_splitk: pipeline("gemv_f32_splitk"),
             gemv_f32_splitk_rows: pipeline("gemv_f32_splitk_rows"),
+            gemv_small_n_f32: pipeline("gemv_small_n_f32"),
             scatter_add_zero: pipeline("scatter_add_zero"),
             scatter_add_accumulate: pipeline("scatter_add_accumulate"),
             transpose_nd: pipeline("transpose_nd"),
@@ -16375,7 +16464,22 @@ impl Kernels {
             nvfp4_mv_f32: pipeline("nvfp4_mv_f32"),
             q8_0_mv_routed_f32: pipeline("q8_0_mv_routed_f32"),
             nvfp4_mv_routed_f32: pipeline("nvfp4_mv_routed_f32"),
+            iq4_xs_mv_f32_sg: pipeline("iq4_xs_mv_f32_sg"),
+            bf16_mv_f32_sg: pipeline("bf16_mv_f32_sg"),
+            gather_elements_b32: pipeline("gather_elements_b32"),
             q5k_mv_routed_f32: pipeline("q5k_mv_routed_f32"),
+            q3k_mv_routed_f32: pipeline("q3k_mv_routed_f32"),
+            iq4_nl_mv_routed_f32: pipeline("iq4_nl_mv_routed_f32"),
+            mxfp4_mv_routed_f32: pipeline("mxfp4_mv_routed_f32"),
+            q2_0_g64_mv_routed_f32: pipeline("q2_0_g64_mv_routed_f32"),
+            iq2_xxs_mv_routed_f32: pipeline("iq2_xxs_mv_routed_f32"),
+            iq2_xs_mv_routed_f32: pipeline("iq2_xs_mv_routed_f32"),
+            iq2_s_mv_routed_f32: pipeline("iq2_s_mv_routed_f32"),
+            iq3_xxs_mv_routed_f32: pipeline("iq3_xxs_mv_routed_f32"),
+            iq3_s_mv_routed_f32: pipeline("iq3_s_mv_routed_f32"),
+            iq1_s_mv_routed_f32: pipeline("iq1_s_mv_routed_f32"),
+            iq1_m_mv_routed_f32: pipeline("iq1_m_mv_routed_f32"),
+            bf16_mv_routed_f32: pipeline("bf16_mv_routed_f32"),
             iq4_nl_mv_f32: pipeline("iq4_nl_mv_f32"),
             iq2_xxs_mv_f32: pipeline("iq2_xxs_mv_f32"),
             synth_matmul_codebook: pipeline("synth_matmul_codebook"),
@@ -16414,11 +16518,13 @@ impl Kernels {
             q6k_mm_f32: pipeline("q6k_mm_f32"),
             q4k_swiglu_mv_f32: pipeline("q4k_swiglu_mv_f32"),
             q4k_swiglu_mv_f32_sg: pipeline("q4k_swiglu_mv_f32_sg"),
+            q4k_gelu_mv_f32_sg: pipeline("q4k_gelu_mv_f32_sg"),
             q4k_gelu_mv_f32: pipeline("q4k_gelu_mv_f32"),
             q5_0_swiglu_mv_f32: pipeline("q5_0_swiglu_mv_f32"),
             q5_0_gelu_mv_f32: pipeline("q5_0_gelu_mv_f32"),
             q4k_mv_residual_f32: pipeline("q4k_mv_residual_f32"),
             q4k_mv_residual_f32_sg: pipeline("q4k_mv_residual_f32_sg"),
+            q6k_mv_residual_f32_sg: pipeline("q6k_mv_residual_f32_sg"),
             q6k_mv_residual_f32: pipeline("q6k_mv_residual_f32"),
             q5_0_mv_residual_f32: pipeline("q5_0_mv_residual_f32"),
             q1_0_swiglu_mv_f32: pipeline("q1_0_swiglu_mv_f32"),
@@ -16706,11 +16812,21 @@ pub(crate) fn declared_buffer_indices(kernel: &str) -> Option<std::collections::
 
 #[cfg(test)]
 mod msl_audit_tests {
-    /// Every `kernel void NAME(` in the assembled source, in declaration order.
+    /// Every `kernel void NAME(` in the assembled source, in declaration order,
+    /// plus the kernels `DQ_MV_ROUTED(NAME, …)` invocations stamp out (the
+    /// macro body's own `kernel void NAME(` is a parameter, not a kernel).
     fn kernel_names(src: &str) -> Vec<String> {
         src.lines()
-            .filter_map(|l| l.trim().strip_prefix("kernel void "))
-            .filter_map(|rest| rest.split('(').next())
+            .filter(|l| !l.trim_end().ends_with('\\'))
+            .filter_map(|l| {
+                let l = l.trim();
+                l.strip_prefix("kernel void ")
+                    .and_then(|rest| rest.split('(').next())
+                    .or_else(|| {
+                        l.strip_prefix("DQ_MV_ROUTED(")
+                            .and_then(|rest| rest.split(',').next())
+                    })
+            })
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty())
             .collect()

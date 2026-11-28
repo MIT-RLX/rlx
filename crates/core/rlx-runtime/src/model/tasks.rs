@@ -728,6 +728,10 @@ impl Model for Stamped {
         self.inner.generate_batch(prompts, options)
     }
 
+    fn text_logprob(&mut self, prompt: &str, continuation: &str) -> Result<Vec<f32>> {
+        self.inner.text_logprob(prompt, continuation)
+    }
+
     fn generate_with_media(
         &mut self,
         prompt: &str,
@@ -759,6 +763,10 @@ impl Model for Stamped {
     fn score(&mut self, query: &str, passages: &[&str], options: &Value) -> Result<Vec<f32>> {
         expect_task(&self.info(), TEXT_RANKING, "score")?;
         self.inner.score(query, passages, options)
+    }
+
+    fn solve(&mut self, params: &Value, options: &Value) -> Result<Value> {
+        self.inner.solve(params, options)
     }
 }
 

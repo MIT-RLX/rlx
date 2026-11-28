@@ -31,6 +31,8 @@ lookup or shape math. A Thunk variant has one compile arm
 - `Op::While` runs as a loop (`cond` and `body` compiled once), not unrolled.
 - Work-stealing thread pool with `par_for(total, grain, &|off, cnt| …)`
   primitive.
+- Opt-in spin pool for small graphs (`spin-pool`, below): sub-microsecond
+  splits for schedules of 2–20 µs steps.
 - Reverse-mode AD support: thunks for every backward op
   `rlx_opt::autodiff` emits.
 - **FFT** — `Op::Fft` for F32 / F64 / C64 (2N real-block or native C64).
@@ -56,7 +58,9 @@ lookup or shape math. A Thunk variant has one compile arm
   alignment regimes.
 - `naive.rs` — reference scalar implementations. Used by tests for
   parity and as a fallback.
-- `pool.rs` — work-stealing thread pool.
+- `pool.rs` — work-stealing thread pool; `spin_split` is the call-site
+  entry to the spin pool (`false` without the feature).
+- `spin_pool.rs` — the `spin-pool` feature's spinning workers.
 - `arena.rs` — buffer planning interface (the actual byte buffer comes
   from rlx-runtime).
 - `autotune.rs` — `Tick`-based search over `RuntimeConfig`. Use
@@ -78,11 +82,59 @@ lookup or shape math. A Thunk variant has one compile arm
 | `parity-gemm`        | route `sgemm_auto` through the `gemm` crate, bit-exact with candle |
 | `int8-gemv`          | x86-64 AVX2 int8 decode GEMVs for Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q4_1 (int8-rounded activation, as llama.cpp) |
 | `wave-exec`          | inter-thunk parallelism: independent thunks run concurrently (`RLX_CPU_WAVES=0` disables) |
+| `spin-pool`          | spinning workers for small graphs: sub-µs split steps, cores kept busy while a run lasts (see [Spin pool](#spin-pool-spin-pool)) |
 | `splat`              | Gaussian-splat executors registered from `rlx-splat` |
 | `amx-bnns` / `amx-dense` / `amx-sme` | Apple matrix-unit paths: BNNS W8A8 matmul, Accelerate-AMX measurement harness, SME2 GEMM microkernel (runtime-gated) |
 
 With `--no-default-features`, a portable scalar gemm is linked instead
 — slow, but useful on hosts without a system BLAS.
+
+## Spin pool (`spin-pool`)
+
+Rayon parks its workers between parallel regions, and waking them costs
+~7 µs per split on an i9-12900H. A graph made of 2–20 µs steps (a
+bispectrum, a small decode step) therefore runs those steps on one thread:
+a split would cost more than it saves.
+
+With `spin-pool` on, a run whose arena is at most 64 MiB
+(`spin_pool::SMALL_ARENA_BYTES`) engages a separate pool once at the start
+of `execute_thunks`. The run then stays on the caller's thread. Its
+workers spin on a job slot until the run ends, so a split costs a store,
+the workers' atomic chunk grabs and a spin barrier: 0.9–1.3 µs with 4–6
+threads on the same machine. Afterwards they keep spinning for
+`RLX_CPU_SPIN_LINGER_US` (default 200 µs), so back-to-back calls skip the
+wake-up, then park.
+
+Steps that split over it once they have at least 4096 elements
+(`spin_pool::SPLIT_MIN_WORK`):
+
+- the f32 grouped FFT (ranges of row groups)
+- fused gathers (ranges of output rows)
+- transposes: 2-D, narrow 8/16-wide, batched 2-D, and the
+  plane-permuting and row-copy permutations
+
+To split a new kernel, call `pool::spin_split(units, work, &|start, end| …)`
+before its rayon path. It returns `true` once every range has run, and
+`false` (nothing run) when the feature is off, no pool is engaged on this
+thread, or the work is too small. Ranges must write disjoint memory.
+
+Results never depend on whether the pool engaged: a split from inside a
+chunk runs inline, and a second concurrent run (the pool is held by one run
+at a time) takes the rayon path.
+
+| option | effect |
+|---|---|
+| `RLX_CPU_SPIN_POOL=0` | turn the pool off at run time |
+| `RLX_CPU_SPIN_WORKERS` | threads, caller included (default: half the logical CPUs, at most 6) |
+| `RLX_CPU_SPIN_LINGER_US` | how long idle workers spin after a run (default 200; 0 parks at once) |
+
+Cost: the workers keep those cores at 100 % while a run lasts and for the
+linger after it, which is why the feature is opt-in. Measured on
+rlx-bispectrum (unpinned medians): torus 0.14 → 0.10 ms, DnonDn
+0.033 → 0.016 ms, OctaonOcta 0.035 → 0.014 ms. Large graphs are unaffected:
+their arenas exceed the limit, so they keep rayon.
+
+Enable it through rlx-runtime's `cpu-spin-pool` feature.
 
 ## Install
 

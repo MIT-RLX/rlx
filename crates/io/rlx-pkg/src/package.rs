@@ -64,7 +64,7 @@ impl std::ops::Deref for Bytes {
 
 impl Bytes {
     /// Map `path`; read it whole if this platform cannot map files.
-    fn of_file(path: &Path) -> Result<Self> {
+    pub(crate) fn of_file(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: read-only map of a local package file for the Package lifetime.
         match unsafe { Mmap::map(&file) } {
@@ -107,6 +107,8 @@ pub struct Package {
     flat_graph: Option<(u64, u64)>,
     /// id, offset, length, codec
     flat_sidecars: Vec<(String, u64, u64, Codec)>,
+    /// A directory or ZIP package's section file, mapped.
+    section_file: Option<(PathBuf, Bytes)>,
 }
 
 impl Package {
@@ -168,7 +170,20 @@ impl Package {
             flat_data_start,
             flat_graph,
             flat_sidecars,
+            section_file: None,
         }
+    }
+
+    /// Map the section file a directory / ZIP package at `path` keeps.
+    fn with_section_file(mut self, path: &Path) -> Result<Self> {
+        if path.as_os_str().is_empty() {
+            return Ok(self);
+        }
+        let target = crate::sections::section_target(path);
+        if target != path && target.is_file() {
+            self.section_file = Some((target.clone(), Bytes::of_file(&target)?));
+        }
+        Ok(self)
     }
 
     fn open_flat(path: &Path, map: Bytes) -> Result<Self> {
@@ -216,7 +231,7 @@ impl Package {
                 shard_maps.insert(t.shard.clone(), map);
             }
         }
-        Ok(Self::finish(
+        Self::finish(
             MemberSource::Dir {
                 root: dir.to_path_buf(),
                 shard_maps,
@@ -227,7 +242,8 @@ impl Package {
             0,
             None,
             Vec::new(),
-        ))
+        )
+        .with_section_file(dir)
     }
 
     fn open_zip_mapped(path: &Path, map: Bytes) -> Result<Self> {
@@ -239,7 +255,7 @@ impl Package {
         manifest.validate()?;
         let weights = load_weights_index_zip(&map, &ranges, &manifest)?;
         let placement = load_placement_zip(&map, &ranges, &manifest)?;
-        Ok(Self::finish(
+        Self::finish(
             MemberSource::Zip {
                 path: path.to_path_buf(),
                 map,
@@ -251,7 +267,31 @@ impl Package {
             0,
             None,
             Vec::new(),
-        ))
+        )
+        .with_section_file(path)
+    }
+
+    /// The package's sections ([`crate::sections`]): a flat package's own,
+    /// a directory or ZIP package's section file's; none when it has none.
+    pub fn sections(&self) -> Result<Option<crate::Sections<'_>>> {
+        let (path, map) = match (&self.source, &self.section_file) {
+            (MemberSource::Flat { path, map }, _) => (path, map),
+            (_, Some((path, map))) => (path, map),
+            _ => return Ok(None),
+        };
+        let Some(s) = crate::Sections::parse(map)? else {
+            return Ok(None);
+        };
+        let s = match path.parent() {
+            Some(dir) if !path.as_os_str().is_empty() => s.with_base(dir),
+            _ => s,
+        };
+        #[cfg(unix)]
+        let s = s.with_map(match map {
+            Bytes::Mapped(m) => Some(m),
+            Bytes::Owned(_) => None,
+        });
+        Ok(Some(s))
     }
 
     pub fn manifest(&self) -> &Manifest {

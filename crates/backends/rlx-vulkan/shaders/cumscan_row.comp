@@ -1,0 +1,62 @@
+#version 450
+// `cumsum.comp` / `cum_scan.comp` for long rows: one 256-thread workgroup per
+// row, which walks it in chunks of 256 — each scanned in shared memory
+// (Hillis–Steele), then offset by the running total of the chunks before
+// (a sum restarts from zero every chunk, as `cumsum.comp` does, so a long
+// row's small steps are not added to a large total). op: 0 sum, 1 product,
+// 2 max. exclusive=1 ⇒ out[j] = scan_{i<j} in[i]; else inclusive. reverse=1
+// scans from the end (j counted from the last element): a suffix scan, the
+// cumsum backward.
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint in_off;
+    uint out_off;
+    uint exclusive;
+    uint op;
+    uint reverse;
+} pc;
+
+shared float s[256];
+
+float ident() {
+    if (pc.op == 1u) { return 1.0; }
+    if (pc.op == 2u) { return uintBitsToFloat(0xff800000u); } // -inf, as the CPU
+    return 0.0;
+}
+
+float combine(float a, float b) {
+    if (pc.op == 1u) { return a * b; }
+    if (pc.op == 2u) { return max(a, b); }
+    return a + b;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.cols;
+    float carry = ident();
+    for (uint start = 0u; start < pc.cols; start += 256u) {
+        uint j = start + tid;
+        uint at = pc.reverse != 0u ? pc.cols - 1u - j : j;
+        float v = j < pc.cols ? arena_load(pc.in_off + base + at) : ident();
+        s[tid] = v;
+        barrier();
+        for (uint d = 1u; d < 256u; d <<= 1u) {
+            float t = tid >= d ? s[tid - d] : ident();
+            barrier();
+            s[tid] = combine(t, s[tid]);
+            barrier();
+        }
+        float incl = s[tid];
+        float excl = tid > 0u ? s[tid - 1u] : ident();
+        float total = s[255];
+        barrier();
+        if (j < pc.cols) {
+            arena_store(pc.out_off + base + at, combine(carry, pc.exclusive != 0u ? excl : incl));
+        }
+        carry = combine(carry, total);
+    }
+}

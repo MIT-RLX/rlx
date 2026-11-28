@@ -38,7 +38,10 @@
 use std::collections::HashMap;
 
 use rlx_ir::infer::GraphExt;
+use rlx_ir::op::BinaryOp;
 use rlx_ir::{DType, Graph, NodeId, Op, Shape};
+
+use rlx_optim::Piece;
 
 use crate::{CompileOptions, CompiledGraph, Device, Session};
 
@@ -99,6 +102,8 @@ pub enum FuseError {
     UnknownParam(String),
     /// No initial value was supplied for a trainable parameter.
     MissingInitialValue(String),
+    /// A chain's pieces keep more state than the step carries (see [`ChainSpec`]).
+    ChainState { buffers: usize },
     /// [`ResidentTrainer::with_rules`] got a different number of rules than params.
     RulesPerParam { rules: usize, params: usize },
 }
@@ -112,6 +117,10 @@ impl std::fmt::Display for FuseError {
             ),
             Self::NoTrainableParams => write!(f, "no trainable parameters were given"),
             Self::UnknownParam(name) => write!(f, "'{name}' is not a Param in the forward graph"),
+            Self::ChainState { buffers } => write!(
+                f,
+                "a fused chain carries two state buffers a param, its pieces need {buffers}"
+            ),
             Self::RulesPerParam { rules, params } => {
                 write!(
                     f,
@@ -139,6 +148,8 @@ struct FusedParam {
     m_out: usize,
     v_out: usize,
     grad_sq_out: usize,
+    /// With accumulation: the accumulator's input and output.
+    acc: Option<(String, usize)>,
 }
 
 /// The fused forward+backward+update graph and its output layout.
@@ -179,11 +190,93 @@ impl MuonSpec {
     }
 }
 
+/// Most pieces of a [`ChainSpec`].
+pub const MAX_PIECES: usize = 8;
+
+/// rlx-optim's `Chain` on the device: its [`Piece`]s in order, then
+/// `θ ← θ − lr·u`.
+///
+/// The step carries two state buffers a param: momentum and EMA pieces keep
+/// one each, Adam two. A chain needing more is refused when the step is built
+/// ([`FuseError::ChainState`]). The first buffer is the `m` of
+/// [`ResidentTrainer::moments`], the second the `v`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChainSpec {
+    pub lr: f32,
+    pieces: [Option<Piece>; MAX_PIECES],
+}
+
+impl ChainSpec {
+    /// Plain SGD until pieces are added.
+    pub fn new(lr: f32) -> Self {
+        Self {
+            lr,
+            pieces: [None; MAX_PIECES],
+        }
+    }
+
+    /// Append a piece.
+    ///
+    /// # Panics
+    /// Past [`MAX_PIECES`].
+    pub fn then(mut self, piece: Piece) -> Self {
+        let slot = self.pieces.iter_mut().find(|p| p.is_none());
+        *slot.unwrap_or_else(|| panic!("a fused chain has at most {MAX_PIECES} pieces")) =
+            Some(piece);
+        self
+    }
+
+    /// Append several.
+    pub fn then_all(self, pieces: impl IntoIterator<Item = Piece>) -> Self {
+        pieces.into_iter().fold(self, Self::then)
+    }
+
+    pub fn pieces(&self) -> impl Iterator<Item = Piece> + '_ {
+        self.pieces.iter().flatten().copied()
+    }
+
+    /// State buffers its pieces keep.
+    pub fn buffers(&self) -> usize {
+        self.pieces()
+            .map(|p| match p {
+                Piece::Momentum { .. } | Piece::Ema(_) => 1,
+                Piece::Adam { .. } => 2,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Its Adam piece, whose corrections the step feeds.
+    fn adam(&self) -> Option<AdamSpec> {
+        self.pieces().find_map(|p| match p {
+            Piece::Adam { beta1, beta2, eps } => Some(AdamSpec {
+                lr: self.lr,
+                beta1,
+                beta2,
+                eps,
+                weight_decay: 0.0,
+            }),
+            _ => None,
+        })
+    }
+}
+
+impl From<&rlx_optim::Chain> for ChainSpec {
+    /// The pieces and rate of a host chain (not its state).
+    ///
+    /// # Panics
+    /// Past [`MAX_PIECES`].
+    fn from(chain: &rlx_optim::Chain) -> Self {
+        Self::new(chain.lr).then_all(chain.pieces().iter().copied())
+    }
+}
+
 /// The update the fused step runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FusedRule {
     Adam(AdamSpec),
     Muon(MuonSpec),
+    Chain(ChainSpec),
 }
 
 impl FusedRule {
@@ -192,6 +285,7 @@ impl FusedRule {
         match self {
             Self::Adam(a) => a.lr,
             Self::Muon(m) => m.adamw.map_or(m.lr, |a| a.lr),
+            Self::Chain(c) => c.lr,
         }
     }
 
@@ -200,6 +294,7 @@ impl FusedRule {
         match self {
             Self::Adam(a) => Some(*a),
             Self::Muon(m) => m.adamw,
+            Self::Chain(c) => c.adam(),
         }
     }
 }
@@ -268,6 +363,52 @@ fn hold(g: &mut Graph, gate: NodeId, new: NodeId, old: NodeId) -> NodeId {
     g.add(taken, held)
 }
 
+/// Newton–Schulz orthogonalization of the `[rows, cols]` matrix `dir`, scaled
+/// by `√max(rows, cols)`.
+fn orthogonalize(
+    g: &mut Graph,
+    dir: NodeId,
+    rows: usize,
+    cols: usize,
+    steps: u32,
+    coeffs: (f32, f32, f32),
+) -> NodeId {
+    let f = DType::F32;
+    // X = G / ‖G‖_F, the smaller side as rows (the Gram is min × min).
+    let sq = g.mul(dir, dir);
+    let total = g.sum(sq, vec![0, 1], false);
+    let norm = g.sqrt(total);
+    let c_tiny = g.constant(1e-12, f);
+    let fro = g.add(norm, c_tiny);
+    let mut x = g.div(dir, fro);
+    let transposed = rows > cols;
+    if transposed {
+        x = g.transpose_(x, vec![1, 0]);
+    }
+    let (a, b, c) = coeffs;
+    let (ca, cb, cc) = (
+        g.constant(a as f64, f),
+        g.constant(b as f64, f),
+        g.constant(c as f64, f),
+    );
+    for _ in 0..steps {
+        let xt = g.transpose_(x, vec![1, 0]);
+        let gram = g.mm(x, xt);
+        let gram2 = g.mm(gram, gram);
+        let bg = g.mul(gram, cb);
+        let cg = g.mul(gram2, cc);
+        let poly = g.add(bg, cg);
+        let px = g.mm(poly, x);
+        let ax = g.mul(x, ca);
+        x = g.add(ax, px);
+    }
+    if transposed {
+        x = g.transpose_(x, vec![1, 0]);
+    }
+    let c_s = g.constant((rows.max(cols) as f64).sqrt(), f);
+    g.mul(x, c_s)
+}
+
 /// `p'`, `m'` of one param's Muon update: momentum, then for a `[rows, cols]`
 /// matrix the Newton–Schulz orthogonalization scaled by `√max(rows, cols)`;
 /// for anything else momentum SGD. `lr_factor` scales `lr` (MuonAdamW's
@@ -298,41 +439,7 @@ fn muon_update(
         m_new
     };
     let step = match matrix {
-        Some((rows, cols)) => {
-            // X = G / ‖G‖_F, the smaller side as rows (the Gram is min × min).
-            let sq = g.mul(dir, dir);
-            let total = g.sum(sq, vec![0, 1], false);
-            let norm = g.sqrt(total);
-            let c_tiny = g.constant(1e-12, f);
-            let fro = g.add(norm, c_tiny);
-            let mut x = g.div(dir, fro);
-            let transposed = rows > cols;
-            if transposed {
-                x = g.transpose_(x, vec![1, 0]);
-            }
-            let (a, b, c) = spec.ns_coeffs;
-            let (ca, cb, cc) = (
-                g.constant(a as f64, f),
-                g.constant(b as f64, f),
-                g.constant(c as f64, f),
-            );
-            for _ in 0..spec.ns_steps {
-                let xt = g.transpose_(x, vec![1, 0]);
-                let gram = g.mm(x, xt);
-                let gram2 = g.mm(gram, gram);
-                let bg = g.mul(gram, cb);
-                let cg = g.mul(gram2, cc);
-                let poly = g.add(bg, cg);
-                let px = g.mm(poly, x);
-                let ax = g.mul(x, ca);
-                x = g.add(ax, px);
-            }
-            if transposed {
-                x = g.transpose_(x, vec![1, 0]);
-            }
-            let c_s = g.constant((rows.max(cols) as f64).sqrt(), f);
-            g.mul(x, c_s)
-        }
+        Some((rows, cols)) => orthogonalize(g, dir, rows, cols, spec.ns_steps, spec.ns_coeffs),
         None => dir,
     };
     // p' = p − gate·lr·factor·(step + wd·p)
@@ -353,6 +460,148 @@ fn muon_update(
     let gated = g.mul(update, gate);
     let p_new = g.sub(p, gated);
     (p_new, hold(g, gate, m_new, m))
+}
+
+/// `p'` and the two state buffers of one param's [`ChainSpec`] update.
+#[allow(clippy::too_many_arguments)]
+fn chain_update(
+    g: &mut Graph,
+    spec: &ChainSpec,
+    dims: &[usize],
+    p: NodeId,
+    grad: NodeId,
+    state: [NodeId; 2],
+    gate: NodeId,
+    lr: NodeId,
+    bc: Option<(NodeId, NodeId)>,
+) -> Result<(NodeId, NodeId, NodeId), FuseError> {
+    let buffers = spec.buffers();
+    if buffers > state.len() {
+        return Err(FuseError::ChainState { buffers });
+    }
+    let f = DType::F32;
+    let norm = |g: &mut Graph, x: NodeId| {
+        let sq = g.mul(x, x);
+        let total = if dims.is_empty() {
+            sq
+        } else {
+            g.sum(sq, (0..dims.len()).collect(), false)
+        };
+        g.sqrt(total)
+    };
+    let max = |g: &mut Graph, a: NodeId, b: NodeId| {
+        let shape = g.shape(a).clone();
+        g.binary(BinaryOp::Max, a, b, shape)
+    };
+    let mut new_state = state;
+    let mut next = 0;
+    let mut u = grad;
+    for piece in spec.pieces() {
+        match piece {
+            Piece::ClipNorm(limit) => {
+                // u · limit / max(‖u‖, limit)
+                let n = norm(g, u);
+                let c_limit = g.constant(limit as f64, f);
+                let c_tiny = g.constant(1e-30, f);
+                let floor = max(g, n, c_limit);
+                let denom = max(g, floor, c_tiny);
+                let s = g.div(c_limit, denom);
+                u = g.mul(u, s);
+            }
+            Piece::Momentum { mu, nesterov } => {
+                let c_mu = g.constant(mu as f64, f);
+                let decayed = g.mul(state[next], c_mu);
+                let m = g.add(decayed, u);
+                u = if nesterov {
+                    let ahead = g.mul(m, c_mu);
+                    g.add(u, ahead)
+                } else {
+                    m
+                };
+                new_state[next] = m;
+                next += 1;
+            }
+            Piece::Ema(beta) => {
+                let c_b = g.constant(beta as f64, f);
+                let c_1mb = g.constant((1.0 - beta) as f64, f);
+                let decayed = g.mul(state[next], c_b);
+                let taken = g.mul(u, c_1mb);
+                u = g.add(decayed, taken);
+                new_state[next] = u;
+                next += 1;
+            }
+            Piece::Adam { beta1, beta2, eps } => {
+                let (bc1, bc2) = bc.expect("an Adam piece feeds its corrections");
+                let c_b1 = g.constant(beta1 as f64, f);
+                let c_1mb1 = g.constant((1.0 - beta1) as f64, f);
+                let c_b2 = g.constant(beta2 as f64, f);
+                let c_1mb2 = g.constant((1.0 - beta2) as f64, f);
+                let c_eps = g.constant(eps as f64, f);
+                let m_decayed = g.mul(state[next], c_b1);
+                let m_taken = g.mul(u, c_1mb1);
+                let m = g.add(m_decayed, m_taken);
+                let sq = g.mul(u, u);
+                let v_decayed = g.mul(state[next + 1], c_b2);
+                let v_taken = g.mul(sq, c_1mb2);
+                let v = g.add(v_decayed, v_taken);
+                let mhat = g.div(m, bc1);
+                let vhat = g.div(v, bc2);
+                let root = g.sqrt(vhat);
+                let denom = g.add(root, c_eps);
+                u = g.div(mhat, denom);
+                new_state[next] = m;
+                new_state[next + 1] = v;
+                next += 2;
+            }
+            Piece::Orthogonalize { steps } => {
+                if rlx_optim::MuonAdamW::is_matrix(dims) {
+                    let coeffs = MuonSpec::new(0.0).ns_coeffs;
+                    u = orthogonalize(g, u, dims[0], dims[1], steps, coeffs);
+                }
+            }
+            Piece::Sign => {
+                // u / max(|u|, tiny): ±1, and 0 at 0 on every backend.
+                let mag = g.abs(u);
+                let c_tiny = g.constant(1e-30, f);
+                let denom = max(g, mag, c_tiny);
+                u = g.div(u, denom);
+            }
+            Piece::Decay(wd) => {
+                let c_wd = g.constant(wd as f64, f);
+                let decay = g.mul(p, c_wd);
+                u = g.add(u, decay);
+            }
+            Piece::Scale(s) => {
+                let c_s = g.constant(s as f64, f);
+                u = g.mul(u, c_s);
+            }
+            Piece::TrustCap(rho) => {
+                // u · cap / max(lr·‖u‖, cap), cap = ρ·max(‖θ‖, 1e-6)
+                let n = norm(g, u);
+                let rate = g.abs(lr);
+                let step = g.mul(n, rate);
+                let size = norm(g, p);
+                let c_floor = g.constant(1e-6, f);
+                let size = max(g, size, c_floor);
+                let c_rho = g.constant(rho as f64, f);
+                let cap = g.mul(size, c_rho);
+                let c_tiny = g.constant(1e-30, f);
+                let denom = max(g, step, cap);
+                let denom = max(g, denom, c_tiny);
+                let s = g.div(cap, denom);
+                u = g.mul(u, s);
+            }
+        }
+    }
+    let update = g.mul(u, lr);
+    let gated = g.mul(update, gate);
+    let p_new = g.sub(p, gated);
+    // Buffers no piece uses pass through.
+    let mut kept = state;
+    for i in 0..next {
+        kept[i] = hold(g, gate, new_state[i], state[i]);
+    }
+    Ok((p_new, kept[0], kept[1]))
 }
 
 /// Append the update of `rule` to the backward of `forward` w.r.t. `wrt`.
@@ -376,6 +625,7 @@ fn fused_graph(
     forward: &Graph,
     wrt: &[TrainableParam],
     rules: Rules<'_>,
+    accumulate: bool,
 ) -> Result<FusedStep, FuseError> {
     if forward.outputs.is_empty() {
         return Err(FuseError::NoLoss);
@@ -416,6 +666,15 @@ fn fused_graph(
         Rules::Each(_) => None,
     };
 
+    // Accumulation: `__take` 1 adds this run's gradient (0 ignores it),
+    // `__apply` 1 updates with the sum and empties it (0 holds everything).
+    let accumulation = accumulate.then(|| {
+        (
+            g.input("__take", Shape::scalar(f)),
+            g.input("__apply", Shape::scalar(f)),
+        )
+    });
+
     let mut params = Vec::with_capacity(wrt.len());
     let mut param_ids = Vec::with_capacity(wrt.len());
     for (i, slot) in wrt.iter().enumerate() {
@@ -448,6 +707,19 @@ fn fused_graph(
         let v = g.input(&v_name, shape.clone());
         // Scalar gate: 1 trains, 0 freezes.
         let gate = g.input(&scale_name, Shape::scalar(f));
+        let acc_name = format!("{}__acc", slot.name);
+        let (grad, gate, acc_new) = match accumulation {
+            Some((take, apply)) => {
+                let acc = g.input(&acc_name, shape.clone());
+                let taken = g.mul(grad, take);
+                let total = g.add(acc, taken);
+                let one = g.constant(1.0, f);
+                let keep = g.sub(one, apply);
+                let kept = g.mul(total, keep);
+                (total, g.mul(gate, apply), Some(kept))
+            }
+            None => (grad, gate, None),
+        };
         let dims: Vec<usize> = shape
             .dims()
             .iter()
@@ -484,6 +756,9 @@ fn fused_graph(
                     }
                 }
             }
+            FusedRule::Chain(spec) => {
+                chain_update(&mut g, spec, &dims, p, grad, [m, v], gate, lr, bc)?
+            }
         };
         let p_out = outputs.len();
         outputs.push(p_new);
@@ -501,6 +776,10 @@ fn fused_graph(
         };
         let grad_sq_out = outputs.len();
         outputs.push(grad_sq);
+        let acc = acc_new.map(|kept| {
+            outputs.push(kept);
+            (acc_name, outputs.len() - 1)
+        });
         params.push(FusedParam {
             name: slot.name.clone(),
             m_name,
@@ -510,6 +789,7 @@ fn fused_graph(
             m_out,
             v_out,
             grad_sq_out,
+            acc,
         });
     }
     g.set_outputs(outputs);
@@ -542,6 +822,8 @@ pub struct ResidentTrainer {
     param_vals: HashMap<String, Vec<f32>>,
     m_vals: HashMap<String, Vec<f32>>,
     v_vals: HashMap<String, Vec<f32>>,
+    /// With accumulation: the gradients summed so far.
+    acc_vals: HashMap<String, Vec<f32>>,
     /// Per-parameter update gate, 1.0 or 0.0.
     gates: HashMap<String, f32>,
     resident: bool,
@@ -602,7 +884,37 @@ impl ResidentTrainer {
         device: Device,
         options: &CompileOptions,
     ) -> Result<Self, FuseError> {
-        Self::build(forward, wrt, initial, Rules::Shared(rule), device, options)
+        Self::build(
+            forward,
+            wrt,
+            initial,
+            Rules::Shared(rule),
+            device,
+            options,
+            false,
+        )
+    }
+
+    /// [`Self::with_rule`] that can also [`Self::accumulate`] gradients: one
+    /// more buffer a param, summed on the device. [`Self::step`] updates with
+    /// the sum of what was accumulated and its own.
+    pub fn with_accumulation(
+        forward: &Graph,
+        wrt: &[TrainableParam],
+        initial: &HashMap<String, Vec<f32>>,
+        rule: &FusedRule,
+        device: Device,
+        options: &CompileOptions,
+    ) -> Result<Self, FuseError> {
+        Self::build(
+            forward,
+            wrt,
+            initial,
+            Rules::Shared(rule),
+            device,
+            options,
+            true,
+        )
     }
 
     /// [`Self::with_rule`] with each param's own rule (`rules[i]` for
@@ -616,7 +928,15 @@ impl ResidentTrainer {
         device: Device,
         options: &CompileOptions,
     ) -> Result<Self, FuseError> {
-        Self::build(forward, wrt, initial, Rules::Each(rules), device, options)
+        Self::build(
+            forward,
+            wrt,
+            initial,
+            Rules::Each(rules),
+            device,
+            options,
+            false,
+        )
     }
 
     fn build(
@@ -626,9 +946,10 @@ impl ResidentTrainer {
         rules: Rules<'_>,
         device: Device,
         options: &CompileOptions,
+        accumulate: bool,
     ) -> Result<Self, FuseError> {
         let leading_outputs = forward.outputs.len();
-        let step = fused_graph(forward, wrt, rules)?;
+        let step = fused_graph(forward, wrt, rules, accumulate)?;
         let rule = match rules {
             Rules::Shared(r) => r,
             Rules::Each(rs) => &rs[0],
@@ -657,6 +978,7 @@ impl ResidentTrainer {
         let mut param_vals = HashMap::new();
         let mut m_vals = HashMap::new();
         let mut v_vals = HashMap::new();
+        let mut acc_vals = HashMap::new();
         let mut gates = HashMap::new();
         for fp in &step.params {
             let start = initial
@@ -666,6 +988,9 @@ impl ResidentTrainer {
             let zeros = vec![0.0f32; start.len()];
             param_vals.insert(fp.name.clone(), start);
             m_vals.insert(fp.name.clone(), zeros.clone());
+            if fp.acc.is_some() {
+                acc_vals.insert(fp.name.clone(), zeros.clone());
+            }
             v_vals.insert(fp.name.clone(), zeros);
             gates.insert(fp.name.clone(), 1.0);
         }
@@ -673,8 +998,14 @@ impl ResidentTrainer {
         // All-or-nothing: a half-resident step would read some parameters from
         // the device and some from the host, which is a correctness hazard, not
         // a partial optimization.
-        let resident =
-            try_bind_resident(&mut compiled, &step.params, &param_vals, &m_vals, &v_vals);
+        let resident = try_bind_resident(
+            &mut compiled,
+            &step.params,
+            &param_vals,
+            &m_vals,
+            &v_vals,
+            &acc_vals,
+        );
 
         Ok(Self {
             compiled,
@@ -686,6 +1017,7 @@ impl ResidentTrainer {
             param_vals,
             m_vals,
             v_vals,
+            acc_vals,
             gates,
             resident,
             each,
@@ -803,6 +1135,25 @@ impl ResidentTrainer {
         self.step_reading(inputs, false).0
     }
 
+    /// Add `inputs`' gradient to the sum the next [`Self::step`] applies,
+    /// moving nothing else (a trainer [`Self::with_accumulation`]); returns
+    /// `[loss, aux…]`.
+    ///
+    /// # Panics
+    /// On a trainer built without accumulation.
+    pub fn accumulate(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
+        assert!(
+            self.accumulates(),
+            "this trainer was built without accumulation"
+        );
+        self.run_held(inputs, 1.0)
+    }
+
+    /// Whether [`Self::accumulate`] can be called.
+    pub fn accumulates(&self) -> bool {
+        self.params.iter().any(|p| p.acc.is_some())
+    }
+
     /// [`Self::step`], also reading back each trainable param's gradient
     /// norm for this step (in [`Self::trainable`]'s order): one scalar per
     /// param, so monitoring costs no gradient download.
@@ -845,6 +1196,10 @@ impl ResidentTrainer {
         for (name, value) in &gate_values {
             run_inputs.push((name.as_str(), value));
         }
+        if self.accumulates() {
+            run_inputs.push(("__take", &[1.0]));
+            run_inputs.push(("__apply", &[1.0]));
+        }
 
         let mut wanted: Vec<usize> = (0..self.leading_outputs).collect();
         if grad_norms {
@@ -864,12 +1219,18 @@ impl ResidentTrainer {
                 run_inputs.push((fp.name.as_str(), &self.param_vals[&fp.name]));
                 run_inputs.push((fp.m_name.as_str(), &self.m_vals[&fp.name]));
                 run_inputs.push((fp.v_name.as_str(), &self.v_vals[&fp.name]));
+                if let Some((acc, _)) = &fp.acc {
+                    run_inputs.push((acc.as_str(), &self.acc_vals[&fp.name]));
+                }
             }
             let outs = self.compiled.run(&run_inputs);
             for fp in &self.params {
                 copy_out(&mut self.param_vals, &fp.name, outs.get(fp.p_out));
                 copy_out(&mut self.m_vals, &fp.name, outs.get(fp.m_out));
                 copy_out(&mut self.v_vals, &fp.name, outs.get(fp.v_out));
+                if let Some((_, out)) = &fp.acc {
+                    copy_out(&mut self.acc_vals, &fp.name, outs.get(*out));
+                }
             }
             let sq = grad_norms.then(|| {
                 let sq: Vec<Vec<f32>> = self
@@ -891,6 +1252,13 @@ impl ResidentTrainer {
     /// written back unchanged — which costs a little arithmetic and saves
     /// compiling a second graph.
     pub fn forward_only(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
+        self.run_held(inputs, 0.0)
+    }
+
+    /// A run that holds every param and moment, `take` of its gradient added
+    /// to the accumulated.
+    fn run_held(&mut self, inputs: &[(&str, &[f32])], take: f32) -> Vec<Vec<f32>> {
+        let take = [take];
         let seed = [1.0f32];
         let lr = [self.spec.lr];
         // The counter is not advanced, so reuse the *current* corrections.
@@ -920,6 +1288,10 @@ impl ResidentTrainer {
         for (name, value) in &held {
             run_inputs.push((name.as_str(), value));
         }
+        if self.accumulates() {
+            run_inputs.push(("__take", &take));
+            run_inputs.push(("__apply", &[0.0]));
+        }
         let wanted: Vec<usize> = (0..self.leading_outputs).collect();
         if self.resident {
             self.compiled.run_read_outputs(&run_inputs, Some(&wanted))
@@ -928,8 +1300,16 @@ impl ResidentTrainer {
                 run_inputs.push((fp.name.as_str(), &self.param_vals[&fp.name]));
                 run_inputs.push((fp.m_name.as_str(), &self.m_vals[&fp.name]));
                 run_inputs.push((fp.v_name.as_str(), &self.v_vals[&fp.name]));
+                if let Some((acc, _)) = &fp.acc {
+                    run_inputs.push((acc.as_str(), &self.acc_vals[&fp.name]));
+                }
             }
             let outs = self.compiled.run(&run_inputs);
+            for fp in &self.params {
+                if let Some((_, out)) = &fp.acc {
+                    copy_out(&mut self.acc_vals, &fp.name, outs.get(*out));
+                }
+            }
             outs.into_iter().take(self.leading_outputs).collect()
         }
     }
@@ -1048,6 +1428,7 @@ fn try_bind_resident(
     param_vals: &HashMap<String, Vec<f32>>,
     m_vals: &HashMap<String, Vec<f32>>,
     v_vals: &HashMap<String, Vec<f32>>,
+    acc_vals: &HashMap<String, Vec<f32>>,
 ) -> bool {
     let mut ok = true;
     for fp in params {
@@ -1057,6 +1438,10 @@ fn try_bind_resident(
         ok &= compiled.set_gpu_handle_feed(&fp.name, fp.p_out);
         ok &= compiled.set_gpu_handle_feed(&fp.m_name, fp.m_out);
         ok &= compiled.set_gpu_handle_feed(&fp.v_name, fp.v_out);
+        if let Some((acc, out)) = &fp.acc {
+            ok &= compiled.bind_gpu_handle(acc, &acc_vals[&fp.name]);
+            ok &= compiled.set_gpu_handle_feed(acc, *out);
+        }
     }
     ok
 }
@@ -1632,6 +2017,88 @@ mod tests {
 mod forward_only_tests {
     use super::tests_support::*;
     use super::*;
+
+    /// The loss is a mean over rows: rows accumulated (here unequal weights,
+    /// one negative) then stepped are the step on their summed gradient, a
+    /// validation pass between them adding nothing. On every device here.
+    #[test]
+    fn accumulated_gradients_step_as_their_sum() {
+        let weighted = || {
+            let mut g = Graph::new("weighted");
+            let x = g.input("x", Shape::new(&[1, 4], DType::F32));
+            let t = g.input("t", Shape::new(&[1, 4], DType::F32));
+            let k = g.input("k", Shape::new(&[1], DType::F32));
+            let w = g.param("w", Shape::new(&[4, 4], DType::F32));
+            let pred = g.mm(x, w);
+            let diff = g.sub(pred, t);
+            let sq = g.mul(diff, diff);
+            let mean = g.sum(sq, vec![0, 1], false);
+            let mean = g.reshape(mean, vec![1], Shape::new(&[1], DType::F32));
+            let loss = g.mul(mean, k);
+            let loss = g.sum(loss, vec![0], false);
+            g.set_outputs(vec![loss]);
+            let wrt = vec![TrainableParam {
+                name: "w".into(),
+                node: w,
+            }];
+            (g, wrt)
+        };
+        let rows: [([f32; 4], [f32; 4], f32); 3] = [
+            ([1.0, 0.5, -0.5, 2.0], [1.0, -1.0, 0.5, 0.0], 1.0),
+            ([0.25, -1.0, 1.5, 0.0], [0.0, 2.0, -1.0, 1.0], -0.3),
+            ([0.7, 0.1, 0.2, -0.4], [0.5, 0.5, 0.0, -1.0], 0.6),
+        ];
+        let start = HashMap::from([("w".to_string(), initial(4)["w"].clone())]);
+        let rule = FusedRule::Adam(AdamSpec {
+            weight_decay: 0.01,
+            ..AdamSpec::new(0.05)
+        });
+        for device in crate::available_devices() {
+            let (g, wrt) = weighted();
+            let mut acc = ResidentTrainer::with_accumulation(
+                &g,
+                &wrt,
+                &start,
+                &rule,
+                device,
+                &CompileOptions::new(),
+            )
+            .unwrap();
+            // The reference: the gradients, summed on the host.
+            let id = g.param_id("w").unwrap();
+            let mut grads =
+                Session::new(Device::Cpu).compile(rlx_opt::autodiff::grad_with_loss(&g, &[id]));
+            let mut host = start["w"].clone();
+            let (mut m, mut v) = (vec![0.0f32; 16], vec![0.0f32; 16]);
+            for step in 1..=3 {
+                grads.set_param("w", &host);
+                let mut sum = vec![0.0f32; 16];
+                for (i, (x, t, k)) in rows.iter().enumerate() {
+                    let k = [*k];
+                    let feeds: [(&str, &[f32]); 3] = [("x", x), ("t", t), ("k", &k)];
+                    let out = grads.run(&[feeds[0], feeds[1], feeds[2], ("d_output", &[1.0])]);
+                    sum.iter_mut().zip(&out[1]).for_each(|(a, b)| *a += b);
+                    if i + 1 < rows.len() {
+                        acc.accumulate(&feeds);
+                        acc.forward_only(&feeds);
+                    } else {
+                        acc.step(&feeds);
+                    }
+                }
+                for i in 0..16 {
+                    m[i] = 0.9 * m[i] + 0.1 * sum[i];
+                    v[i] = 0.999 * v[i] + 0.001 * sum[i] * sum[i];
+                    let mh = m[i] / (1.0 - 0.9f32.powi(step));
+                    let vh = v[i] / (1.0 - 0.999f32.powi(step));
+                    host[i] -= 0.05 * mh / (vh.sqrt() + 1e-8) + 0.05 * 0.01 * host[i];
+                }
+                assert_eq!(acc.steps(), step as u64);
+                for (a, b) in acc.params()["w"].iter().zip(&host) {
+                    assert!((a - b).abs() < 1e-4, "{device:?} step {step}: {a} vs {b}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn forward_only_moves_nothing() {

@@ -166,8 +166,8 @@ fn warn_transient(what: &str) {
 }
 
 /// hipBLAS handle bound to the default stream. Wrapped in a Mutex
-/// because the handle's `set_stream` mutates state — multi-stream
-/// dispatch will rebind per launch (same shape as rlx-cuda::cuda_blas).
+/// because the handle's `set_stream` mutates state. Multi-stream
+/// dispatch leaves it on the default stream.
 pub fn rocm_blas() -> Option<Arc<Mutex<HipblasContext>>> {
     BLAS.get_or_init(|| {
         let ctx = rocm_context()?;

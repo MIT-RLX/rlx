@@ -1309,6 +1309,15 @@ function M.Model:embed(texts, opts)
   return S.json.decode(r0_0)
 end
 
+--- The answer to JSON `params` (any JSON), for a package whose program
+--- answers `solve`.
+function M.Model:solve(params, opts)
+  opts = opts or {}
+  local rc, r0_0 = core.rlx_model_solve(self.handle, S.json.encode(params), opts.options ~= nil and S.json.encode(opts.options) or nil)
+  S.check(rc)
+  return S.json.decode(r0_0)
+end
+
 --- A runtime input. `dtype` defaults to f32.
 function M.Graph:input(name, shape, opts)
   opts = opts or {}

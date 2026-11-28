@@ -86,16 +86,25 @@ impl Pass for MarkElementwiseRegions {
             }
         };
 
-        // For each node, compute which "chain root" it belongs to.
-        // A chain consists of a sequence of single-consumer chain-eligible
-        // nodes leading to a chain "tail" (last node before a multi-consumer
-        // or non-eligible boundary). We assign each node a `region_id`
-        // (= the tail's NodeId) iff it's part of a region with ≥2 ops.
-        // Walk in topological (forward) order; for each chain-eligible
-        // node whose every input is either non-region OR a single-consumer
-        // region member, extend its parent chain.
+        // For each node, compute which region it belongs to. A region is a
+        // set of chain-eligible nodes whose every member but one (the tail)
+        // has exactly one consumer, inside the region; the tail is the only
+        // member read from outside. A node joins the regions of every input
+        // that is such a single-consumer member, so `a·w0 + b·w1` (two
+        // chains meeting at an add) becomes one region rather than three —
+        // the chain encoding is SSA over steps, a DAG fits as well as a line.
+        // `region_of` maps a member to its region's root; `chain_step_idx`
+        // is the member's topological position (the order its step runs in).
+        let pos: HashMap<NodeId, u32> = graph
+            .nodes()
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i as u32))
+            .collect();
         let mut region_of: HashMap<NodeId, NodeId> = HashMap::new();
         let mut chain_step_idx: HashMap<NodeId, u32> = HashMap::new();
+        let mut members_of: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let limits = crate::limits::active_fusion_limits();
 
         for node in graph.nodes() {
             if !chain_eligible(&node.op) {
@@ -124,64 +133,71 @@ impl Pass for MarkElementwiseRegions {
             if !shape_ok {
                 continue;
             }
-            // A chain extends an input's chain when the input is itself
-            // chain-eligible AND has exactly one consumer (= this node).
-            // If multiple inputs satisfy this, the chains must be the same
-            // (= they share a chain root); pick that root.
-            let mut parent_root: Option<NodeId> = None;
-            let mut all_inputs_single_consumer = true;
+            // Regions this node can absorb: those of inputs that are members
+            // read only by this node. An input read elsewhere too stays the
+            // tail of its own region and is an external input here. BLAS /
+            // splat render ops are explicit fusion boundaries.
+            let mut roots: Vec<NodeId> = Vec::new();
+            let mut boundary = false;
             for &input in &node.inputs {
-                // BLAS / splat render ops are explicit fusion boundaries.
                 if graph.node(input).op.is_fusion_boundary() {
-                    parent_root = None;
-                    all_inputs_single_consumer = false;
+                    boundary = true;
                     break;
                 }
-                if let Some(&root) = region_of.get(&input) {
-                    if consumers.get(&input).copied() != Some(1) {
-                        all_inputs_single_consumer = false;
-                        break;
-                    }
-                    match parent_root {
-                        None => parent_root = Some(root),
-                        Some(r) if r == root => {}
-                        Some(_) => {
-                            parent_root = None;
-                            all_inputs_single_consumer = false;
-                            break;
+                if let Some(&root) = region_of.get(&input)
+                    && consumers.get(&input).copied() == Some(1)
+                    && !roots.contains(&root)
+                {
+                    roots.push(root);
+                }
+            }
+            if boundary {
+                roots.clear();
+            }
+            let fits = |roots: &[NodeId]| {
+                let mut set: std::collections::HashSet<NodeId> = roots
+                    .iter()
+                    .flat_map(|r| members_of[r].iter().copied())
+                    .collect();
+                set.insert(node.id);
+                if set.len() as u32 > limits.max_elementwise_steps {
+                    return false;
+                }
+                let mut external: std::collections::HashSet<NodeId> = Default::default();
+                for m in &set {
+                    let inputs = if *m == node.id {
+                        &node.inputs
+                    } else {
+                        &graph.node(*m).inputs
+                    };
+                    for inp in inputs {
+                        if !set.contains(inp) {
+                            external.insert(*inp);
                         }
                     }
                 }
+                external.len() as u32 <= limits.max_elementwise_inputs
+            };
+            if !roots.is_empty() && !fits(&roots) {
+                // Too big merged: keep the first region only if that fits,
+                // else start afresh.
+                roots.truncate(1);
+                if !fits(&roots) {
+                    roots.clear();
+                }
             }
-            if !all_inputs_single_consumer {
-                // Start a fresh chain rooted at this node.
-                region_of.insert(node.id, node.id);
-                chain_step_idx.insert(node.id, 0);
-                continue;
+            let root = roots.first().copied().unwrap_or(node.id);
+            let mut members = members_of.remove(&root).unwrap_or_default();
+            for r in &roots[roots.len().min(1)..] {
+                for m in members_of.remove(r).unwrap_or_default() {
+                    region_of.insert(m, root);
+                    members.push(m);
+                }
             }
-            let root = parent_root.unwrap_or(node.id);
-            // step idx = max(parents' idx in same chain) + 1
-            let next_idx = node
-                .inputs
-                .iter()
-                .filter_map(|id| {
-                    if region_of.get(id) == Some(&root) {
-                        chain_step_idx.get(id).copied()
-                    } else {
-                        None
-                    }
-                })
-                .max()
-                .map(|m| m + 1)
-                .unwrap_or(0);
-            let limits = crate::limits::active_fusion_limits();
-            if next_idx >= limits.max_elementwise_steps {
-                region_of.insert(node.id, node.id);
-                chain_step_idx.insert(node.id, 0);
-                continue;
-            }
+            members.push(node.id);
+            members_of.insert(root, members);
             region_of.insert(node.id, root);
-            chain_step_idx.insert(node.id, next_idx);
+            chain_step_idx.insert(node.id, pos[&node.id]);
         }
 
         // Group nodes by region_id; only regions with ≥2 nodes are worth fusing.

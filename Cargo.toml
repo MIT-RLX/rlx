@@ -109,11 +109,14 @@ members = [
     "crates/numerics/rlx-umap",        # UMAP / fast-umap custom ops (k-NN from pairwise distances, …)
     "crates/numerics/rlx-geo",         # Exact integer Delaunay + discrete Voronoi custom ops (per-backend)
     "crates/numerics/rlx-fem",         # Nonlinear scalar P1 FEM on triangles (Poisson family)
+    "crates/numerics/rlx-bispectrum",  # Selective G-bispectra (complete group invariants) as portable graphs
 
     # Benchmark framework (PLAN L5)
     "crates/tooling/rlx-bench",       # BenchmarkPattern + per-backend timing harness
     "crates/tooling/rlx-opscope",     # Data-pattern recording harness: inject stat taps, sweep synthetic data, mine exploitable structure
     "crates/tooling/rlx-wsp",         # Weight-space programming: LLM reads/writes weights via a budgeted tool surface
+    "crates/tooling/rlx-circuit",     # Exact integer-arithmetic circuits as graph nodes beside a language model
+    "crates/tooling/rlx-quantc",      # Quantization compiler: per-item KL measurement + knapsack code allocation
     "crates/tooling/rlx-agent",       # Launch agent CLIs (claude / agent / copilot) against MCP servers; normalised events
     "crates/tooling/rlx-hwprofile",   # Host GPU/VRAM detection for device selection + topology planning
     "crates/tooling/rlx-check",       # `cargo rlx check` — device-free static graph diagnostics
@@ -132,6 +135,7 @@ members = [
     # Text: tokenizer + chat template + sampling (public surface for downstream LM apps)
     "crates/io/rlx-text",
     "crates/io/rlx-program",        # Package programs: host logic as WebAssembly (guest SDK + message format)
+    "crates/io/rlx-arc",            # Agentic reasoning caching: entries + schema-constrained parameter extraction
 
     # Language-neutral binding core: the one op table rlx-js, pyrlx and the
     # C ABI are generated from.
@@ -234,6 +238,7 @@ rlx-flow = { path = "crates/core/rlx-flow", version = "0.2.20" }
 rlx-fpga = { path = "crates/backends/rlx-fpga", version = "0.2.20" }
 rlx-fusion = { path = "crates/core/rlx-fusion", version = "0.2.20" }
 rlx-geo = { path = "crates/numerics/rlx-geo", version = "0.2.20" }
+rlx-bispectrum = { path = "crates/numerics/rlx-bispectrum", version = "0.2.20" }
 rlx-gguf = { path = "crates/io/rlx-gguf", version = "0.2.20" }
 rlx-gguf-convert = { path = "crates/io/rlx-gguf-convert", version = "0.2.20" }
 rlx-gpu-host = { path = "crates/backends/rlx-gpu-host", version = "0.2.20" }
@@ -269,6 +274,8 @@ rlx-onnx-import = { path = "crates/io/rlx-onnx-import", version = "0.2.20" }
 rlx-onnx-proto = { path = "crates/io/rlx-onnx-proto", version = "0.2.20" }
 rlx-opscope = { path = "crates/tooling/rlx-opscope", version = "0.2.20" }
 rlx-wsp = { path = "crates/tooling/rlx-wsp", version = "0.2.20" }
+rlx-circuit = { path = "crates/tooling/rlx-circuit", version = "0.2.20" }
+rlx-quantc = { path = "crates/tooling/rlx-quantc", version = "0.2.20" }
 rlx-agent = { path = "crates/tooling/rlx-agent", version = "0.2.20" }
 rlx-opt = { path = "crates/core/rlx-opt", version = "0.2.20" }
 rlx-optim = { path = "crates/core/rlx-optim", version = "0.2.20" }
@@ -281,6 +288,7 @@ rlx-sparse = { path = "crates/numerics/rlx-sparse", version = "0.2.20" }
 rlx-tensor = { path = "crates/core/rlx-tensor", version = "0.2.20" }
 rlx-text = { path = "crates/io/rlx-text", version = "0.2.20" }
 rlx-program = { path = "crates/io/rlx-program", version = "0.2.20" }
+rlx-arc = { path = "crates/io/rlx-arc", version = "0.2.20" }
 rlx-torch-import = { path = "crates/io/rlx-torch-import", version = "0.2.20" }
 rlx-tpu = { path = "crates/backends/rlx-tpu", version = "0.2.20" }
 rlx-stablehlo = { path = "crates/io/rlx-stablehlo", version = "0.2.20" }

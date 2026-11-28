@@ -1,0 +1,30 @@
+{"entry": "time.duration", "query": "126 days, in weeks", "params": {"amount": 126, "from": "days", "to": "weeks"}}
+{"entry": "time.duration", "query": "64800 seconds in hours", "params": {"amount": 64800, "from": "seconds", "to": "hours"}}
+{"entry": "time.duration", "query": "15 weeks in hours", "params": {"amount": 15, "from": "weeks", "to": "hours"}}
+{"entry": "time.duration", "query": "88 hours, in minutes", "params": {"amount": 88, "from": "hours", "to": "minutes"}}
+{"entry": "time.duration", "query": "how many days are in 18 weeks", "params": {"amount": 18, "from": "weeks", "to": "days"}}
+{"entry": "time.duration", "query": "hours in 23 days", "params": {"amount": 23, "from": "days", "to": "hours"}}
+{"entry": "time.duration", "query": "a 14-week course in days", "params": {"amount": 14, "from": "weeks", "to": "days"}}
+{"entry": "time.duration", "query": "eight hours in seconds", "params": {"amount": 8, "from": "hours", "to": "seconds"}}
+{"entry": "time.duration", "query": "fifteen days as minutes", "params": {"amount": 15, "from": "days", "to": "minutes"}}
+{"entry": "time.duration", "query": "2.25 hrs to mins", "params": {"amount": 2.25, "from": "hours", "to": "minutes"}}
+{"entry": "time.duration", "query": "1,440 mins to days", "params": {"amount": 1440, "from": "minutes", "to": "days"}}
+{"entry": "time.duration", "query": "weeks, if it takes 203 days", "params": {"amount": 203, "from": "days", "to": "weeks"}}
+{"entry": "time.duration", "query": "what's 37 minutes in seconds", "params": {"amount": 37, "from": "minutes", "to": "seconds"}}
+{"entry": "time.duration", "query": "give me the hours in 21 weeks", "params": {"amount": 21, "from": "weeks", "to": "hours"}}
+{"entry": "time.duration", "query": "in seconds, how long is 4 days", "params": {"amount": 4, "from": "days", "to": "seconds"}}
+{"entry": "time.duration", "query": "convert 930 seconds to minutes", "params": {"amount": 930, "from": "seconds", "to": "minutes"}}
+{"entry": "time.duration", "query": "a 192 hour festival, how many days", "params": {"amount": 192, "from": "hours", "to": "days"}}
+{"entry": "time.duration", "query": "500 minutes expressed in hours", "params": {"amount": 500, "from": "minutes", "to": "hours"}}
+{"entry": "time.duration", "query": "my leave is 77 days; weeks?", "params": {"amount": 77, "from": "days", "to": "weeks"}}
+{"entry": "time.duration", "query": "5.5 days to hours", "params": {"amount": 5.5, "from": "days", "to": "hours"}}
+{"entry": "time.duration", "query": "how many seconds tick by in 41 min", "params": {"amount": 41, "from": "minutes", "to": "seconds"}}
+{"entry": "time.duration", "query": "672 hours -> weeks", "params": {"amount": 672, "from": "hours", "to": "weeks"}}
+{"entry": "time.duration", "query": "20160 minutes, weeks?", "params": {"amount": 20160, "from": "minutes", "to": "weeks"}}
+{"entry": "time.duration", "query": "number of minutes in 29 hours", "params": {"amount": 29, "from": "hours", "to": "minutes"}}
+{"entry": "time.duration", "query": "172800 seconds in days", "params": {"amount": 172800, "from": "seconds", "to": "days"}}
+{"entry": "time.duration", "query": "change 44 days into hours", "params": {"amount": 44, "from": "days", "to": "hours"}}
+{"entry": "time.duration", "query": "2.5 weeks, days?", "params": {"amount": 2.5, "from": "weeks", "to": "days"}}
+{"entry": "time.duration", "query": "the wait was 75 sec, how long in minutes", "params": {"amount": 75, "from": "seconds", "to": "minutes"}}
+{"entry": "time.duration", "query": "days in 1000 hours", "params": {"amount": 1000, "from": "hours", "to": "days"}}
+{"entry": "time.duration", "query": "a nap of 100 minutes in hours", "params": {"amount": 100, "from": "minutes", "to": "hours"}}

@@ -98,6 +98,46 @@ const HIPBLAS_COMPUTE_32F: c_int = 68; // f32 accumulate (no TF32 down-convert)
 /// hipDataType FP8 FNUZ — CDNA3 (MI300). CDNA4 adds OCP variants (28/29).
 const HIP_R_8F_E4M3_FNUZ: c_int = 1000;
 const HIP_R_8F_E5M2_FNUZ: c_int = 1001;
+/// hipDataType FP8, OCP formats (E4M3FN / E5M2) — CDNA4 (MI355X), RDNA4.
+const HIP_R_8F_E4M3: c_int = 28;
+const HIP_R_8F_E5M2: c_int = 29;
+
+/// The FP8 encoding a GPU's matrix cores take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fp8Cores {
+    /// OCP E4M3FN / E5M2 — the encoding rlx's FP8 codes use (CDNA4: MI350X /
+    /// MI355X `gfx950`; RDNA4 `gfx12xx`).
+    Ocp,
+    /// E4M3FNUZ / E5M2FNUZ (CDNA3: MI300A / MI300X / MI325X `gfx94x`). The
+    /// same bits mean half the value, and OCP's -0 (`0x80`) is FNUZ's NaN.
+    Fnuz,
+}
+
+/// The FP8 matrix-core encoding of `arch` (`gfx942`, `gfx950:sramecc+`, …),
+/// `None` for a GPU without FP8 matrix cores.
+pub fn fp8_cores(arch: &str) -> Option<Fp8Cores> {
+    let base = arch.split(':').next().unwrap_or(arch);
+    match base {
+        "gfx950" => Some(Fp8Cores::Ocp),
+        b if b.starts_with("gfx12") => Some(Fp8Cores::Ocp),
+        "gfx940" | "gfx941" | "gfx942" => Some(Fp8Cores::Fnuz),
+        _ => None,
+    }
+}
+
+/// Whether `Op::ScaledMatMul` (per-tensor FP8) is scheduled as a native
+/// hipBLASLt GEMM on this device: any FP8 matrix cores — OCP ones read rlx's
+/// codes as they are, FNUZ ones (MI300) get them converted first
+/// ([`crate::fp8_native`]). Every other GPU takes the exact software
+/// decode-and-accumulate path (`ScaledMatMulDecode`).
+pub fn native_fp8_gemm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::hip::rocm_target_arch()
+            .and_then(|a| fp8_cores(&a))
+            .is_some()
+    })
+}
 
 // ── Function-pointer signatures ──────────────────────────────────────
 
@@ -509,12 +549,15 @@ pub unsafe fn matmul_fused_fp8(
 ) -> Result<(), HipblasLtError> {
     use core::mem;
     let rt = &lt.runtime;
-    let fp8 = |e5m2: bool| {
-        if e5m2 {
-            HIP_R_8F_E5M2_FNUZ
-        } else {
-            HIP_R_8F_E4M3_FNUZ
-        }
+    // the codes are OCP; only OCP matrix cores reach here (`native_fp8_gemm`)
+    let fnuz = crate::hip::rocm_target_arch()
+        .and_then(|a| fp8_cores(&a))
+        .is_some_and(|c| c == Fp8Cores::Fnuz);
+    let fp8 = |e5m2: bool| match (fnuz, e5m2) {
+        (false, false) => HIP_R_8F_E4M3,
+        (false, true) => HIP_R_8F_E5M2,
+        (true, false) => HIP_R_8F_E4M3_FNUZ,
+        (true, true) => HIP_R_8F_E5M2_FNUZ,
     };
     let a_dt = fp8(rhs_e5m2); // A = rhs
     let b_dt = fp8(lhs_e5m2); // B = lhs
@@ -653,5 +696,21 @@ pub unsafe fn matmul_fused_fp8(
         let _ = (rt.matrix_layout_destroy)(a_layout);
 
         result.ok()
+    }
+}
+
+#[cfg(test)]
+mod fp8_arch_tests {
+    use super::*;
+
+    #[test]
+    fn fp8_encoding_by_arch() {
+        assert_eq!(fp8_cores("gfx950"), Some(Fp8Cores::Ocp));
+        assert_eq!(fp8_cores("gfx950:sramecc+:xnack-"), Some(Fp8Cores::Ocp));
+        assert_eq!(fp8_cores("gfx1201"), Some(Fp8Cores::Ocp));
+        assert_eq!(fp8_cores("gfx942"), Some(Fp8Cores::Fnuz));
+        assert_eq!(fp8_cores("gfx90a"), None); // MI210 / MI250X: no FP8
+        assert_eq!(fp8_cores("gfx1103"), None);
+        assert_eq!(fp8_cores("gfx1100"), None);
     }
 }

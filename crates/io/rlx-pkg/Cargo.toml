@@ -37,6 +37,11 @@ zstd-native = ["dep:zstd-pure-rs"]
 encrypt = ["dep:chacha20poly1305", "dep:argon2", "dep:rand_core"]
 # HTTP(S) Range reader for remote `.rlxp` (TOC + selected blobs).
 remote = ["dep:reqwest", "dep:rustls-rustcrypto"]
+# ed25519 signatures on releases (pure Rust, wasm32 too).
+sign = ["dep:ed25519-dalek"]
+# Signing keys from the OS's randomness (`generate_signing_key`, `rlx-pkg
+# release keygen`) — native targets; a browser has no `getrandom` here.
+keygen = ["sign", "dep:rand_core"]
 
 [dependencies]
 rlx-ir = { workspace = true, features = ["serialize"] }
@@ -57,6 +62,11 @@ rayon = { version = "1.10", optional = true }
 # libzstd's frames byte-identically (measured: weights / EDF / JSON).
 zstd-rs = "=0.1.0"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# Release digests (pure Rust).
+sha2 = "0.10"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"], optional = true }
+# Pure-Rust LZ4 (block format) for the fast section codecs — wasm32 too.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 chacha20poly1305 = { version = "0.10", optional = true }
 argon2 = { version = "0.5", optional = true }
 rand_core = { version = "0.6", features = ["getrandom"], optional = true }

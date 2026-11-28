@@ -33,3 +33,57 @@ extern "C" __global__ void cum_scan(
         }
     }
 }
+
+// `cumsum` / `cum_scan` for long rows: a 256-thread block per row, which
+// walks it in chunks of 256 — each scanned in shared memory (Hillis–Steele),
+// then combined with the running result of the chunks before. In double, as
+// `cumsum` accumulates (a long f32 scan drifts). op: 0 sum, 1 product, 2 max.
+// `exclusive=1` shifts so out[0] = identity. `reverse=1` scans from the end
+// (a suffix scan: the cumsum backward).
+__device__ __forceinline__ double scan_ident(unsigned int op) {
+    return op == 1 ? 1.0 : op == 2 ? (double)__uint_as_float(0xff800000u) : 0.0;
+}
+
+__device__ __forceinline__ double scan_combine(unsigned int op, double a, double b) {
+    return op == 1 ? a * b : op == 2 ? fmax(a, b) : a + b;
+}
+
+extern "C" __global__ void cumscan_row(
+    float* arena,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int in_off,
+    unsigned int out_off,
+    unsigned int exclusive,
+    unsigned int op,
+    unsigned int reverse
+) {
+    __shared__ double s[256];
+    unsigned int row = blockIdx.x;
+    unsigned int t = threadIdx.x;
+    if (row >= rows) return;  // uniform per block
+    unsigned int in_base = in_off + row * cols;
+    unsigned int out_base = out_off + row * cols;
+    double carry = scan_ident(op);
+    for (unsigned int start = 0; start < cols; start += 256) {
+        unsigned int j = start + t;
+        unsigned int at = reverse != 0 ? cols - 1 - j : j;
+        double v = j < cols ? (double)arena[in_base + at] : scan_ident(op);
+        s[t] = v;
+        __syncthreads();
+        for (unsigned int d = 1; d < 256; d <<= 1) {
+            double x = t >= d ? s[t - d] : scan_ident(op);
+            __syncthreads();
+            s[t] = scan_combine(op, x, s[t]);
+            __syncthreads();
+        }
+        double incl = s[t];
+        double excl = t > 0 ? s[t - 1] : scan_ident(op);
+        double total = s[255];
+        __syncthreads();
+        if (j < cols) {
+            arena[out_base + at] = (float)scan_combine(op, carry, exclusive != 0 ? excl : incl);
+        }
+        carry = scan_combine(op, carry, total);
+    }
+}

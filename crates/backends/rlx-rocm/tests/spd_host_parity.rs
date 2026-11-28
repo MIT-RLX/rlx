@@ -269,11 +269,11 @@ fn matrix_fn_batch_logm_diagonal() {
 /// Native hipSOLVER `SsyevjBatched` forward path (`Step::EighNative`): reconstruct
 /// `A = U diag(λ) Uᵀ` from the GPU-native eigendecomposition and check it matches
 /// the input — validates the solver output *and* the col-major→packed `[λ ∥ U]`
-/// assemble kernel (single + batched). Skips when HIP or hipSOLVER is unavailable.
+/// assemble kernel (single + batched). Skips when HIP is unavailable.
 #[test]
 fn eigh_native_forward_reconstructs() {
-    let available = rlx_rocm::is_available() && rlx_rocm::eigh_native::is_available();
-    if rlx_ir::env::skip_unless_device("rocm + hipSOLVER", true, available) {
+    // Without a usable hipSOLVER the op runs on the host: the same answer.
+    if rlx_ir::env::skip_unless_device("rocm", true, rlx_rocm::is_available()) {
         return;
     }
     let mk = |n: usize| -> Vec<f32> {

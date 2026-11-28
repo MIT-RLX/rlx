@@ -70,6 +70,13 @@ impl ModelProvider for RlxpProvider {
         pkg.weight_dtype = weight_dtype_option(request, &pkg)?;
         pkg.tight = memory_tight(&pkg);
         pkg.weights.lean = pkg.tight || pkg.weight_dtype.is_some() || packs_tight(&pkg);
+        // On the CPU, f32 matmuls run on Accelerate / the tuned GEMMs and
+        // half weights on hand kernels that widen them again every call: a
+        // decode step on f16 weights took 3.3x the f32 one (Qwen3-0.6B). So
+        // half matmul weights are widened once, as they bind (open option
+        // `cpu_half_weights: "keep"` keeps them half: half the memory).
+        pkg.weights.widen_half = request.device == crate::Device::Cpu
+            && request.option("cpu_half_weights").and_then(Value::as_str) != Some("keep");
         if request
             .option("verify_weights")
             .and_then(Value::as_bool)
@@ -335,6 +342,10 @@ impl Model for Entries {
         self.of_kind("generate")?.generate_batch(prompts, options)
     }
 
+    fn text_logprob(&mut self, prompt: &str, continuation: &str) -> Result<Vec<f32>> {
+        self.of_kind("generate")?.text_logprob(prompt, continuation)
+    }
+
     fn generate_with_media(
         &mut self,
         prompt: &str,
@@ -364,6 +375,10 @@ impl Model for Entries {
 
     fn score(&mut self, query: &str, passages: &[&str], options: &Value) -> Result<Vec<f32>> {
         self.of_kind("score")?.score(query, passages, options)
+    }
+
+    fn solve(&mut self, params: &Value, options: &Value) -> Result<Value> {
+        self.of_kind("solve")?.solve(params, options)
     }
 }
 
@@ -901,6 +916,12 @@ fn uri_file(uri: &str) -> Option<PathBuf> {
 
 /// The SHA-256 of the file at `path`, as lower-case hex: what a weight
 /// source's `sha256` says.
+/// A package's model block (its entries, metadata, `weights` sources and
+/// their maps), as read.
+pub fn package_model(path: &Path) -> Result<Value> {
+    Ok(Opened::open(path)?.meta)
+}
+
 pub fn file_sha256(path: &Path) -> Result<String> {
     use sha2::Digest;
     use std::io::Read;
@@ -957,6 +978,12 @@ pub(super) struct PackageWeights {
     /// tokenizer's ~150k-entry vocabulary) took ~0.6 s to parse, and a fresh
     /// cache per read reparsed it for each of a model's hundreds of params.
     read_cache: std::sync::Mutex<crate::dist::WeightCache>,
+    /// Half (f16 / bf16) params used only as matmul weights compile and bind
+    /// as f32, widened once here rather than by a kernel each call.
+    pub(super) widen_half: bool,
+    /// The params [`Self::compile`] widened, so [`Self::bind`] binds them
+    /// f32.
+    widened: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl PackageWeights {
@@ -969,6 +996,8 @@ impl PackageWeights {
             lean: false,
             scope: String::new(),
             read_cache: Default::default(),
+            widen_half: false,
+            widened: Default::default(),
         }
     }
 
@@ -1024,6 +1053,8 @@ impl PackageWeights {
             lean: false,
             scope: format!("rlxp:{}", package.display()),
             read_cache: Default::default(),
+            widen_half: false,
+            widened: Default::default(),
         })
     }
 
@@ -1112,6 +1143,11 @@ impl PackageWeights {
     /// the fusions that keep a second, concatenated copy of weights (QKV,
     /// gate/up) resident, when memory is what matters.
     pub(super) fn compile(&self, device: crate::Device, graph: Graph) -> CompiledGraph {
+        let graph = if self.widen_half && device == crate::Device::Cpu {
+            self.widen_half_weights(graph)
+        } else {
+            graph
+        };
         let compile = || {
             if !self.lean {
                 return Session::new(device).compile(graph);
@@ -1127,11 +1163,52 @@ impl PackageWeights {
         }
     }
 
+    /// `graph` with each half param that only ever feeds a matmul as its
+    /// weight declared f32 (the matmul's output is f32 either way).
+    fn widen_half_weights(&self, mut graph: Graph) -> Graph {
+        use std::collections::HashMap;
+        let mut only_weight: HashMap<rlx_ir::NodeId, bool> = HashMap::new();
+        for n in graph.nodes() {
+            for (slot, &input) in n.inputs.iter().enumerate() {
+                let i = graph.node(input);
+                if matches!(i.op, Op::Param { .. })
+                    && matches!(i.shape.dtype(), rlx_ir::DType::F16 | rlx_ir::DType::BF16)
+                {
+                    let weight = matches!(n.op, Op::MatMul) && slot == 1;
+                    *only_weight.entry(input).or_insert(true) &= weight;
+                }
+            }
+        }
+        let mut widened = self.widened.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, weight) in only_weight {
+            if !weight {
+                continue;
+            }
+            let node = graph.node_mut(id);
+            let dims = node.shape.dims().to_vec();
+            node.shape = rlx_ir::Shape::from_dims(&dims, rlx_ir::DType::F32);
+            if let Op::Param { name } = &node.op {
+                widened.insert(name.clone());
+            }
+        }
+        graph
+    }
+
     pub(super) fn bind(
         &mut self,
         compiled: &mut CompiledGraph,
         params: &[(String, rlx_ir::DType, Vec<usize>)],
     ) -> Result<()> {
+        // Params compiled f32 bind f32 (see `widen_half_weights`).
+        let widened = self.widened.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let params: Vec<(String, rlx_ir::DType, Vec<usize>)> = params
+            .iter()
+            .map(|(n, d, dims)| {
+                let d = if widened.contains(n) { rlx_ir::DType::F32 } else { *d };
+                (n.clone(), d, dims.clone())
+            })
+            .collect();
+        let params = &params[..];
         let mut cache = crate::dist::WeightCache::new();
         let mut unresolved = Vec::new();
         let mut why = None;

@@ -18,6 +18,7 @@ Algorithms for Modern Deep Learning"* (arXiv:[2509.02046v1](https://arxiv.org/ab
 | `Soap`       | SOAP (Shampoo-in-Adam-basis)        | Vyas et al. 2024                                    |
 | `KronPsgd`   | Kron / PSGD                         | Li 2018                                             |
 | `Muon`       | Muon (Newton–Schulz orthogonal)     | Jordan et al. 2024                                  |
+| `MuonAdamW`  | Muon on matrices, AdamW on the rest  | Jordan et al. 2024 + AdamW                          |
 | `Sophia`     | Sophia-H (diagonal-Hessian)         | Liu et al. 2023                                     |
 | `Mars`       | MARS (variance-reduced)             | Yuan et al. 2024                                    |
 
@@ -41,6 +42,44 @@ Per-parameter moments are keyed by `name`, so one optimizer instance
 holds the state for *every* tensor in a model. Matrix-aware
 optimizers (Adafactor, SOAP, Muon, Kron-PSGD) look at `shape` and fall
 back to a plain elementwise rule for 1-D / higher-rank tensors.
+
+## Training with Muon
+
+`Muon` is meant for hidden weight matrices; on anything else it falls back to
+momentum SGD. `MuonAdamW` is the one to train a model with:
+
+```rust
+use rlx_optim::MuonAdamW;
+
+let opt = MuonAdamW::new(3e-4)
+    .with_weight_decay(0.1)
+    .with_muon_scale(0.2) // Muon's rate relative to AdamW's
+    .with_route(|name, _shape| !name.starts_with("wte")); // embeddings on AdamW
+```
+
+## Composing optimizers
+
+`Groups` gives each part of a model its own optimizer (first match wins);
+`Chain` builds an optimizer from pieces. They nest:
+
+```rust
+use rlx_optim::{AdamW, Chain, Groups, Lion, Piece};
+
+let opt = Groups::new(AdamW::new(3e-4))
+    .group(|name, _| name.starts_with("wte"), Lion::new(1e-4))
+    .group(
+        |_, shape| shape.len() == 2,
+        Chain::new(0.02)
+            .then(Piece::ClipNorm(1.0))
+            .then_all(Piece::MUON)
+            .then(Piece::TrustCap(0.05)),
+    );
+```
+
+`rlx-runtime` runs a chain on the device, inside the training graph:
+`FusedRule::Chain(ChainSpec::from(&chain))`, one per param with
+`ResidentTrainer::with_rules`. A fused chain may keep two state buffers a param
+(momentum and EMA pieces take one, Adam two).
 
 ## Matching PyTorch exactly
 

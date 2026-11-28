@@ -1827,6 +1827,16 @@ function embed(self::Model, texts; options=nothing)
 end
 
 """
+The answer to JSON `params` (any JSON), for a package whose program
+answers `solve`.
+"""
+function solve(self::Model, params; options=nothing)
+    _out0 = Ref{Ptr{UInt8}}(C_NULL)
+    _check(@ccall gc_safe=true librlx.rlx_model_solve(self.handle::Ptr{Cvoid}, _cstr(_json(params))::Ptr{UInt8}, _json_or_null(options)::Ptr{UInt8}, _out0::Ptr{Ptr{UInt8}})::Int32)
+    _parse_json(_take_string(_out0[]))
+end
+
+"""
 A runtime input. `dtype` defaults to f32.
 """
 function input(self::Graph, name, shape; dtype="f32")

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rlx_ir::op::{Activation, BinaryOp, CmpOp, ReduceOp};
 use rlx_ir::{Graph, NodeId};
@@ -230,6 +230,87 @@ pub(crate) fn use_mfma() -> bool {
     })
 }
 
+/// Whether a half weight would ever be read: not where hipBLAS has no GEMM of its
+/// type (3.1 on a Radeon 780M has neither), which it says whatever the shape.
+pub(crate) fn half_gemm_supported(
+    ctx: &Arc<RocmContext>,
+    blas: Option<&Arc<Mutex<HipblasContext>>>,
+    dtype: HalfDtype,
+) -> bool {
+    static F16: OnceLock<bool> = OnceLock::new();
+    static BF16: OnceLock<bool> = OnceLock::new();
+    // Set where a vendor GEMM is not safe to call at all.
+    if rlx_ir::env::flag("RLX_ROCM_NO_VENDOR_GEMM") {
+        return false;
+    }
+    let Some(blas) = blas else { return false };
+    let known = match dtype {
+        HalfDtype::F16 => &F16,
+        HalfDtype::Bf16 => &BF16,
+    };
+    *known.get_or_init(|| {
+        let Ok(buf) = HipBuffer::<f32>::alloc_zeros(&ctx.runtime, 16) else {
+            return true;
+        };
+        let at = |elems: u64| buf.ptr + elems * 4;
+        let blas = blas.lock().unwrap();
+        let status = half_gemm(&blas, dtype, 2, 2, 2, at(0), at(4), at(8));
+        unsafe {
+            let _ = (ctx.runtime.hip_stream_sync)(ctx.default_stream);
+        }
+        if let Err(e) = status {
+            log_fallback("matmul.hipblasGemmEx (probe)", e);
+            // HIPBLAS_STATUS_NOT_SUPPORTED
+            return e.0 != 7;
+        }
+        true
+    })
+}
+
+/// `c = act @ weight`, `[m, k] @ [k, n]`, the inputs half and the output f32.
+#[allow(clippy::too_many_arguments)]
+fn half_gemm(
+    blas: &HipblasContext,
+    dtype: HalfDtype,
+    m: u32,
+    k: u32,
+    n: u32,
+    weight: HipDeviceptr,
+    act: HipDeviceptr,
+    c: HipDeviceptr,
+) -> Result<(), crate::hipblas::HipblasError> {
+    let alpha: f32 = 1.0;
+    let beta: f32 = 0.0;
+    let (half, compute) = match dtype {
+        HalfDtype::F16 => (HipblasDatatype::R16F, HipblasComputeType::F32Fast16F),
+        HalfDtype::Bf16 => (HipblasDatatype::R16BF, HipblasComputeType::F32Fast16BF),
+    };
+    unsafe {
+        (blas.runtime.gemm_ex)(
+            blas.handle,
+            HipblasOperation::N,
+            HipblasOperation::N,
+            n as i32,
+            m as i32,
+            k as i32,
+            &alpha as *const f32 as *const _,
+            weight as *const _,
+            half,
+            n as i32,
+            act as *const _,
+            half,
+            k as i32,
+            &beta as *const f32 as *const _,
+            c as *mut _,
+            HipblasDatatype::R32F,
+            n as i32,
+            compute,
+            hipblas_gemm_default(),
+        )
+    }
+    .ok()
+}
+
 /// Mixed-precision matmul tier: when the weight (B input) is stored
 /// in the half-arena, cast f32 activations to f16/bf16 in the scratch
 /// buffer and run `hipblasGemmEx` with both inputs half + f32
@@ -250,6 +331,10 @@ pub(crate) fn try_mixed_precision_gemm_rocm(
     b_off_f32: u32,
     c_off_f32: u32,
 ) -> bool {
+    // The GEMM below is one matrix: it would leave the other batches unwritten.
+    if batch > 1 {
+        return false;
+    }
     let (half_off, half_dtype) = match arena.half_by_f32_off.get(&b_off_f32).copied() {
         Some(v) => v,
         None => return false,
@@ -299,42 +384,8 @@ pub(crate) fn try_mixed_precision_gemm_rocm(
         None => return false,
     };
     let weight_dev = half_buf_ptr + (half_off as u64) * 2; // u16 = 2 bytes
-    let act_dev = scratch_ptr;
     let c_dev = arena_base + (c_off_f32 as u64) * 4;
-    let alpha: f32 = 1.0;
-    let beta: f32 = 0.0;
-    let cuda_dt = match half_dtype {
-        HalfDtype::F16 => HipblasDatatype::R16F,
-        HalfDtype::Bf16 => HipblasDatatype::R16BF,
-    };
-    let compute_ty = match half_dtype {
-        HalfDtype::F16 => HipblasComputeType::F32Fast16F,
-        HalfDtype::Bf16 => HipblasComputeType::F32Fast16BF,
-    };
-    let result = unsafe {
-        (blas.runtime.gemm_ex)(
-            blas.handle,
-            HipblasOperation::N,
-            HipblasOperation::N,
-            n as i32,
-            m as i32,
-            k as i32,
-            &alpha as *const f32 as *const _,
-            weight_dev as *const _,
-            cuda_dt,
-            n as i32,
-            act_dev as *const _,
-            cuda_dt,
-            k as i32,
-            &beta as *const f32 as *const _,
-            c_dev as *mut _,
-            HipblasDatatype::R32F,
-            n as i32,
-            compute_ty,
-            hipblas_gemm_default(),
-        )
-    };
-    if let Err(e) = result.ok() {
+    if let Err(e) = half_gemm(&blas, half_dtype, m, k, n, weight_dev, scratch_ptr, c_dev) {
         log_fallback("matmul.hipblasGemmEx (mixed)", e);
         return false;
     }

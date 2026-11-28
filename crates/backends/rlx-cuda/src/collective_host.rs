@@ -85,8 +85,21 @@ fn try_nccl(
                 }
                 Ok(false) => false,
                 Err(e) => {
-                    eprintln!("rlx-cuda: NCCL all_reduce failed ({e}); falling back to host");
-                    false
+                    // every rank must take the same path: a host fallback on
+                    // one rank alone would leave the others waiting
+                    panic!("rlx-cuda: NCCL all_reduce failed: {e}");
+                }
+            }
+        }
+        "collective.all_gather" => {
+            match distributed::try_all_gather_f32(
+                stream, buffer, in_off, in_len, out_off, out_len, attrs,
+            ) {
+                Ok(handled) => handled,
+                Err(e) => {
+                    // every rank must take the same path: a host fallback on
+                    // one rank alone would leave the others waiting
+                    panic!("rlx-cuda: NCCL all_gather failed: {e}");
                 }
             }
         }

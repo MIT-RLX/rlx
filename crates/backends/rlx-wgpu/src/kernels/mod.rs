@@ -101,6 +101,8 @@ pub const TRANSPOSE_WGSL: &str = include_str!("transpose.wgsl");
 pub const NARROW_WGSL: &str = include_str!("narrow.wgsl");
 pub const CONCAT_WGSL: &str = include_str!("concat.wgsl");
 pub const GATHER_WGSL: &str = include_str!("gather.wgsl");
+pub const GATHER_FUSED_WGSL: &str = include_str!("gather_fused.wgsl");
+pub const FFT_MAPPED_WGSL: &str = include_str!("fft_mapped.wgsl");
 pub const GATHER_SPLIT_WGSL: &str = include_str!("gather_split.wgsl");
 pub const GATHER_AXIS_WGSL: &str = include_str!("gather_axis.wgsl");
 pub const ATTENTION_WGSL: &str = include_str!("attention.wgsl");
@@ -1127,6 +1129,29 @@ pub struct GatherParams {
     pub idx_off: u32,
     pub out_off: u32,
     pub _p0: u32,
+}
+
+/// Layout for fft_mapped (see `fft_mapped.wgsl`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct FftMappedParams {
+    pub src: u32,
+    pub dst: u32,
+    pub n: u32,
+    pub log2n: u32,
+    pub inverse: u32,
+    pub norm_scale: f32,
+    pub outer: u32,
+    pub in_map: u32,
+    pub out_map: u32,
+    pub _pad: [u32; 3],
+}
+
+/// Layout for gather_fused: `rlx_opt::gather_fold::FOLD_WORDS` parameter words.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GatherFusedParams {
+    pub w: [u32; rlx_opt::gather_fold::FOLD_WORDS],
 }
 
 /// Layout for gather along a non-zero axis.
@@ -2905,6 +2930,8 @@ static TRANSPOSE: OnceLock<Kernel> = OnceLock::new();
 static NARROW: OnceLock<Kernel> = OnceLock::new();
 static CONCAT: OnceLock<Kernel> = OnceLock::new();
 static GATHER: OnceLock<Kernel> = OnceLock::new();
+static GATHER_FUSED: OnceLock<Kernel> = OnceLock::new();
+static FFT_MAPPED: OnceLock<Kernel> = OnceLock::new();
 static GATHER_SPLIT: OnceLock<Kernel> = OnceLock::new();
 static GATHER_AXIS: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION: OnceLock<Kernel> = OnceLock::new();
@@ -2954,6 +2981,7 @@ static UMAP_KNN: OnceLock<Kernel> = OnceLock::new();
 static GROUPED_MATMUL: OnceLock<Kernel> = OnceLock::new();
 static SCALED_GROUPED_MATMUL_DECODE: OnceLock<Kernel> = OnceLock::new();
 static SAMPLE: OnceLock<Kernel> = OnceLock::new();
+static SAMPLE_ROW: OnceLock<Kernel> = OnceLock::new();
 static SELECTIVE_SCAN: OnceLock<Kernel> = OnceLock::new();
 static GATED_DELTA_NET: OnceLock<Kernel> = OnceLock::new();
 static MAMBA2: OnceLock<Kernel> = OnceLock::new();
@@ -4322,6 +4350,25 @@ pub fn concat_kernel(device: &wgpu::Device) -> &'static Kernel {
 pub fn gather_kernel(device: &wgpu::Device) -> &'static Kernel {
     GATHER.get_or_init(|| build_kernel(device, "rlx-wgpu gather", GATHER_WGSL, "gather"))
 }
+/// An FFT reading and writing through the Transposes around it
+/// (`rlx_opt::fft_fold`): arena, uniform, read-only offset maps.
+pub fn fft_mapped_kernel(device: &wgpu::Device) -> &'static Kernel {
+    FFT_MAPPED.get_or_init(|| {
+        build_kernel_3(device, "rlx-wgpu fft_mapped", FFT_MAPPED_WGSL, "fft_mapped")
+    })
+}
+/// Leading-axis Gathers fused with what reads them (`rlx_opt::gather_fold`):
+/// arena, uniform, read-only output offset map.
+pub fn gather_fused_kernel(device: &wgpu::Device) -> &'static Kernel {
+    GATHER_FUSED.get_or_init(|| {
+        build_kernel_3(
+            device,
+            "rlx-wgpu gather_fused",
+            GATHER_FUSED_WGSL,
+            "gather_fused",
+        )
+    })
+}
 /// Split-binding gather: table (ro) + uniform + idx (ro) + out (rw, separate
 /// buffer). For >4 GiB arenas where the embedding output lies outside the
 /// table's bind window. See `build_kernel_ro_u_ro_rw`.
@@ -4732,6 +4779,23 @@ pub fn scaled_grouped_matmul_decode_kernel(device: &wgpu::Device) -> &'static Ke
 }
 pub fn sample_kernel(device: &wgpu::Device) -> &'static Kernel {
     SAMPLE.get_or_init(|| build_kernel(device, "rlx-wgpu sample", SAMPLE_WGSL, "sample"))
+}
+/// Whether `Op::Sample` over `rows` rows runs `sample_row` (see
+/// [`sample_kernel_for`]); `RLX_WGPU_SAMPLE_SERIAL=1` keeps `sample`.
+pub fn sample_by_row(rows: u32) -> bool {
+    rows <= 65535 && !rlx_ir::env::flag("RLX_WGPU_SAMPLE_SERIAL")
+}
+
+/// The `Op::Sample` kernel for `rows` rows: a workgroup per row
+/// (`sample_row`) within the 65 535-workgroup dispatch limit, else one
+/// thread per row (`sample`, which rescans the row once per kept token).
+pub fn sample_kernel_for(device: &wgpu::Device, rows: u32) -> &'static Kernel {
+    if sample_by_row(rows) {
+        SAMPLE_ROW
+            .get_or_init(|| build_kernel(device, "rlx-wgpu sample_row", SAMPLE_WGSL, "sample_row"))
+    } else {
+        sample_kernel(device)
+    }
 }
 pub fn selective_scan_kernel(device: &wgpu::Device) -> &'static Kernel {
     SELECTIVE_SCAN.get_or_init(|| {

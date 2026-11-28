@@ -1033,7 +1033,14 @@ fn compile_static_with(
         && !arena.is_sharded()
         && !rlx_ir::env::flag("RLX_WGPU_F16_WEIGHTS")
         && !rlx_ir::env::flag("RLX_WGPU_F16_MIRROR")
-        && !crate::device::coop_discrete_backend()
+        // CoopF16Vk runs only when opted in (`coop_f16_vk_eligible`); kept
+        // for every graph on a discrete Vulkan/DX12 GPU, the shadow made each
+        // input upload twice, converted to f16 on the host (a 512 KB input:
+        // ~170 µs of a run).
+        && !(crate::device::coop_discrete_backend()
+            && rlx_ir::env::flag("RLX_WGPU_COOP_F16_VK_ENABLE")
+            && !rlx_ir::env::flag("RLX_WGPU_NO_COOP_F16_VK")
+            && !rlx_ir::env::flag("RLX_WGPU_COOP_F16_VK_DISABLE"))
         && !graph
             .nodes()
             .iter()
@@ -1595,6 +1602,42 @@ fn compile_static_with(
     // iteration so the many `continue`s in the match below cannot skip it.
     let mut step_nodes: Vec<NodeId> = Vec::new();
     let mut prev_node: Option<NodeId> = None;
+    // Leading-axis Gathers fused with what reads them (`rlx_opt::gather_fold`):
+    // on an arena bound whole, with every fused tensor in it (not the weight
+    // buffer, not half-packed); else none, and the Gathers run as they are.
+    let fold_window =
+        arena_whole_arena_bind(&arena, dev.device.limits().max_storage_buffer_binding_size)
+            .filter(|_| !crate::unfuse::half_packed());
+    let gather_folds = fold_window.and_then(|(base, _)| {
+        use rlx_opt::gather_fold::{GatherFoldOptions, fold_params, gather_folds};
+        let in_arena =
+            |id: NodeId| arena.has(id) && !crate::buffer::is_weight_off(arena.offset(id));
+        // FFTs through their Transposes: the `fft_radix2_full` lengths, f32
+        // source and destination in the arena.
+        let (ffts, fft_replaced) =
+            rlx_opt::fft_fold::fft_folds(&graph, |n| n <= 1024 && !arena.is_sharded());
+        let ffts_ok = ffts.iter().all(|(&fft, f)| {
+            let src = f.input.map_or(graph.node(fft).inputs[0], |(s, _)| s);
+            in_arena(src) && in_arena(f.output.unwrap_or(fft))
+        });
+        let (ffts, fft_replaced) = if ffts_ok {
+            (ffts, fft_replaced)
+        } else {
+            (Default::default(), Default::default())
+        };
+        let folds = gather_folds(&graph, GatherFoldOptions::ALL, &fft_replaced);
+        folds
+            .by_out
+            .iter()
+            .all(|(&out, fold)| {
+                let p = fold_params(&graph, &folds, fold, out, |_| base as u32);
+                in_arena(out) && p.reads.iter().all(|&id| in_arena(id))
+            })
+            .then(|| {
+                let skip = rlx_opt::gather_fold::fold_skips(&graph, &folds, &ffts, &fft_replaced);
+                (folds, ffts, skip)
+            })
+    });
     for node in graph.nodes() {
         if let Some((saved, out)) = pending_stage.take() {
             if let Some((staged, real, bytes)) = out {
@@ -1614,6 +1657,98 @@ fn compile_static_with(
             }
         }
         prev_node = Some(node.id);
+        if let (Some((folds, ffts, skip)), Some((base, size))) = (&gather_folds, fold_window) {
+            if skip.contains(&node.id) {
+                continue;
+            }
+            if let (Some(fold), Op::Fft { inverse, norm, .. }) = (ffts.get(&node.id), &node.op) {
+                use wgpu::util::DeviceExt as _;
+                const NONE: u32 = u32::MAX;
+                let x = node.inputs[0];
+                let meta = rlx_ir::fft::fft_meta(&graph.node(x).shape);
+                let (in_map, out_map) = rlx_opt::fft_fold::fft_fold_maps(&graph, node.id, fold);
+                let mut maps: Vec<u32> = Vec::new();
+                let mut put = |m: Vec<u32>| {
+                    let at = maps.len() as u32;
+                    maps.extend(m);
+                    at
+                };
+                let in_at = if fold.input.is_some() {
+                    put(in_map)
+                } else {
+                    NONE
+                };
+                let out_at = if fold.output.is_some() {
+                    put(out_map)
+                } else {
+                    NONE
+                };
+                if maps.is_empty() {
+                    maps.push(0);
+                }
+                let src = fold.input.map_or(x, |(s, _)| s);
+                let dst = fold.output.unwrap_or(node.id);
+                let params = crate::kernels::FftMappedParams {
+                    src: arena_local_off_f32(&arena, src, base),
+                    dst: arena_local_off_f32(&arena, dst, base),
+                    n: meta.n_complex as u32,
+                    log2n: (meta.n_complex as u32).trailing_zeros(),
+                    inverse: u32::from(*inverse),
+                    norm_scale: norm.output_scale(meta.n_complex, *inverse) as f32
+                        * fold.scale.unwrap_or(1.0),
+                    outer: meta.outer as u32,
+                    in_map: in_at,
+                    out_map: out_at,
+                    _pad: [0; 3],
+                };
+                schedule.push(Step::FftMapped { params });
+                let fk = crate::kernels::fft_mapped_kernel(&dev.device);
+                let u = emit_uniform(std::mem::size_of::<crate::kernels::FftMappedParams>());
+                let map_buf = dev
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("rlx-wgpu fft_mapped maps"),
+                        contents: bytemuck::cast_slice(&maps),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                let bg =
+                    bind_arena_window_and_maps(&dev.device, fk, &arena, base, size, &u, &map_buf);
+                uniforms.push(u);
+                bind_groups.push(bg);
+                continue;
+            }
+            if let Some(fold) = folds.by_out.get(&node.id) {
+                use wgpu::util::DeviceExt as _;
+                let mut p = rlx_opt::gather_fold::fold_params(&graph, folds, fold, node.id, |id| {
+                    arena_local_off_f32(&arena, id, base)
+                });
+                // A Transpose written through: its write map, at offset 0.
+                let maps = match p.through {
+                    Some(t) => {
+                        p.words[67] = 0;
+                        rlx_opt::fft_fold::write_through_map(&graph, t)
+                    }
+                    None => vec![0],
+                };
+                schedule.push(Step::GatherFused {
+                    params: crate::kernels::GatherFusedParams { w: p.words },
+                });
+                let fk = crate::kernels::gather_fused_kernel(&dev.device);
+                let u = emit_uniform(std::mem::size_of::<crate::kernels::GatherFusedParams>());
+                let map_buf = dev
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("rlx-wgpu gather_fused map"),
+                        contents: bytemuck::cast_slice(&maps),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                let bg =
+                    bind_arena_window_and_maps(&dev.device, fk, &arena, base, size, &u, &map_buf);
+                uniforms.push(u);
+                bind_groups.push(bg);
+                continue;
+            }
+        }
         // A straddling concat is a set of GPU copies, however large (no
         // staging): for each of the `outer` rows before its axis, each input's
         // row goes to its slice of the output's row. Up to 4096 copies.
@@ -5025,9 +5160,31 @@ fn compile_static_with(
                         geom.seq_k as u32,
                     ),
                     3 => {
-                        let h = q_shape[2].unwrap_static() as u32 / hd;
+                        // The same two rank-3 layouts as the forward
+                        // `Attention` lowering, told apart the same way:
+                        //   [B, S, H·D] (last dim = H·D) — what `attention_`
+                        //     builders emit; leading = B
+                        //   [B·H, S, D] — heads folded into the leading dim
+                        // Deriving H from the last dim alone read
+                        // [B, S, H·D] as batch = B / H — 0 for B = 1, H > 1 —
+                        // so every multi-head gradient came back wrong while
+                        // one-head attention happened to be right.
+                        let h = *num_heads as u32;
+                        let last = q_shape[2].unwrap_static() as u32;
+                        let leading = q_shape[0].unwrap_static() as u32;
+                        let batch = if last == h * hd {
+                            leading
+                        } else {
+                            assert!(
+                                leading.is_multiple_of(h),
+                                "rlx-wgpu AttentionBackward: rank-3 leading dim {leading} \
+                                 not divisible by num_heads {h} (and last dim {last} ≠ H·D = {})",
+                                h * hd
+                            );
+                            leading / h
+                        };
                         (
-                            q_shape[0].unwrap_static() as u32 / h,
+                            batch,
                             h,
                             q_shape[1].unwrap_static() as u32,
                             k_shape[1].unwrap_static() as u32,
@@ -6207,7 +6364,7 @@ fn compile_static_with(
                         _p2: 0,
                     };
                     schedule.push(Step::Sample { params: p });
-                    let sk = sample_kernel(&dev.device);
+                    let sk = crate::kernels::sample_kernel_for(&dev.device, outer);
                     let u = emit_uniform(std::mem::size_of::<SampleParams>());
                     let bg = bind_op_output_window(&dev.device, sk, &arena, node.id, &u);
                     uniforms.push(u);
@@ -12861,4 +13018,40 @@ fn f16_mirror_needed(device: &wgpu::Device, arena: &crate::buffer::Arena, ids: &
         .max()
         .unwrap_or(0);
     hi.saturating_sub(lo / 256 * 256) > device.limits().max_storage_buffer_binding_size
+}
+
+/// Bind group of a fold kernel (`build_kernel_3` layout): the arena window,
+/// the step's uniform, its read-only offset maps.
+fn bind_arena_window_and_maps(
+    device: &wgpu::Device,
+    kernel: &crate::kernels::Kernel,
+    arena: &crate::buffer::Arena,
+    base: u64,
+    size: u64,
+    uniform: &wgpu::Buffer,
+    maps: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    let (buf, local) = arena_bind_buf(arena, base);
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rlx-wgpu fold bg"),
+        layout: &kernel.bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: buf,
+                    offset: local,
+                    size: wgpu::BufferSize::new(size),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: maps.as_entire_binding(),
+            },
+        ],
+    })
 }

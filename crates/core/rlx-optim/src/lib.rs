@@ -37,6 +37,8 @@
 //! | [`KronPsgd`]    | Kron / PSGD                   |
 //! | [`Muon`]        | Muon (Newton–Schulz orth.)    |
 //! | [`MuonAdamW`]   | Muon on matrices, AdamW rest  |
+//! | [`Groups`]      | an optimizer per model part   |
+//! | [`Chain`]       | an optimizer built of pieces  |
 //! | [`Sophia`]      | Sophia-H                      |
 //! | [`Mars`]        | MARS (variance-reduced)       |
 //! | [`Stiefel`]     | Riemannian SGD on St(m,n)     |
@@ -52,6 +54,7 @@ mod common;
 mod adafactor;
 mod adam;
 mod adamw;
+mod compose;
 mod kron_psgd;
 mod lamb;
 mod lion;
@@ -71,6 +74,7 @@ use std::collections::HashMap;
 pub use adafactor::Adafactor;
 pub use adam::Adam;
 pub use adamw::AdamW;
+pub use compose::{Chain, Groups, Piece, Selector};
 pub use kron_psgd::KronPsgd;
 pub use lamb::Lamb;
 pub use lion::Lion;
@@ -220,6 +224,30 @@ pub trait Optimizer {
     }
 }
 
+impl<T: Optimizer + ?Sized> Optimizer for Box<T> {
+    fn step(&mut self, name: &str, shape: &[usize], param: &mut [f32], grad: &[f32]) {
+        (**self).step(name, shape, param, grad);
+    }
+    fn step_batch(&mut self, items: &mut [OptItem<'_>]) {
+        (**self).step_batch(items);
+    }
+    fn end_iteration(&mut self) {
+        (**self).end_iteration();
+    }
+    fn set_lr(&mut self, lr: f32) {
+        (**self).set_lr(lr);
+    }
+    fn lr_scale(&self, name: &str) -> f32 {
+        (**self).lr_scale(name)
+    }
+    fn state_dict(&self) -> Option<OptimizerState> {
+        (**self).state_dict()
+    }
+    fn load_state_dict(&mut self, state: &OptimizerState) -> bool {
+        (**self).load_state_dict(state)
+    }
+}
+
 #[cfg(test)]
 mod state_dict_tests {
     use super::*;
@@ -305,6 +333,67 @@ mod state_dict_tests {
     #[test]
     fn muon_adamw_resumes_bit_exactly() {
         resume_matches_uninterrupted(|| MuonAdamW::new(0.1).with_weight_decay(0.01));
+    }
+
+    #[test]
+    fn muon_adamw_route_keeps_matrices_on_adamw() {
+        let g = [0.5f32, -0.25, 0.125, 1.0];
+        let make = || {
+            MuonAdamW::new(0.1)
+                .with_weight_decay(0.01)
+                .with_route(|name, _| !name.starts_with("wte"))
+        };
+        let opt = make();
+        assert!(opt.uses_muon("w", &[2, 2]));
+        assert!(!opt.uses_muon("wte", &[2, 2]));
+        assert!(
+            !opt.uses_muon("b", &[4]),
+            "a route cannot send vectors to Muon"
+        );
+
+        let mut adamw_ref = [1.0f32; 4];
+        AdamW::new(0.1)
+            .with_weight_decay(0.01)
+            .step("wte", &[2, 2], &mut adamw_ref, &g);
+        let mut one = [1.0f32; 4];
+        make().step("wte", &[2, 2], &mut one, &g);
+        assert_eq!(one, adamw_ref);
+
+        // step_batch routes as step does.
+        let (mut wte, mut w, mut w_ref) = ([1.0f32; 4], [1.0f32; 4], [1.0f32; 4]);
+        make().step("w", &[2, 2], &mut w_ref, &g);
+        make().step_batch(&mut [
+            OptItem {
+                name: "wte",
+                shape: &[2, 2],
+                param: &mut wte,
+                grad: &g,
+            },
+            OptItem {
+                name: "w",
+                shape: &[2, 2],
+                param: &mut w,
+                grad: &g,
+            },
+        ]);
+        assert_eq!(wte, adamw_ref);
+        assert_eq!(w, w_ref);
+    }
+
+    #[test]
+    fn muon_scale_keeps_rate_and_decay_consistent() {
+        // Either builder order: Muon at lr·scale, decay lr·λ for both groups.
+        for opt in [
+            MuonAdamW::new(0.1)
+                .with_weight_decay(0.01)
+                .with_muon_scale(0.5),
+            MuonAdamW::new(0.1)
+                .with_muon_scale(0.5)
+                .with_weight_decay(0.01),
+        ] {
+            assert!((opt.muon.lr - 0.05).abs() < 1e-8);
+            assert!((opt.muon.lr * opt.muon.weight_decay - 0.1 * 0.01).abs() < 1e-8);
+        }
     }
 
     #[test]

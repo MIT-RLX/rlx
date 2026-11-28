@@ -1,0 +1,146 @@
+#version 450
+// Leading-axis Gathers fused with what reads them (`rlx_opt::gather_fold`;
+// rlx-cuda's `gather_binary`). Parameters sit in a u32 block of the
+// activation arena at `pc.meta` (too many for push constants):
+//   0 n_out  1 dim  2 mode  3 op  4 op2  5 s1  6 s2  7 op3  8 c_first
+//   9 k (contraction length, 0: none)  10 coef offset  11 out offset
+//   12-14 index offsets of A, B, C  15 split
+//   16 + 17·t  table t: rows, flags (bit j: segment j negated; bit 8 + j:
+//              read transposed, from a [dim, segment rows] source), ends[7],
+//              offsets[8]
+//   67 offset of a u32 map placing output element o at out + map[o] (the
+//      Transpose written through), 0xFFFFFFFF for none
+// A table is up to eight row segments (an axis-0 Concat read in place):
+// segment j holds rows [ends[j-1], ends[j]) at offsets[j], negated when bit j
+// of the mask is set; unused ends are `rows`. Ops are the IR binary opcodes
+// (0 add, 1 sub, 2 mul, 3 div). Output row i, by mode:
+//   0  A[ia[i]]
+//   1  op(A[ia[i]], B[ib[i]])
+//   2  op2(v(s1 + i), v(s2 + i)), v(r) = op(A[ia[r]], B[ib[r]])  (half-sum)
+//   3  op3(v(i), C[ic[i]]), or op3(C[ic[i]], v(i)) when c_first
+// With k > 0 (modes 0, 1, 3) row i is Σ_s coef[i·k + s] · value(i·k + s).
+// split > 1 (with k): one workgroup per output row, `split` lanes of `dim`
+// threads each summing every split-th term, reduced in shared memory.
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint meta;
+} pc;
+
+shared float red[256];
+// The parameter block, loaded once per workgroup: every gathered value reads
+// several of its words, each otherwise a global load (bispectrum SO3 on an
+// RTX 3080 Ti: 0.21 → 0.18 ms).
+shared uint meta[68];
+
+uint M(uint i) { return meta[i]; }
+
+float seg_row(uint t, float idx_f, uint d, uint dim) {
+    uint base = 16u + 17u * t;
+    uint rows = meta[base];
+    uint r = uint(max(idx_f, 0.0));
+    if (r >= rows) { r = rows - 1u; }
+    uint j = 0u;
+    uint lo = 0u;
+    uint off = meta[base + 9u];
+    for (uint s = 0u; s < 7u; s++) {
+        uint e = meta[base + 2u + s];
+        if (r < e) { break; }
+        j = s + 1u;
+        lo = e;
+        off = meta[base + 10u + s];
+    }
+    uint flags = meta[base + 1u];
+    // Read transposed (bit 8 + j): the segment's source is [dim, rows].
+    uint at = ((flags >> (8u + j)) & 1u) != 0u
+        ? d * ((j < 7u ? meta[base + 2u + j] : rows) - lo) + (r - lo)
+        : (r - lo) * dim + d;
+    float v = arena_load_f(off + at);
+    return ((flags >> j) & 1u) != 0u ? -v : v;
+}
+
+float bin_op(uint op, float x, float y) {
+    if (op == 0u) { return x + y; }
+    if (op == 1u) { return x - y; }
+    if (op == 2u) { return x * y; }
+    return x / y;
+}
+
+float at(uint t, uint ix, uint r, uint d, uint dim) {
+    return seg_row(t, arena_load_f(ix + r), d, dim);
+}
+
+// The fused value at row r of the gathered operands (modes 0, 1, 3).
+float base_value(uint r, uint d, uint dim, uint mode) {
+    if (mode == 0u) { return at(0u, M(12u), r, d, dim); }
+    float ab = bin_op(M(3u), at(0u, M(12u), r, d, dim), at(1u, M(13u), r, d, dim));
+    if (mode != 3u) { return ab; }
+    float c = at(2u, M(14u), r, d, dim);
+    return M(8u) != 0u ? bin_op(M(7u), c, ab) : bin_op(M(7u), ab, c);
+}
+
+void main() {
+    uint lid0 = gl_LocalInvocationID.x;
+    if (lid0 < 68u) { meta[lid0] = act_u[pc.meta + lid0]; }
+    barrier();
+    uint n_out = M(0u);
+    uint dim = M(1u);
+    uint mode = M(2u);
+    uint k = M(9u);
+    uint split = M(15u);
+    uint lid = gl_LocalInvocationID.x;
+    uint o;
+    uint d;
+    uint i;
+    uint lane = 0u;
+    if (split > 1u) {
+        i = gl_WorkGroupID.x;
+        d = lid % dim;
+        lane = lid / dim;
+        o = i * dim + d;
+    } else {
+        o = gl_GlobalInvocationID.x;
+        d = o % dim;
+        i = o / dim;
+    }
+    bool live = o < n_out && lane < split + uint(split == 0u);
+    float v = 0.0;
+    if (live) {
+        if (mode == 2u) {
+            uint op = M(3u);
+            uint ia = M(12u);
+            uint ib = M(13u);
+            uint r1 = M(5u) + i;
+            uint r2 = M(6u) + i;
+            float v1 = bin_op(op, at(0u, ia, r1, d, dim), at(1u, ib, r1, d, dim));
+            float v2 = bin_op(op, at(0u, ia, r2, d, dim), at(1u, ib, r2, d, dim));
+            v = bin_op(M(4u), v1, v2);
+        } else if (k > 0u) {
+            uint coef = M(10u);
+            uint stride = max(split, 1u);
+            for (uint s = lane; s < k; s += stride) {
+                uint r = i * k + s;
+                v += arena_load_f(coef + r) * base_value(r, d, dim, mode);
+            }
+        } else {
+            v = base_value(i, d, dim, mode);
+        }
+    }
+    if (split > 1u) {
+        // Every invocation of the workgroup reaches each barrier.
+        red[lid] = v;
+        barrier();
+        for (uint h = split / 2u; h > 0u; h >>= 1u) {
+            if (lane < h && lid + h * dim < 256u) {
+                red[lid] += red[lid + h * dim];
+            }
+            barrier();
+        }
+        if (lane != 0u || !live) { return; }
+        v = red[lid];
+    } else if (!live) {
+        return;
+    }
+    uint map = M(67u);
+    arena_store_f(M(11u) + (map == 0xFFFFFFFFu ? o : act_u[map + o]), v);
+}

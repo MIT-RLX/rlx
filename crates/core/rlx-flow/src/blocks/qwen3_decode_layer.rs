@@ -29,6 +29,10 @@ pub struct Qwen3DecodeLayerSpec {
     pub batch: usize,
     pub qk_norm: bool,
     pub attention_bias: bool,
+    /// Tokens this layer sees, the decoded one's own included; `None` for all
+    /// before it. A cache that can outgrow it is masked in the graph
+    /// ([`windowed_mask`]), so every caller feeds the plain `mask`.
+    pub window: Option<usize>,
     /// A sparse MoE MLP in place of the dense one (this layer's experts).
     pub moe: Option<super::moe::Qwen3Moe>,
 }
@@ -322,6 +326,11 @@ impl BlockStage for Qwen3DecodeLayerStage {
             let mask = decode
                 .mask
                 .ok_or_else(|| anyhow::anyhow!("custom mask requested but not bound"))?;
+            let mask = match spec.window {
+                Some(w) => windowed_mask(ctx, mask, tokens, w)?,
+                None => mask,
+            };
+            let mut gb = HirMut::new(ctx.hir());
             if tokens > 1 {
                 // Several tokens (a speculative check): each query its own
                 // row, `mask` an additive `[batch, heads, tokens, keys]` bias.
@@ -330,9 +339,14 @@ impl BlockStage for Qwen3DecodeLayerStage {
                 gb.attention(q_rope, k_attn, v_attn, mask, nh, dh, attn_shape)
             }
         } else {
-            gb.attention_kind(q_rope, k_attn, v_attn, nh, dh, MaskKind::Causal, attn_shape)
+            let kind = match spec.window {
+                Some(w) => MaskKind::SlidingWindow(w.saturating_sub(1)),
+                None => MaskKind::Causal,
+            };
+            gb.attention_kind(q_rope, k_attn, v_attn, nh, dh, kind, attn_shape)
         };
 
+        let mut gb = HirMut::new(ctx.hir());
         let attn_out = o_w.emit(&mut gb, attn);
         let post_attn = gb.add(skip, attn_out);
         let normed_post = gb.rms_norm(post_attn, post_ln_g, zero_beta_h, spec.eps);
@@ -356,4 +370,87 @@ impl BlockStage for Qwen3DecodeLayerStage {
 
         Ok(Some(ctx.wrap(h_id, spec.hidden_shape.clone())))
     }
+}
+
+/// `mask` with the keys a layer over `window` tokens no longer sees off, made
+/// in the graph from `mask` alone; `mask` as it is when no key can be that old.
+///
+/// A step's cached keys are a prefix of the cache at positions `0..n` and its
+/// own tokens follow at `n..`, so a key's distance from the query comes from
+/// `n`, the number of cached keys `mask` admits. `mask` is a keep mask
+/// `[batch, past + 1]` for one token, or an additive `[batch, heads, tokens,
+/// past + tokens]` for several. Integer-valued, so `relu` stands in for a
+/// comparison and no backend needs more than it has.
+fn windowed_mask(
+    ctx: &mut FlowCtx<'_>,
+    mask: rlx_ir::HirNodeId,
+    tokens: usize,
+    window: usize,
+) -> Result<rlx_ir::HirNodeId> {
+    use rlx_ir::{DType, Op, Shape};
+    let shape = ctx.hir().node(mask).shape.clone();
+    let rank = shape.rank();
+    anyhow::ensure!(
+        shape.dim(rank - 1).is_static(),
+        "a windowed layer needs a decode mask of static length"
+    );
+    let keys = shape.dim(rank - 1).unwrap_static();
+    let past = keys - tokens;
+    if keys <= window {
+        return Ok(mask);
+    }
+    let name = format!("decode.mask.window{window}");
+    if let Some(&made) = ctx.state.named.get(&name) {
+        return Ok(made);
+    }
+    let per_query = tokens > 1;
+    let dims = |rows: usize| match per_query {
+        true => vec![1, 1, rows, keys],
+        false => vec![1, keys],
+    };
+    // Distance = n · cached + offset.
+    let cached: Vec<f32> = (0..keys).map(|k| (k < past) as u8 as f32).collect();
+    let offset: Vec<f32> = (0..tokens)
+        .flat_map(|q| {
+            (0..keys).map(move |k| match k.checked_sub(past) {
+                Some(own) => q as f32 - own as f32,
+                None => q as f32 - k as f32,
+            })
+        })
+        .collect();
+    let mut gb = HirMut::new(ctx.hir());
+    let mut constant = |data: &[f32], dims: &[usize]| {
+        let data = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        gb.add_node(Op::Constant { data }, vec![], Shape::new(dims, DType::F32))
+    };
+    let cached = constant(&cached, &dims(1));
+    let offset = constant(&offset, &dims(tokens));
+    let scalar = vec![1; rank];
+    let one = constant(&[1.0], &scalar);
+    let window = constant(&[window as f32], &scalar);
+    let blocked = constant(&[-1e9], &scalar);
+    let admitted = if per_query {
+        let m = gb.add(mask, one);
+        gb.relu(m)
+    } else {
+        mask
+    };
+    let admitted = gb.mul(admitted, cached);
+    let n = gb.sum(admitted, vec![rank - 1], true);
+    let distance = gb.mul(n, cached);
+    let distance = gb.add(distance, offset);
+    // 1 where distance < window, else 0.
+    let room = gb.sub(window, distance);
+    let room = gb.relu(room);
+    let old = gb.sub(one, room);
+    let old = gb.relu(old);
+    let out = if per_query {
+        let off = gb.mul(old, blocked);
+        gb.add(mask, off)
+    } else {
+        let keep = gb.sub(one, old);
+        gb.mul(mask, keep)
+    };
+    ctx.state.named.insert(name, out);
+    Ok(out)
 }

@@ -76,23 +76,27 @@ mod iq2_encode;
 mod iq3_encode;
 pub mod iq_dequant;
 mod iq_encode_common;
+mod iq_grid_tables;
 pub mod iq_grids;
 pub mod iq_quantize;
+mod kq_encode;
 pub mod mx_dequant;
 pub mod mx_quantize;
 pub mod ptq1_dequant;
 pub mod q1_dequant;
 pub mod q2_dequant;
+pub mod grid;
 pub mod quantize;
 #[cfg(feature = "ir")]
 mod scheme;
 pub mod tq_dequant;
 pub mod tq_quantize;
 pub mod writer;
+pub use iq_quantize::quantize_weighted;
 pub use quantize::quantize;
 #[cfg(feature = "ir")]
 pub use scheme::quant_scheme;
-pub use writer::{GgufWriter, TensorPayload};
+pub use writer::{GgufWriter, TensorPayload, rewrite_gguf};
 
 pub const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
 pub const DEFAULT_ALIGNMENT: u64 = 32;

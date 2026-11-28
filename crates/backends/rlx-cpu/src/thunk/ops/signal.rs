@@ -765,6 +765,12 @@ pub unsafe fn execute_fft1d_f32(
     let norm = rlx_ir::fft::FftNorm::from_tag(norm_tag);
     let scale = norm.output_scale(n_complex, inverse) as f32;
     let is_pow2 = n_complex.is_power_of_two();
+    // Several power-of-two rows: transform FFT_LANES rows at once (one
+    // twiddle per butterfly applied across the lanes, which vectorizes).
+    if is_pow2 && n_complex >= 2 && outer >= 2 {
+        unsafe { fft_pow2_rows_batched_f32(src, dst, outer, n_complex, inverse, scale, base) };
+        return;
+    }
     let use_naive = !is_pow2 && n_complex <= 16;
     // Pure powers of four take the radix-4 path (fewer stages); `RLX_FFT_RADIX4=0`
     // forces radix-2 (A/B benchmarking). n<16 stays radix-2 (win negligible).
@@ -834,6 +840,351 @@ pub unsafe fn execute_fft1d_f32(
         let mut scratch = scratch_template;
         for o in 0..outer {
             run_row(base, &mut re, &mut im, &mut scratch, o);
+        }
+    }
+}
+
+/// Rows transformed together by [`fft_pow2_rows_batched_f32`].
+const FFT_LANES: usize = 8;
+
+/// Radix-2 DIT FFT of `outer` power-of-two rows (2N real-block layout),
+/// [`FFT_LANES`] rows at a time in structure-of-arrays form: every butterfly
+/// applies one twiddle to all lanes, so the lane loops compile to SIMD. The
+/// per-row path ([`fft_radix2_inplace_f32`]) is scalar and was ~50× slower on
+/// batches of short rows (1024 rows of n = 32: ~0.5 ms vs pocketfft's
+/// ~10 µs). Twiddles come from one table, each `cos`/`sin` evaluated in f64
+/// and rounded once (no recurrence drift).
+///
+/// # Safety
+/// `src`/`dst` rows (`outer · 2N` f32 each) must be valid in `base`; they may
+/// be the same buffer.
+unsafe fn fft_pow2_rows_batched_f32(
+    src: usize,
+    dst: usize,
+    outer: usize,
+    n: usize,
+    inverse: bool,
+    scale: f32,
+    base: *mut u8,
+) {
+    const W: usize = FFT_LANES;
+    let bits = n.trailing_zeros();
+    let sign = if inverse { 1.0_f64 } else { -1.0_f64 };
+    let half_n = n / 2;
+    let tw: Vec<(f32, f32)> = (0..half_n)
+        .map(|j| {
+            let th = sign * std::f64::consts::TAU * j as f64 / n as f64;
+            (ref_cos(th) as f32, ref_sin(th) as f32)
+        })
+        .collect();
+    let rev: Vec<usize> = (0..n)
+        .map(|t| {
+            if bits == 0 {
+                0
+            } else {
+                t.reverse_bits() >> (usize::BITS - bits)
+            }
+        })
+        .collect();
+    let row_elems = 2 * n;
+    let groups = outer.div_ceil(W);
+
+    let run_group = |bp: *mut u8, re: &mut [[f32; W]], im: &mut [[f32; W]], gi: usize| {
+        let lanes = W.min(outer - gi * W);
+        let in_off = src + gi * W * row_elems * std::mem::size_of::<f32>();
+        let out_off = dst + gi * W * row_elems * std::mem::size_of::<f32>();
+        let rows_in = unsafe { sl(in_off, bp, lanes * row_elems) };
+        let g = FftGroup {
+            n,
+            lanes,
+            inverse,
+            rev: &rev,
+            tw: &tw,
+        };
+        fft_group(&g, rows_in, re, im);
+        let rows_out = unsafe { sl_mut(out_off, bp, lanes * row_elems) };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if lanes == W && n.is_multiple_of(4) {
+            lane_simd::store(rows_out, n, re, im, scale);
+            return;
+        }
+        for l in 0..lanes {
+            let d = &mut rows_out[l * row_elems..(l + 1) * row_elems];
+            for t in 0..n {
+                d[t] = re[t][l] * scale;
+                d[n + t] = im[t][l] * scale;
+            }
+        }
+    };
+
+    // An engaged spin pool (small graphs): a range of groups per thread.
+    let p = FftArenaPtr(base);
+    if crate::pool::spin_split(groups, outer * n, &|g0, g1| {
+        let (mut re, mut im) = (vec![[0f32; W]; n], vec![[0f32; W]; n]);
+        for gi in g0..g1 {
+            run_group(p.ptr(), &mut re, &mut im, gi);
+        }
+    }) {
+        return;
+    }
+    let parallel =
+        groups >= 2 && (outer as u64) * (n as u64) >= (1 << 15) && cpu_fft_parallel_enabled();
+    if parallel {
+        use rayon::prelude::*;
+        let p = FftArenaPtr(base);
+        (0..groups).into_par_iter().for_each_init(
+            || (vec![[0f32; W]; n], vec![[0f32; W]; n]),
+            move |(re, im), gi| run_group(p.ptr(), re, im, gi),
+        );
+    } else {
+        let mut re = vec![[0f32; W]; n];
+        let mut im = vec![[0f32; W]; n];
+        for gi in 0..groups {
+            run_group(base, &mut re, &mut im, gi);
+        }
+    }
+}
+
+/// Shared inputs of one [`FFT_LANES`]-row group of
+/// [`fft_pow2_rows_batched_f32`].
+struct FftGroup<'a> {
+    n: usize,
+    lanes: usize,
+    inverse: bool,
+    rev: &'a [usize],
+    tw: &'a [(f32, f32)],
+}
+
+/// Load a group bit-reversed into lane-major `re`/`im` and run every radix-2
+/// stage. Unused lanes of a partial group stay zero. (An AVX2-compiled copy
+/// measured no faster on an i9-12900H: data movement dominates.)
+fn fft_group(
+    g: &FftGroup,
+    rows_in: &[f32],
+    re: &mut [[f32; FFT_LANES]],
+    im: &mut [[f32; FFT_LANES]],
+) {
+    const W: usize = FFT_LANES;
+    let n = g.n;
+    let row_elems = 2 * n;
+    // Bit-reversed load, frequency-major: each step gathers one element of
+    // every lane and writes one contiguous `[f32; W]` (2× faster than
+    // scattering row by row at n = 1024).
+    let rows_in = &rows_in[..g.lanes * row_elems];
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let simd = g.lanes == W && n.is_multiple_of(4);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let simd = false;
+    if simd {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        lane_simd::load(rows_in, n, g.rev, re, im);
+    } else if g.lanes == W {
+        // Full group: a constant-bound lane loop (unrolled / vectorized).
+        for t in 0..n {
+            let (mut r, mut i) = ([0f32; W], [0f32; W]);
+            for l in 0..W {
+                r[l] = rows_in[l * row_elems + t];
+                i[l] = rows_in[l * row_elems + n + t];
+            }
+            re[g.rev[t]] = r;
+            im[g.rev[t]] = i;
+        }
+    } else {
+        for t in 0..n {
+            let (mut r, mut i) = ([0f32; W], [0f32; W]);
+            for l in 0..g.lanes {
+                r[l] = rows_in[l * row_elems + t];
+                i[l] = rows_in[l * row_elems + n + t];
+            }
+            re[g.rev[t]] = r;
+            im[g.rev[t]] = i;
+        }
+    }
+    // Stages len = 2 and 4 fused: their twiddles are 1 and ∓i, so no
+    // multiplies. The rotation by ∓i of b is σ·(b_im, −b_re), σ = ±1.
+    let first = if n >= 4 {
+        let sigma = if g.inverse { -1.0f32 } else { 1.0 };
+        for (r, i) in re
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(im.as_chunks_mut::<4>().0.iter_mut())
+        {
+            for l in 0..W {
+                let (a0r, a0i) = (r[0][l] + r[1][l], i[0][l] + i[1][l]);
+                let (a1r, a1i) = (r[0][l] - r[1][l], i[0][l] - i[1][l]);
+                let (a2r, a2i) = (r[2][l] + r[3][l], i[2][l] + i[3][l]);
+                let (a3r, a3i) = (r[2][l] - r[3][l], i[2][l] - i[3][l]);
+                let (tr, ti) = (sigma * a3i, -sigma * a3r);
+                r[0][l] = a0r + a2r;
+                i[0][l] = a0i + a2i;
+                r[2][l] = a0r - a2r;
+                i[2][l] = a0i - a2i;
+                r[1][l] = a1r + tr;
+                i[1][l] = a1i + ti;
+                r[3][l] = a1r - tr;
+                i[3][l] = a1i - ti;
+            }
+        }
+        8
+    } else {
+        2
+    };
+    let mut len = first;
+    while len <= n {
+        let half = len / 2;
+        let stride = n / len;
+        for (blk_re, blk_im) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (lo_re, hi_re) = blk_re.split_at_mut(half);
+            let (lo_im, hi_im) = blk_im.split_at_mut(half);
+            for k in 0..half {
+                let (wr, wi) = g.tw[k * stride];
+                let (ar, br) = (&mut lo_re[k], &mut hi_re[k]);
+                let (ai, bi) = (&mut lo_im[k], &mut hi_im[k]);
+                for l in 0..W {
+                    let tr = wr * br[l] - wi * bi[l];
+                    let ti = wr * bi[l] + wi * br[l];
+                    br[l] = ar[l] - tr;
+                    bi[l] = ai[l] - ti;
+                    ar[l] += tr;
+                    ai[l] += ti;
+                }
+            }
+        }
+        len *= 2;
+    }
+}
+
+/// The full-group load and store of [`fft_pow2_rows_batched_f32`] as 4×4
+/// register transposes (SSE / NEON, both baseline): row-major `[lane, t]`
+/// ↔ lane-major `[t][lane]`. 2× faster than the element loops at n = 32,
+/// which compile to scalar gathers / scatters.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod lane_simd {
+    use super::FFT_LANES as W;
+
+    #[cfg(target_arch = "x86_64")]
+    mod v {
+        use std::arch::x86_64::*;
+        pub type V = __m128;
+        #[inline(always)]
+        pub unsafe fn load(p: *const f32) -> V {
+            unsafe { _mm_loadu_ps(p) }
+        }
+        #[inline(always)]
+        pub unsafe fn store(p: *mut f32, v: V) {
+            unsafe { _mm_storeu_ps(p, v) }
+        }
+        #[inline(always)]
+        pub unsafe fn scale(v: V, s: f32) -> V {
+            unsafe { _mm_mul_ps(v, _mm_set1_ps(s)) }
+        }
+        #[inline(always)]
+        pub unsafe fn tr4([a, b, c, d]: [V; 4]) -> [V; 4] {
+            unsafe {
+                let (t0, t1) = (_mm_unpacklo_ps(a, b), _mm_unpacklo_ps(c, d));
+                let (t2, t3) = (_mm_unpackhi_ps(a, b), _mm_unpackhi_ps(c, d));
+                [
+                    _mm_movelh_ps(t0, t1),
+                    _mm_movehl_ps(t1, t0),
+                    _mm_movelh_ps(t2, t3),
+                    _mm_movehl_ps(t3, t2),
+                ]
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod v {
+        use std::arch::aarch64::*;
+        pub type V = float32x4_t;
+        #[inline(always)]
+        pub unsafe fn load(p: *const f32) -> V {
+            unsafe { vld1q_f32(p) }
+        }
+        #[inline(always)]
+        pub unsafe fn store(p: *mut f32, v: V) {
+            unsafe { vst1q_f32(p, v) }
+        }
+        #[inline(always)]
+        pub unsafe fn scale(v: V, s: f32) -> V {
+            unsafe { vmulq_n_f32(v, s) }
+        }
+        #[inline(always)]
+        pub unsafe fn tr4([a, b, c, d]: [V; 4]) -> [V; 4] {
+            unsafe {
+                let (t0, t1) = (vtrn1q_f32(a, b), vtrn2q_f32(a, b));
+                let (t2, t3) = (vtrn1q_f32(c, d), vtrn2q_f32(c, d));
+                let lo = |x: V, y: V| {
+                    vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(x),
+                        vreinterpretq_f64_f32(y),
+                    ))
+                };
+                let hi = |x: V, y: V| {
+                    vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(x),
+                        vreinterpretq_f64_f32(y),
+                    ))
+                };
+                [lo(t0, t2), lo(t1, t3), hi(t0, t2), hi(t1, t3)]
+            }
+        }
+    }
+
+    /// `rows [W, 2n]` (real-block rows) → `re[rev[t]]`, `im[rev[t]]`.
+    pub(super) fn load(
+        rows: &[f32],
+        n: usize,
+        rev: &[usize],
+        re: &mut [[f32; W]],
+        im: &mut [[f32; W]],
+    ) {
+        let row = 2 * n;
+        assert!(rows.len() >= W * row && n.is_multiple_of(4) && re.len() >= n && im.len() >= n);
+        let p = rows.as_ptr();
+        for h in 0..W / 4 {
+            for (part, dst) in [&mut *re, &mut *im].into_iter().enumerate() {
+                for t0 in (0..n).step_by(4) {
+                    // SAFETY: rows (4h + l) < W, columns part·n + t0 + 3 < 2n.
+                    let x = unsafe {
+                        v::tr4(std::array::from_fn(|l| {
+                            v::load(p.add((4 * h + l) * row + part * n + t0))
+                        }))
+                    };
+                    for (q, xq) in x.into_iter().enumerate() {
+                        // SAFETY: lanes 4h..4h + 4 of one `[f32; W]`.
+                        unsafe { v::store(dst[rev[t0 + q]].as_mut_ptr().add(4 * h), xq) };
+                    }
+                }
+            }
+        }
+    }
+
+    /// `re`, `im` (lane-major) → `rows [W, 2n]`, times `scale`.
+    pub(super) fn store(rows: &mut [f32], n: usize, re: &[[f32; W]], im: &[[f32; W]], scale: f32) {
+        let row = 2 * n;
+        assert!(rows.len() >= W * row && n.is_multiple_of(4) && re.len() >= n && im.len() >= n);
+        let p = rows.as_mut_ptr();
+        for h in 0..W / 4 {
+            for (part, src) in [re, im].into_iter().enumerate() {
+                for t0 in (0..n).step_by(4) {
+                    // SAFETY: as in `load`, mirrored.
+                    unsafe {
+                        let x = v::tr4(std::array::from_fn(|q| {
+                            v::load(src[t0 + q].as_ptr().add(4 * h))
+                        }));
+                        for (l, xl) in x.into_iter().enumerate() {
+                            let xl = if scale == 1.0 {
+                                xl
+                            } else {
+                                v::scale(xl, scale)
+                            };
+                            v::store(p.add((4 * h + l) * row + part * n + t0), xl);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1732,4 +2083,77 @@ fn ref_sincosf(x: f32) -> (f32, f32) {
     return rlx_libm::reference::sincosf(x);
     #[cfg(not(feature = "parity"))]
     rlx_libm::sincosf(x)
+}
+
+#[cfg(test)]
+mod batched_fft_tests {
+    use super::*;
+    use rlx_ir::fft::FftNorm;
+
+    /// Reference DFT of one complex row in f64.
+    fn dft(re: &[f64], im: &[f64], inverse: bool) -> (Vec<f64>, Vec<f64>) {
+        let n = re.len();
+        let sign = if inverse { 1.0 } else { -1.0 };
+        (0..n)
+            .map(|k| {
+                (0..n).fold((0.0, 0.0), |(ar, ai), t| {
+                    let th = sign * std::f64::consts::TAU * ((k * t) % n) as f64 / n as f64;
+                    let (c, s) = (th.cos(), th.sin());
+                    (ar + re[t] * c - im[t] * s, ai + re[t] * s + im[t] * c)
+                })
+            })
+            .unzip()
+    }
+
+    #[test]
+    fn batched_pow2_rows_match_reference_dft() {
+        for n in [2usize, 4, 8, 32, 64, 1024] {
+            for outer in [2usize, 7, 8, 9, 33] {
+                for (inverse, norm) in [
+                    (false, FftNorm::Backward),
+                    (true, FftNorm::Backward),
+                    (true, FftNorm::Forward),
+                    (false, FftNorm::Ortho),
+                ] {
+                    let len = outer * 2 * n;
+                    let data: Vec<f32> = (0..len)
+                        .map(|i| (((i * 7919) % 211) as f32 - 105.0) / 50.0)
+                        .collect();
+                    // In place (src == dst) and out of place.
+                    for in_place in [true, false] {
+                        let mut buf = vec![0f32; 2 * len];
+                        buf[..len].copy_from_slice(&data);
+                        let dst = if in_place { 0 } else { len * 4 };
+                        let base = buf.as_mut_ptr() as *mut u8;
+                        unsafe {
+                            execute_fft1d_f32(0, dst, outer, n, inverse, norm.tag(), base);
+                        }
+                        let out = &buf[dst / 4..dst / 4 + len];
+                        let scale = norm.output_scale(n, inverse);
+                        let mut worst = 0f64;
+                        let mut mag = 1f64;
+                        for r in 0..outer {
+                            let row = &data[r * 2 * n..(r + 1) * 2 * n];
+                            let re: Vec<f64> = row[..n].iter().map(|&v| v as f64).collect();
+                            let im: Vec<f64> = row[n..].iter().map(|&v| v as f64).collect();
+                            let (wr, wi) = dft(&re, &im, inverse);
+                            for k in 0..n {
+                                let (gr, gi) =
+                                    (out[r * 2 * n + k] as f64, out[r * 2 * n + n + k] as f64);
+                                worst = worst
+                                    .max((gr - wr[k] * scale).abs())
+                                    .max((gi - wi[k] * scale).abs());
+                                mag = mag.max((wr[k] * scale).abs()).max((wi[k] * scale).abs());
+                            }
+                        }
+                        assert!(
+                            worst <= 2e-6 * mag * (n as f64).log2().max(1.0),
+                            "n={n} outer={outer} inverse={inverse} {norm:?} in_place={in_place}: \
+                             max err {worst:.3e} (scale {mag:.3e})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

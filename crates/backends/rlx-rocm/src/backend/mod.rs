@@ -38,6 +38,7 @@ mod fill;
 mod output;
 mod run;
 mod set;
+mod stream_order;
 
 // ── Modes ─────────────────────────────────────────────────────────────
 
@@ -52,8 +53,8 @@ pub enum CompileMode {
 /// schedule into a hipGraph on first run and replays it on subsequent
 /// runs — eliminates per-launch dispatch overhead. `Eager` is a
 /// one-shot compile + run + drop helper. `MultiStream(n)` allocates a
-/// pool of `n` streams and assigns each Step based on data
-/// dependencies (same dep-aware scheduler as rlx-cuda).
+/// pool of `n` streams and runs independent elementwise and shape steps on
+/// them; the others run in order on the default stream (`stream_order`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecMode {
     #[default]
@@ -430,22 +431,79 @@ impl RocmExecutable {
     }
 
     pub fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
+        // `feed_kv_row` wrote a resident handle in the arena only: its host
+        // mirror is empty.
+        if self.gpu_handle_resident.contains(name)
+            && let Some(&id) = self.input_offsets.get(name)
+            && self.arena.has(id)
+        {
+            let mut host = vec![0f32; self.graph.node(id).shape.num_elements()?];
+            let src = self.arena.buffer.ptr + self.arena.offset(id) as u64;
+            let bytes = std::mem::size_of_val(host.as_slice());
+            let read = unsafe {
+                (self.ctx.runtime.hip_memcpy_dtoh)(host.as_mut_ptr() as *mut _, src, bytes).ok()
+            };
+            return read.is_ok().then_some(host);
+        }
         self.gpu_handles.get(name).cloned()
     }
 
     /// Clone into an independent executable (recompiles from the stored graph).
     pub fn clone_for_cache(&self) -> Self {
-        let mut exe = Self::compile_rng(self.graph.clone(), self.rng());
-        for (k, v) in &self.gpu_handles {
-            exe.bind_gpu_handle(k, v);
+        let mut exe = Self::compile_with_rng(
+            self.graph.clone(),
+            CompileMode::Jit,
+            self.exec_mode,
+            self.rng(),
+        );
+        exe.set_conv_f16(self.conv_f16);
+        for k in self.gpu_handles.keys() {
+            // What the device holds: a fed handle's host mirror is empty.
+            if let Some(v) = self.read_gpu_handle(k) {
+                exe.bind_gpu_handle(k, &v);
+            }
         }
         for (k, &idx) in &self.gpu_handle_feeds {
             exe.set_gpu_handle_feed(k, idx);
         }
+        for (k, &idx) in &self.kv_row_feeds {
+            exe.register_kv_row_feed(k, idx);
+        }
         exe.set_active_extent(self.active_extent);
+        exe.copy_params_from(self);
         exe.moe_resident_layers = self.moe_resident_layers.clone();
         exe.moe_resident_merged = self.moe_resident_merged.clone();
         exe
+    }
+
+    /// Copy every param's slot from `src`'s arena: compiling again bakes the
+    /// constants, but params were uploaded to `src` alone. Half weights are
+    /// read from their f32 slots here, as on rlx-cuda.
+    fn copy_params_from(&mut self, src: &Self) {
+        for (name, &id) in &self.param_offsets {
+            let Some(&from) = src.param_offsets.get(name) else {
+                continue;
+            };
+            if !(self.arena.has(id) && src.arena.has(from)) {
+                continue;
+            }
+            let bytes = self.arena.len_of(id).min(src.arena.len_of(from));
+            if bytes == 0 {
+                continue;
+            }
+            unsafe {
+                (self.ctx.runtime.hip_memcpy_dtod)(
+                    self.arena.buffer.ptr + self.arena.offset(id) as u64,
+                    src.arena.buffer.ptr + src.arena.offset(from) as u64,
+                    bytes,
+                )
+                .ok()
+                .expect("rlx-rocm: copying a param into the clone failed");
+            }
+        }
+        unsafe {
+            let _ = (self.ctx.runtime.hip_stream_sync)(self.ctx.default_stream);
+        }
     }
 
     pub(crate) fn readback_plan(&self) -> Vec<usize> {
@@ -533,6 +591,22 @@ impl RocmExecutable {
             .map(|&i| self.output_staging[i].to_vec())
             .collect()
     }
+}
+
+/// An f32-element index into the arena, for a step field that is `u32` (the
+/// kernels take 32-bit element indices). That covers 16 GiB; a tensor past
+/// it would wrap onto another one silently, so refuse instead — large-memory
+/// GPUs (H200 141 GB, B200 192 GB, MI300X 192 GB) can hold arenas that big.
+pub(crate) fn elem_off_u32(byte_off: usize) -> u32 {
+    u32::try_from(byte_off / 4).unwrap_or_else(|_| {
+        panic!(
+            "{}: a tensor is {:.1} GiB into the arena, past the 16 GiB a 32-bit \
+             element index reaches. Split the graph (pipeline / tensor parallel) \
+             or keep the weights out of the arena.",
+            env!("CARGO_PKG_NAME"),
+            byte_off as f64 / (1u64 << 30) as f64
+        )
+    })
 }
 
 #[cfg(test)]

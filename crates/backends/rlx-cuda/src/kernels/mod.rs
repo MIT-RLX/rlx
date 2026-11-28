@@ -772,6 +772,12 @@ kernel_cache!(
 );
 kernel_cache!(GATHER, gather_kernel, GATHER_CU, "gather");
 kernel_cache!(
+    GATHER_BINARY,
+    gather_binary_kernel,
+    GATHER_CU,
+    "gather_binary"
+);
+kernel_cache!(
     GATHER_AXIS,
     gather_axis_kernel,
     GATHER_AXIS_CU,
@@ -780,7 +786,14 @@ kernel_cache!(
 kernel_cache!(NARROW, narrow_kernel, NARROW_CU, "narrow");
 kernel_cache!(KV_APPEND, kv_append_kernel, KV_APPEND_CU, "kv_append");
 kernel_cache!(CONCAT, concat_kernel, CONCAT_CU, "concat");
+kernel_cache!(CONCAT_GROUP, concat_group_kernel, CONCAT_CU, "concat_group");
 kernel_cache!(TRANSPOSE, transpose_kernel, TRANSPOSE_CU, "transpose");
+kernel_cache!(
+    MATMUL_T_NAIVE,
+    matmul_t_naive_kernel,
+    TRANSPOSE_CU,
+    "matmul_t_naive"
+);
 kernel_cache!(EXPAND, expand_kernel, EXPAND_CU, "expand");
 kernel_cache!(ATTENTION, attention_kernel, ATTENTION_CU, "attention");
 // Tensor-Core (fp16 WMMA) attention — CUDA-only drop-in, opt-in via
@@ -797,6 +810,19 @@ kernel_cache!(
     attention_wmma_d128_kernel,
     ATTENTION_WMMA_CU,
     "attention_wmma_d128"
+);
+// Split-precision (f16 hi + lo, ~f32 accuracy) variants — same source file.
+kernel_cache!(
+    ATTENTION_MMA_PRECISE,
+    attention_mma_precise_kernel,
+    ATTENTION_WMMA_CU,
+    "attention_mma_precise"
+);
+kernel_cache!(
+    ATTENTION_MMA_PRECISE_D128,
+    attention_mma_precise_d128_kernel,
+    ATTENTION_WMMA_CU,
+    "attention_mma_precise_d128"
 );
 kernel_cache!(
     FUSED_ATTN,
@@ -839,6 +865,7 @@ kernel_cache!(ARGMAX, argmax_kernel, ARGMAX_CU, "argmax");
 kernel_cache!(ROPE, rope_kernel, ROPE_CU, "rope");
 kernel_cache!(CUMSUM, cumsum_kernel, CUMSUM_CU, "cumsum");
 kernel_cache!(CUM_SCAN, cum_scan_kernel, CUM_SCAN_CU, "cum_scan");
+kernel_cache!(CUMSCAN_ROW, cumscan_row_kernel, CUM_SCAN_CU, "cumscan_row");
 kernel_cache!(TOPK, topk_kernel, TOPK_CU, "topk");
 kernel_cache!(
     GROUPED_MATMUL,
@@ -998,6 +1025,7 @@ kernel_cache!(
     "dequant_matmul_gguf_q4k_gemv_warp"
 );
 kernel_cache!(SAMPLE, sample_kernel, SAMPLE_CU, "sample");
+kernel_cache!(SAMPLE_ROW, sample_row_kernel, SAMPLE_CU, "sample_row");
 kernel_cache!(
     SELECTIVE_SCAN,
     selective_scan_kernel,
@@ -1182,6 +1210,12 @@ kernel_cache!(
     "fft_radix2_full"
 );
 kernel_cache!(
+    FFT_RADIX2_MAPPED,
+    fft_radix2_mapped_kernel,
+    FFT_CU,
+    "fft_radix2_mapped"
+);
+kernel_cache!(
     FFT_BIT_REVERSE,
     fft_bit_reverse_kernel,
     FFT_CU,
@@ -1240,6 +1274,12 @@ kernel_cache!(
     welch_peaks_gpu_kernel,
     WELCH_PEAKS_CU,
     "welch_peaks_gpu"
+);
+kernel_cache!(
+    WELCH_PEAKS_ROW,
+    welch_peaks_row_kernel,
+    WELCH_PEAKS_CU,
+    "welch_peaks_row"
 );
 kernel_cache!(
     FFT_BUTTERFLY_STAGE,

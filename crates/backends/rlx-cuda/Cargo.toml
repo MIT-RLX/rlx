@@ -93,9 +93,9 @@ native-cuda-fft = []
 # on when profiling with nsight-systems on a CUDA 12.x host.
 nvtx = ["cudarc/nvtx"]
 # Device-resident NCCL collectives (`src/distributed.rs`) for WideEP / TP.
-# Dynamic-loads libnccl at runtime (same as libcuda). Off by default so Mac
-# / single-GPU CI stays light; enable on multi-GPU NVIDIA hosts.
-nccl = ["cudarc/nccl"]
+# Opens libnccl at run time (`libnccl.so.2`, then `libnccl.so`). Off by
+# default so Mac / single-GPU CI stays light; enable on multi-GPU NVIDIA hosts.
+nccl = []
 hip-cpu-validate = ["dep:cc"]
 # Build the tiled `matmul` entry point FROM a typed `KernelSchedule` instead of
 # templating `kernels/matmul.cu`, selected at runtime by

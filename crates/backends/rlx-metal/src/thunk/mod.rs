@@ -2214,6 +2214,19 @@ pub enum Thunk {
     HostOp {
         desc: rlx_cpu::thunk::HostOpDesc,
     },
+    /// `Op::GatherElements` on the GPU for 4-byte elements
+    /// (`gather_elements_b32`), with the CPU kernel's index rules: i64 indices
+    /// or f32 ones truncated, negatives wrapped, then clamped. Replaces a
+    /// [`Thunk::CpuIndexing`] round trip — a full GPU drain per call.
+    GatherElements {
+        data: usize,
+        idx: usize,
+        dst: usize,
+        idx_i64: bool,
+        axis: u32,
+        out_dims: Vec<u32>,
+        data_dims: Vec<u32>,
+    },
     /// Native CPU ScatterNd / ScatterElements / GatherNd / GatherElements
     /// against the unified-memory arena (avoids HostOp mini-graph + I64 staging).
     CpuIndexing {
@@ -2620,6 +2633,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::VqAssign { .. } => "vq_assign",
         Thunk::ScanHost { .. } => "scan_host",
         Thunk::HostOp { .. } => "host_op",
+        Thunk::GatherElements { .. } => "gather_elements",
         Thunk::CpuIndexing { .. } => "cpu_indexing",
         Thunk::LogMel { .. } => "log_mel",
         Thunk::LogMelBackward { .. } => "log_mel_backward",
@@ -2806,6 +2820,7 @@ impl Thunk {
 }
 
 mod compile;
+pub(crate) use compile::gather_elements_on_gpu;
 
 impl ThunkSchedule {}
 
@@ -3652,6 +3667,80 @@ fn mlp_find_forward<F: Fn(&Thunk) -> bool>(
 /// where a thunk-stream scan is not (an opaque thunk hides its reads).
 pub(crate) type UsesAtOffset = std::collections::HashMap<usize, usize>;
 
+/// What [`fuse_decode_mlp`] needs to know about values that share arena slots.
+pub(crate) struct SlotValues {
+    /// Per producing thunk: the offset of its node's value, how many reads the
+    /// IR makes of it (through same-offset views), and whether it is, or is
+    /// viewed by, a graph output.
+    produced: std::collections::HashMap<usize, (usize, usize, bool)>,
+    /// Largest value the plan puts at each offset, in bytes.
+    bytes_at: std::collections::HashMap<usize, usize>,
+}
+
+impl SlotValues {
+    pub(crate) fn new(
+        produced: std::collections::HashMap<usize, (usize, usize, bool)>,
+        bytes_at: std::collections::HashMap<usize, usize>,
+    ) -> Self {
+        Self { produced, bytes_at }
+    }
+
+    /// True iff the value `producer` writes at `off` is no graph output, has
+    /// only the reads `allowed` make, and no other thunk before `until` reads
+    /// it: [`mlp_value_dead_in_range`] for one value rather than for every
+    /// value its slot ever holds, which slot reuse makes the rule.
+    fn dead(
+        &self,
+        thunks: &[Thunk],
+        producer: usize,
+        off: usize,
+        allowed: &[usize],
+        until: usize,
+    ) -> bool {
+        match self.produced.get(&producer) {
+            Some(&(o, readers, output)) if o == off => {
+                !output
+                    && readers <= allowed.len()
+                    && mlp_value_dead_in_range(
+                        thunks,
+                        producer,
+                        off,
+                        allowed,
+                        until,
+                        &UsesAtOffset::new(),
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// True iff no thunk of `range`, `skip` aside, writes into
+    /// `[off, off + bytes)`. A write's extent is the largest value at its
+    /// offset; one of unknown extent, or an opaque thunk, counts as a write.
+    fn unwritten(
+        &self,
+        thunks: &[Thunk],
+        range: std::ops::Range<usize>,
+        skip: &[usize],
+        off: usize,
+        bytes: usize,
+    ) -> bool {
+        use rlx_ir::arena_range::ByteRange;
+        let held = ByteRange::new(off, bytes);
+        range.into_iter().filter(|i| !skip.contains(i)).all(|i| {
+            mlp_io(&thunks[i]).is_some_and(|(_, writes)| {
+                writes.iter().all(|&w| {
+                    !is_weight_off(w)
+                        && self
+                            .bytes_at
+                            .get(&w)
+                            .is_some_and(|&n| !ByteRange::new(w, n).overlaps(&held))
+                })
+            })
+        })
+    }
+}
+
 /// True iff the value at `off` written by `producer` is read only by `allowed`
 /// thunks before it is redefined, scanning `producer+1..until` (layer-local
 /// when `until` is the next op outside the fused block). Opaque thunk ⇒ false.
@@ -3721,6 +3810,56 @@ fn mlp_unwritten_in_range(thunks: &[Thunk], start: usize, until: usize, off: usi
     true
 }
 
+/// The `down → add` tail of a decode MLP, when `FusedMlpDownResidual` may run
+/// it: `(add_idx, res, out, f16)`. `None` leaves the down matmul as it is — a
+/// norm sits before the residual add (Gemma), or a slot it needs is reused.
+fn mlp_down_tail(
+    thunks: &[Thunk],
+    values: &SlotValues,
+    down_mm_idx: usize,
+) -> Option<(usize, usize, usize, bool)> {
+    use rlx_ir::quant::QuantScheme;
+    let Thunk::DequantMatMulGguf {
+        x: prod,
+        dst: down,
+        k,
+        n,
+        scheme,
+        x_f16,
+        dst_f16,
+        ..
+    } = thunks[down_mm_idx]
+    else {
+        return None;
+    };
+    let q1 = matches!(scheme, QuantScheme::GgufQ1_0 | QuantScheme::GgufQ2_0);
+    if (x_f16 || dst_f16) && !q1 {
+        return None;
+    }
+    let add_idx = mlp_find_forward(
+        thunks,
+        down_mm_idx,
+        |t| matches!(t, Thunk::BinaryFull { lhs, rhs, op: BinaryOp::Add, .. } if *lhs == down || *rhs == down),
+    )?;
+    let Thunk::BinaryFull {
+        lhs, rhs, dst, dt, ..
+    } = thunks[add_idx]
+    else {
+        return None;
+    };
+    let res = if lhs == down { rhs } else { lhs };
+    let bytes = |n: u32, f16: bool| n as usize * if f16 { 2 } else { 4 };
+    let between = down_mm_idx + 1..add_idx;
+    (res != down
+        && values.dead(thunks, down_mm_idx, down, &[add_idx], add_idx)
+        // The add matched by offset still reads this down; the fused kernel
+        // reads the product at the add, whose result may take its slot.
+        && values.unwritten(thunks, between.clone(), &[], down, bytes(n, dst_f16))
+        && values.unwritten(thunks, between, &[], prod, bytes(k, x_f16))
+        && !mlp_f32_ranges_overlap(prod, k, dst, n))
+    .then_some((add_idx, res, dst, matches!(dt, HalfFlag::F16)))
+}
+
 /// True when two f32 arena slices overlap (exact offset match or partial range).
 fn mlp_f32_ranges_overlap(a_off: usize, a_elems: u32, b_off: usize, b_elems: u32) -> bool {
     // Delegates to the planner's primitive so there is ONE definition of
@@ -3754,11 +3893,7 @@ fn mlp_gate_up_row_bytes(k: u32, scheme: rlx_ir::quant::QuantScheme) -> usize {
 ///   combined(DequantMatMul) → narrow(gate) + narrow(up) → silu/gelu → mul
 /// → `FusedMlpGateUpSwiGLU` / `FusedMlpGateUpGelu`, optionally plus
 /// `FusedMlpDownResidual` when down feeds the residual add directly.
-fn fuse_decode_mlp_combined_gate_up(
-    thunks: &mut [Thunk],
-    output_offsets: &std::collections::HashSet<usize>,
-    uses_at: &UsesAtOffset,
-) {
+fn fuse_decode_mlp_combined_gate_up(thunks: &mut [Thunk], values: &SlotValues) {
     if rlx_ir::env::var("RLX_METAL_FUSE_DECODE").as_deref() == Some("0") {
         return;
     }
@@ -3889,20 +4024,20 @@ fn fuse_decode_mlp_combined_gate_up(
         // those narrows views (a contiguous split of a `[1, 1, 2n]` row), as the
         // combined output's two halves directly, with no thunk in between.
         let narrowed = (|| {
-            let gate_narrow_idx = match mlp_last_writer(thunks, act_idx, gate_src_off) {
-                Ok(Some(idx)) if as_narrow(&thunks[idx]).is_some() => idx,
+            let (gate_narrow_idx, copy_idx) = match mlp_last_writer(thunks, act_idx, gate_src_off) {
+                Ok(Some(idx)) if as_narrow(&thunks[idx]).is_some() => (idx, None),
                 Ok(Some(copy_idx)) if matches!(&thunks[copy_idx], Thunk::Copy { .. }) => {
                     let Thunk::Copy { src, .. } = &thunks[copy_idx] else {
                         return None;
                     };
                     match mlp_last_writer(thunks, copy_idx, *src) {
-                        Ok(Some(ni)) if as_narrow(&thunks[ni]).is_some() => ni,
+                        Ok(Some(ni)) if as_narrow(&thunks[ni]).is_some() => (ni, Some(copy_idx)),
                         _ => return None,
                     }
                 }
                 _ => return None,
             };
-            let (combined_off, _gate_dst, gate_start, gate_len) =
+            let (combined_off, gate_dst, gate_start, gate_len) =
                 as_narrow(&thunks[gate_narrow_idx]).unwrap();
             let up_narrow_idx = match mlp_last_writer(thunks, mul_idx, up_off) {
                 Ok(Some(idx)) if as_narrow(&thunks[idx]).is_some() => idx,
@@ -3921,7 +4056,8 @@ fn fuse_decode_mlp_combined_gate_up(
                 _ => return None,
             };
             Some((
-                Some((gate_narrow_idx, up_narrow_idx)),
+                Some((gate_narrow_idx, gate_dst, up_narrow_idx)),
+                copy_idx,
                 combined_off,
                 gate_len,
                 combined_mm_idx,
@@ -3939,9 +4075,10 @@ fn fuse_decode_mlp_combined_gate_up(
                 && dst == gate_src_off
                 && up_off == up_view
                 && mlp_unwritten_in_range(thunks, combined_mm_idx + 1, mul_idx, up_off))
-            .then_some((None, dst, half, combined_mm_idx))
+            .then_some((None, None, dst, half, combined_mm_idx))
         };
-        let Some((narrows, combined_off, n_half, combined_mm_idx)) = narrowed.or_else(viewed)
+        let Some((narrows, copy_idx, combined_off, n_half, combined_mm_idx)) =
+            narrowed.or_else(viewed)
         else {
             i += 1;
             continue;
@@ -3949,7 +4086,7 @@ fn fuse_decode_mlp_combined_gate_up(
         // Who may read the combined output: the two narrows, or — as views —
         // the activation (gate half) and the product (up half).
         let combined_readers: Vec<usize> = match narrows {
-            Some((g, u)) => vec![g, u],
+            Some((g, _, u)) => vec![g, u],
             None => vec![act_idx, mul_idx],
         };
         let (comb_x, comb_w, _comb_dst, comb_k, comb_n, comb_scheme) =
@@ -3998,69 +4135,25 @@ fn fuse_decode_mlp_combined_gate_up(
             i += 1;
             continue;
         };
-        let (down_w, down_dst, down_k, down_n, down_scheme) = match &thunks[down_mm_idx] {
+        let (down_w, down_k, down_n, down_scheme) = match &thunks[down_mm_idx] {
             Thunk::DequantMatMulGguf {
-                w_q,
-                dst,
-                k,
-                n,
-                scheme,
-                ..
-            } => (*w_q, *dst, *k, *n, *scheme),
+                w_q, k, n, scheme, ..
+            } => (*w_q, *k, *n, *scheme),
             _ => unreachable!(),
         };
 
         // Full tail: down → add (Phi/Llama). Gemma3 inserts post_ffn RMSNorm
         // between down and add — fuse gate_up only when that norm is present.
-        let down_add_tail = {
-            let add_idx = mlp_find_forward(thunks, down_mm_idx, |t| {
-                matches!(
-                    t,
-                    Thunk::BinaryFull {
-                        lhs,
-                        rhs,
-                        op: BinaryOp::Add,
-                        ..
-                    } if *lhs == down_dst || *rhs == down_dst
-                )
-            });
-            add_idx.map(|add_idx| {
-                let (res_off, out_off) = match &thunks[add_idx] {
-                    Thunk::BinaryFull { lhs, rhs, dst, .. } => {
-                        let res = if *lhs == down_dst { *rhs } else { *lhs };
-                        (res, *dst)
-                    }
-                    _ => unreachable!(),
-                };
-                (add_idx, res_off, out_off)
-            })
-        };
+        let down_add_tail = mlp_down_tail(thunks, values, down_mm_idx);
 
+        // Nothing but the block reads what it drops. As views, the halves are
+        // the combined value's own.
         let layer_until = down_mm_idx + 1;
-
-        // As views, the gate half sits at the combined output's offset, so the
-        // value the activation reads has the combined value's readers.
-        let gate_readers: Vec<usize> = match narrows {
-            Some(_) => vec![mul_idx],
-            None => combined_readers.clone(),
-        };
+        let gate_act_off = if up_off == mul_lhs { mul_rhs } else { mul_lhs };
+        let dead = |p: usize, off: usize, r: &[usize]| values.dead(thunks, p, off, r, layer_until);
         let halves_dead = match narrows {
-            Some((gate_narrow_idx, up_narrow_idx)) => {
-                mlp_value_dead_in_range(
-                    thunks,
-                    gate_narrow_idx,
-                    gate_src_off,
-                    &[act_idx],
-                    layer_until,
-                    uses_at,
-                ) && mlp_value_dead_in_range(
-                    thunks,
-                    up_narrow_idx,
-                    up_off,
-                    &[mul_idx],
-                    layer_until,
-                    uses_at,
-                )
+            Some((g, gate_dst, u)) => {
+                dead(g, gate_dst, &[copy_idx.unwrap_or(act_idx)]) && dead(u, up_off, &[mul_idx])
             }
             None => mlp_value_dead_in_range(
                 thunks,
@@ -4068,66 +4161,35 @@ fn fuse_decode_mlp_combined_gate_up(
                 up_off,
                 &[mul_idx],
                 layer_until,
-                uses_at,
+                &UsesAtOffset::new(),
             ),
         };
-        let mut dead_ok = mlp_value_dead_in_range(
-            thunks,
-            combined_mm_idx,
-            combined_off,
-            &combined_readers,
-            layer_until,
-            uses_at,
-        ) && halves_dead
-            && mlp_value_dead_in_range(
+        let dead_ok = dead(combined_mm_idx, combined_off, &combined_readers)
+            && halves_dead
+            && dead(act_idx, gate_act_off, &[mul_idx]);
+        // Later reads than the matmul's own: see `fuse_decode_mlp`.
+        let mut skip = vec![combined_mm_idx, act_idx];
+        skip.extend(copy_idx);
+        skip.extend(narrows.into_iter().flat_map(|(g, _, u)| [g, u]));
+        let f32s = |n: u32| n as usize * 4;
+        let operands_ok =
+            values.unwritten(
                 thunks,
-                act_idx,
-                gate_src_off,
-                &gate_readers,
-                layer_until,
-                uses_at,
-            );
-        if let Some((add_idx, _, _)) = down_add_tail {
-            dead_ok &= mlp_value_dead_in_range(
-                thunks,
-                down_mm_idx,
-                down_dst,
-                &[add_idx],
-                layer_until,
-                uses_at,
-            );
-        }
-        let no_output_clash = ![combined_off, gate_src_off, up_off]
-            .iter()
-            .any(|o| output_offsets.contains(o));
-        // GeGLU: offsets are reused across layers — extend liveness to the full
-        // thunk list so a later layer cannot read `prod` / `combined` / `comb_x`
-        // at the same arena slot before it is redefined.
-        let gelu_graph_ok = if use_gelu {
-            let prod_readers = [down_mm_idx];
-            mlp_value_dead_in_range(thunks, mul_idx, prod, &prod_readers, thunks.len(), uses_at)
-                && mlp_value_dead_in_range(
-                    thunks,
-                    combined_mm_idx,
-                    combined_off,
-                    &combined_readers,
-                    thunks.len(),
-                    uses_at,
-                )
-                && match mlp_last_writer(thunks, combined_mm_idx, comb_x) {
-                    Ok(Some(w)) => mlp_unwritten_in_range(thunks, w + 1, mul_idx, comb_x),
-                    _ => false,
-                }
-        } else {
-            true
-        };
-        if !dead_ok || !no_output_clash || !gelu_graph_ok {
+                combined_mm_idx + 1..mul_idx,
+                &skip,
+                comb_x,
+                f32s(comb_k),
+            ) && values.unwritten(thunks, mul_idx + 1..down_mm_idx, &[], prod, f32s(down_k));
+        if !dead_ok || !operands_ok {
             i += 1;
             continue;
         }
 
         thunks[combined_mm_idx] = Thunk::Nop;
-        if let Some((gate_narrow_idx, up_narrow_idx)) = narrows {
+        if let Some(c) = copy_idx {
+            thunks[c] = Thunk::Nop;
+        }
+        if let Some((gate_narrow_idx, _, up_narrow_idx)) = narrows {
             thunks[gate_narrow_idx] = Thunk::Nop;
             thunks[up_narrow_idx] = Thunk::Nop;
         }
@@ -4155,7 +4217,7 @@ fn fuse_decode_mlp_combined_gate_up(
                 dst_f16: false,
             }
         };
-        if let Some((add_idx, res_off, out_off)) = down_add_tail {
+        if let Some((add_idx, res_off, out_off, add_f16)) = down_add_tail {
             thunks[down_mm_idx] = Thunk::Nop;
             thunks[add_idx] = Thunk::FusedMlpDownResidual {
                 x: prod,
@@ -4166,8 +4228,8 @@ fn fuse_decode_mlp_combined_gate_up(
                 n: down_n,
                 scheme: down_scheme,
                 x_f16: false,
-                dst_f16: false,
-                res_f16: false,
+                dst_f16: add_f16,
+                res_f16: add_f16,
             };
         }
         FUSED_DECODE_MLP_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4190,6 +4252,114 @@ fn fuse_decode_mlp_combined_gate_up(
     }
 }
 
+/// [`fuse_decode_mlp_combined_gate_up`] when the IR already fused the split,
+/// SiLU and product: `both = DequantMatMul(N, W); prod = FusedSwiGLU(both)`
+/// (Phi), then `down` and, where it directly follows, the residual add.
+fn fuse_decode_swiglu_combined(thunks: &mut [Thunk], values: &SlotValues) {
+    if rlx_ir::env::var("RLX_METAL_FUSE_DECODE").as_deref() == Some("0") {
+        return;
+    }
+    use rlx_ir::quant::QuantScheme;
+    for i in 0..thunks.len() {
+        let Thunk::FusedSwiGLU {
+            src,
+            dst: prod,
+            n_half,
+            total,
+            src_dt: HalfFlag::F32,
+            dst_dt: HalfFlag::F32,
+            gate_first,
+        } = thunks[i]
+        else {
+            continue;
+        };
+        let Ok(Some(mm)) = mlp_last_writer(thunks, i, src) else {
+            continue;
+        };
+        let Thunk::DequantMatMulGguf {
+            x,
+            w_q,
+            m: 1,
+            k,
+            n,
+            scheme: scheme @ (QuantScheme::GgufQ4K | QuantScheme::GgufQ5_0),
+            x_f16: false,
+            dst_f16: false,
+            ..
+        } = thunks[mm]
+        else {
+            continue;
+        };
+        let row_bytes = mlp_gate_up_row_bytes(k, scheme);
+        if total != n_half
+            || n != 2 * n_half
+            || row_bytes == 0
+            || !k.is_multiple_of(scheme.gguf_block_size())
+            || mlp_f32_ranges_overlap(x, k, prod, n_half)
+            // Reads `x` at the product, later than the matmul did.
+            || !values.dead(thunks, mm, src, &[i], i)
+            || !values.unwritten(thunks, mm + 1..i, &[], x, k as usize * 4)
+        {
+            continue;
+        }
+        let down = mlp_find_forward(
+            thunks,
+            i,
+            |t| matches!(t, Thunk::DequantMatMulGguf { x, .. } if *x == prod),
+        )
+        .filter(|&d| values.unwritten(thunks, i + 1..d, &[], prod, n_half as usize * 4));
+        let tail = down.and_then(|d| {
+            let Thunk::DequantMatMulGguf {
+                w_q,
+                m: 1,
+                k,
+                n,
+                scheme:
+                    scheme @ (QuantScheme::GgufQ4K | QuantScheme::GgufQ5_0 | QuantScheme::GgufQ6K),
+                ..
+            } = thunks[d]
+            else {
+                return None;
+            };
+            Some((d, w_q, k, n, scheme, mlp_down_tail(thunks, values, d)?))
+        });
+        let (first, second) = (w_q, w_q + n_half as usize * row_bytes);
+        let (gate_w, up_w) = if gate_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        thunks[mm] = Thunk::Nop;
+        thunks[i] = Thunk::FusedMlpGateUpSwiGLU {
+            x,
+            gate_w,
+            up_w,
+            dst: prod,
+            k,
+            n: n_half,
+            scheme,
+            x_f16: false,
+            dst_f16: false,
+        };
+        if let Some((d, w, k, n, scheme, (add, res, dst, f16))) = tail {
+            thunks[d] = Thunk::Nop;
+            thunks[add] = Thunk::FusedMlpDownResidual {
+                x: prod,
+                w,
+                res,
+                dst,
+                k,
+                n,
+                scheme,
+                x_f16: false,
+                dst_f16: f16,
+                res_f16: f16,
+            };
+        }
+        FUSED_DECODE_MLP_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Pattern-merge the per-layer decode SwiGLU MLP into two fused GEMV dispatches.
 ///
 /// Recognizes (m == 1, gate/up Q4_K, down Q4_K or Q6_K), linked by dataflow:
@@ -4199,11 +4369,7 @@ fn fuse_decode_mlp_combined_gate_up(
 /// → `FusedMlpGateUpSwiGLU{N,Wg,Wu → prod}` + `FusedMlpDownResidual{prod,Wd,res → out}`.
 /// Six dispatches collapse to two (plus the untouched rms_norm). The leading
 /// rms_norm is NOT required by the matcher — only the matmul/elementwise core.
-fn fuse_decode_mlp(
-    thunks: &mut [Thunk],
-    output_offsets: &std::collections::HashSet<usize>,
-    uses_at: &UsesAtOffset,
-) {
+fn fuse_decode_mlp(thunks: &mut [Thunk], values: &SlotValues) {
     if rlx_ir::env::var("RLX_METAL_FUSE_DECODE").as_deref() == Some("0") {
         return;
     }
@@ -4382,7 +4548,13 @@ fn fuse_decode_mlp(
             i += 1;
             continue;
         };
-        if up_x != gate_x || up_k != gate_k || up_n != gate_n || up_scheme != gate_scheme {
+        // The fused kernel binds one weight buffer for both.
+        if up_x != gate_x
+            || up_k != gate_k
+            || up_n != gate_n
+            || up_scheme != gate_scheme
+            || is_weight_off(up_w) != is_weight_off(gate_w)
+        {
             i += 1;
             continue;
         }
@@ -4409,113 +4581,65 @@ fn fuse_decode_mlp(
             i += 1;
             continue;
         };
-        let (down_w, down_dst, down_k, down_n, down_scheme, down_x_f16, down_dst_f16) =
-            match &thunks[down_mm_idx] {
-                Thunk::DequantMatMulGguf {
-                    w_q,
-                    dst,
-                    k,
-                    n,
-                    scheme,
-                    x_f16,
-                    dst_f16,
-                    ..
-                } => (*w_q, *dst, *k, *n, *scheme, *x_f16, *dst_f16),
-                _ => unreachable!(),
-            };
+        let (down_w, down_k, down_n, down_scheme, down_x_f16) = match &thunks[down_mm_idx] {
+            Thunk::DequantMatMulGguf {
+                w_q,
+                k,
+                n,
+                scheme,
+                x_f16,
+                ..
+            } => (*w_q, *k, *n, *scheme, *x_f16),
+            _ => unreachable!(),
+        };
         if matches!(down_scheme, QuantScheme::GgufQ2_0)
             && rlx_ir::env::flag("RLX_METAL_Q2_0_FUSED_DISABLE")
         {
             i += 1;
             continue;
         }
-        if (down_x_f16 || down_dst_f16)
-            && !matches!(down_scheme, QuantScheme::GgufQ1_0 | QuantScheme::GgufQ2_0)
-        {
+        // The GeLU kernels are Q4_K / Q5_0 only.
+        if use_gelu && !matches!(gate_scheme, QuantScheme::GgufQ4K | QuantScheme::GgufQ5_0) {
+            i += 1;
+            continue;
+        }
+        // Full tail (down → add, Qwen / Llama), or the gate/up half alone.
+        let tail = mlp_down_tail(thunks, values, down_mm_idx);
+        if tail.is_none() && !matches!(gate_scheme, QuantScheme::GgufQ4K | QuantScheme::GgufQ5_0) {
             i += 1;
             continue;
         }
 
-        // add: first forward consumer of `down_dst` that is an elementwise Add.
-        let add_idx = mlp_find_forward(
-            thunks,
-            down_mm_idx,
-            |t| matches!(t, Thunk::BinaryFull { lhs, rhs, op: BinaryOp::Add, .. } if *lhs == down_dst || *rhs == down_dst),
-        );
-        let Some(add_idx) = add_idx else {
-            i += 1;
-            continue;
-        };
-        let (res_off, out_off, add_f16) = match &thunks[add_idx] {
-            Thunk::BinaryFull {
-                lhs, rhs, dst, dt, ..
-            } => {
-                let res = if *lhs == down_dst { *rhs } else { *lhs };
-                (res, *dst, matches!(dt, HalfFlag::F16))
-            }
-            _ => unreachable!(),
-        };
-
-        // Liveness within this layer (offsets are reused across layers).
+        // Each dropped intermediate, its producer and its reader, within this
+        // layer. A `Copy` before an in-place activation is the activation's.
         let layer_until = down_mm_idx + 1;
-        let dead_ok = mlp_value_dead_in_range(
-            thunks,
-            gate_mm_idx,
-            gate_mm_off,
-            &[copy_idx.unwrap_or(act_idx)],
-            layer_until,
-            uses_at,
-        ) && mlp_value_dead_in_range(
-            thunks,
-            up_mm_idx,
-            up_off,
-            &[mul_idx],
-            layer_until,
-            uses_at,
-        ) && mlp_value_dead_in_range(
-            thunks,
-            act_idx,
-            gate_act_off,
-            &[mul_idx],
-            layer_until,
-            uses_at,
-        ) && mlp_value_dead_in_range(
-            thunks,
-            down_mm_idx,
-            down_dst,
-            &[add_idx],
-            layer_until,
-            uses_at,
-        );
-        // None of the dropped intermediates may be a graph output.
-        let no_output_clash = ![gate_mm_off, up_off, gate_act_off, down_dst]
-            .iter()
-            .any(|o| output_offsets.contains(o));
-        let gelu_graph_ok = if use_gelu {
-            mlp_value_dead_in_range(
-                thunks,
-                mul_idx,
-                prod,
-                &[down_mm_idx, add_idx],
-                thunks.len(),
-                uses_at,
-            ) && match mlp_last_writer(thunks, gate_mm_idx, gate_x) {
-                Ok(Some(w)) => mlp_unwritten_in_range(thunks, w + 1, mul_idx, gate_x),
-                _ => false,
-            }
-        } else {
-            true
-        };
-        if !dead_ok || !no_output_clash || !gelu_graph_ok {
+        let gate_reader = copy_idx.unwrap_or(act_idx);
+        let dead_ok = [
+            (gate_mm_idx, gate_mm_off, gate_reader),
+            (up_mm_idx, up_off, mul_idx),
+            (act_idx, gate_act_off, mul_idx),
+        ]
+        .into_iter()
+        .all(|(p, off, reader)| values.dead(thunks, p, off, &[reader], layer_until));
+        // The fused kernel reads the shared activation at the `mul`, later than
+        // the matmuls did, by when the planner may have handed its slot on; and
+        // the down matmul, matched by offset, must still read this product.
+        let mut skip = vec![gate_mm_idx, up_mm_idx, act_idx];
+        skip.extend(copy_idx);
+        let first_mm = gate_mm_idx.min(up_mm_idx);
+        let x_bytes = gate_k as usize * if gate_x_f16 { 2 } else { 4 };
+        let prod_bytes = down_k as usize * if down_x_f16 { 2 } else { 4 };
+        let operands_ok = values.unwritten(thunks, first_mm + 1..mul_idx, &skip, gate_x, x_bytes)
+            && values.unwritten(thunks, mul_idx + 1..down_mm_idx, &[], prod, prod_bytes);
+        if !dead_ok || !operands_ok {
             i += 1;
             continue;
         }
 
-        // Commit: gate/up/silu/copy/down → Nop; mul → fused1; add → fused2.
+        // Commit: gate/up/silu/copy(/down) → Nop; mul → fused1(; add → fused2).
         thunks[gate_mm_idx] = Thunk::Nop;
         thunks[up_mm_idx] = Thunk::Nop;
         thunks[act_idx] = Thunk::Nop;
-        thunks[down_mm_idx] = Thunk::Nop;
         if let Some(c) = copy_idx {
             thunks[c] = Thunk::Nop;
         }
@@ -4542,25 +4666,33 @@ fn fuse_decode_mlp(
                 dst_f16: gate_dst_f16,
             }
         };
-        thunks[add_idx] = Thunk::FusedMlpDownResidual {
-            x: prod,
-            w: down_w,
-            res: res_off,
-            dst: out_off,
-            k: down_k,
-            n: down_n,
-            scheme: down_scheme,
-            x_f16: down_x_f16,
-            // Residual add dst drives residual-stream dtype under AMP.
-            dst_f16: add_f16,
-            res_f16: add_f16,
-        };
+        if let Some((add_idx, res_off, out_off, add_f16)) = tail {
+            thunks[down_mm_idx] = Thunk::Nop;
+            thunks[add_idx] = Thunk::FusedMlpDownResidual {
+                x: prod,
+                w: down_w,
+                res: res_off,
+                dst: out_off,
+                k: down_k,
+                n: down_n,
+                scheme: down_scheme,
+                x_f16: down_x_f16,
+                // Residual add dst drives residual-stream dtype under AMP.
+                dst_f16: add_f16,
+                res_f16: add_f16,
+            };
+        }
         FUSED_DECODE_MLP_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if verbose {
             eprintln!(
                 "[rlx-metal] fuse_decode_mlp: block fused (gate/up {gate_scheme:?} k={gate_k} n={gate_n}, \
-                 down {down_scheme:?} k={down_k} n={down_n}, act={}) — 6 dispatches → 2",
-                if use_gelu { "gelu" } else { "silu" }
+                 down {down_scheme:?} k={down_k} n={down_n}, act={}) — {}",
+                if use_gelu { "gelu" } else { "silu" },
+                if tail.is_some() {
+                    "6 dispatches → 2"
+                } else {
+                    "4 dispatches → 1 (no down + add tail)"
+                }
             );
         }
         i += 1;
@@ -6173,6 +6305,58 @@ mod fuse_narrow_cluster_tests {
     /// DIVER-1 both print nothing under the flag, which is a real measurement —
     /// neither graph asks `mlp_io` about an unmodelled variant — but it is
     /// indistinguishable from a broken probe without this.)
+    #[test]
+    fn slot_values_tell_one_slots_values_apart() {
+        let act = |src: usize, dst: usize| Thunk::ActivationOut {
+            src,
+            dst,
+            len: 64,
+            act: Activation::Silu,
+            dt: HalfFlag::F32,
+        };
+        // Value A (thunk 0) at 1024, read once; B (thunk 2) takes its slot and
+        // is read twice; C (thunk 5) there too, an output.
+        let thunks = vec![
+            act(0, 1024),
+            act(1024, 2048),
+            act(0, 1024),
+            act(1024, 2048),
+            act(1024, 4096),
+            act(0, 1024),
+        ];
+        let values = SlotValues::new(
+            [
+                (0, (1024, 1, false)),
+                (2, (1024, 2, false)),
+                (5, (1024, 1, true)),
+            ]
+            .into(),
+            [(1024, 256), (2048, 256), (4096, 256)].into(),
+        );
+        assert!(values.dead(&thunks, 0, 1024, &[1], 6));
+        assert!(!values.dead(&thunks, 2, 1024, &[3], 6), "B has two readers");
+        assert!(values.dead(&thunks, 2, 1024, &[3, 4], 6));
+        assert!(!values.dead(&thunks, 5, 1024, &[6], 6), "C is an output");
+        assert!(!values.dead(&thunks, 1, 1024, &[2], 6), "not its slot");
+
+        // Writes into part of a held range count, adjacent ones do not.
+        assert!(!values.unwritten(&thunks, 1..2, &[], 2048 + 128, 256));
+        assert!(!values.unwritten(&thunks, 1..2, &[], 2048 - 128, 256));
+        assert!(values.unwritten(&thunks, 1..2, &[], 2048 + 256, 256));
+        assert!(values.unwritten(&thunks, 1..2, &[1], 2048, 256));
+        // A write of unknown extent, and an opaque thunk, are refused.
+        assert!(!values.unwritten(&[act(0, 8192)], 0..1, &[], 0, 64));
+        let opaque = Thunk::ArgReduce {
+            src: 0,
+            dst: 4096,
+            outer: 4,
+            reduced: 8,
+            inner: 16,
+            is_max: true,
+        };
+        assert!(!values.unwritten(&[opaque], 0..1, &[], 0, 64));
+    }
+
     #[test]
     fn mlp_io_declines_an_unmodelled_variant() {
         let modelled = Thunk::Nop;

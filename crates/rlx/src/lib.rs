@@ -607,8 +607,9 @@ pub mod prelude {
     // Training-step optimizers (feature `optim`)
     #[cfg(feature = "optim")]
     pub use crate::optim::{
-        Adafactor, Adam, AdamW, KronPsgd, Lamb, Lion, Mars, Muon, NAdamW, Optimizer, QHAdamW,
-        RAdam, Sgd, Soap, Sophia, Stiefel, global_grad_clip_scale, l2_norm,
+        Adafactor, Adam, AdamW, Chain, Groups, KronPsgd, Lamb, Lion, Mars, Muon, MuonAdamW, NAdamW,
+        Optimizer, Piece, QHAdamW, RAdam, Sgd, Soap, Sophia, Stiefel, global_grad_clip_scale,
+        l2_norm,
     };
 
     // FPGA / ASIC SystemVerilog export (feature `fpga`)

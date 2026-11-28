@@ -41,6 +41,18 @@ count from `RuntimeConfig::pool_workers`. Workers spin briefly
 before parking — better tail latency than a wakeup-per-call pool
 on Apple Silicon's P/E asymmetric cores.
 
+**A second, spinning pool for small graphs (opt-in `spin-pool`).**
+Rayon's hand-off still costs several µs per split once its workers have
+parked, which is longer than a whole step in a schedule of ~5 µs ops.
+Lowering rayon's split thresholds on rlx-bispectrum's torus measured no win
+at any worker count (1–8). So `spin_pool.rs` is a separate pool, engaged once
+per run (arena ≤ 64 MiB) and spinning for its length: a split is a
+seqlock-published job (fat closure pointer + chunk count), atomic chunk
+grabs and a spin barrier, ~1 µs. It is a separate pool rather than a rayon
+setting because spinning must be bounded by a run. Kernels reach it only
+through `pool::spin_split`, which compiles to `false` without the feature.
+Trade-off: those cores are busy for the run plus a 200 µs linger.
+
 ## What doesn't work / why
 
 - **`autotune.rs` only tunes `par_threshold` and `sdpa_seq_threshold`.**

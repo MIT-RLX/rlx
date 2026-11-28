@@ -16,12 +16,30 @@ use rlx_runtime::{Device, Session};
 mod common;
 
 fn ggml(s: QuantScheme) -> rlx_gguf::GgmlType {
-    match s {
-        QuantScheme::GgufQ8_0 => rlx_gguf::GgmlType::Q8_0,
-        QuantScheme::GgufNVFP4 => rlx_gguf::GgmlType::NVFP4,
-        QuantScheme::GgufQ5K => rlx_gguf::GgmlType::Q5K,
-        other => panic!("no ggml type for {other:?}"),
-    }
+    use rlx_gguf::GgmlType as T;
+    [
+        T::Q8_0,
+        T::NVFP4,
+        T::Q2K,
+        T::Q3K,
+        T::Q4K,
+        T::Q5K,
+        T::Q6K,
+        T::Q4_0,
+        T::Q4_1,
+        T::IQ4NL,
+        T::IQ4XS,
+        T::IQ3XXS,
+        T::IQ3S,
+        T::IQ2XXS,
+        T::IQ2XS,
+        T::IQ2S,
+        T::IQ1S,
+        T::IQ1M,
+    ]
+    .into_iter()
+    .find(|&t| rlx_gguf::quant_scheme(t) == Some(s))
+    .unwrap_or_else(|| panic!("no ggml type for {s:?}"))
 }
 
 fn weights(rows: usize, k: usize) -> Vec<f32> {
@@ -61,7 +79,7 @@ fn check(dense_s: QuantScheme, bank_s: QuantScheme) {
     // The split normally waits for 512 MB of shareable weights.
     rlx_ir::env::set("RLX_METAL_WEIGHT_SPLIT_MIN", "1");
     // ≥ 256 KiB each, so both go to the weight buffer under a scope.
-    let (k, n, experts) = (1024usize, 512usize, 4usize);
+    let (k, n, experts) = (1024usize, 2048usize, 4usize);
     let dense = rlx_gguf::quantize(&weights(n, k), ggml(dense_s)).unwrap();
     let bank = rlx_gguf::quantize(&weights(experts * n, k), ggml(bank_s)).unwrap();
     let wd = rlx_gguf::dequant_typed(ggml(dense_s), &dense, n * k, "wd").unwrap();
@@ -138,4 +156,31 @@ fn nvfp4_bank_shared() {
 #[test]
 fn q5_k_bank_shared() {
     check(QuantScheme::GgufQ8_0, QuantScheme::GgufQ5K);
+}
+
+/// Every dense scheme whose kernels read `bind_gguf_weight`'s buffer, at
+/// m = 1 (its GEMV) and m = 4 (its GEMM or the generic dequant).
+#[test]
+fn every_k_quant_and_iq_dense_shared() {
+    use QuantScheme as Q;
+    for s in [
+        Q::GgufQ2K,
+        Q::GgufQ3K,
+        Q::GgufQ4K,
+        Q::GgufQ5K,
+        Q::GgufQ6K,
+        Q::GgufQ4_0,
+        Q::GgufQ4_1,
+        Q::GgufIQ4NL,
+        Q::GgufIQ4XS,
+        Q::GgufIQ3XXS,
+        Q::GgufIQ3S,
+        Q::GgufIQ2XXS,
+        Q::GgufIQ2XS,
+        Q::GgufIQ2S,
+        Q::GgufIQ1S,
+        Q::GgufIQ1M,
+    ] {
+        check(s, Q::GgufQ8_0);
+    }
 }

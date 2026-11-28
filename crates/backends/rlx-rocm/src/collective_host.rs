@@ -24,6 +24,19 @@ pub fn run_collective(
     out_len: usize,
     attrs: &[u8],
 ) {
+    #[cfg(feature = "rccl")]
+    if crate::rccl::try_collective(
+        ctx,
+        buffer.ptr,
+        name,
+        in_f32_off,
+        in_len,
+        out_f32_off,
+        out_len,
+        attrs,
+    ) {
+        return;
+    }
     let mut arena = RocmArena {
         ctx,
         buffer,

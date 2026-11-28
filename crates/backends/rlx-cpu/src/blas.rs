@@ -4863,8 +4863,19 @@ pub fn sgemm_bf16_rhs(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n
 /// inner of [`sgemm_f16_rhs`]. f16→f32 widen accumulates in f32 (exact promotion).
 #[inline]
 fn saxpy_f16(scale: f32, b: &[u16], acc: &mut [f32]) {
-    for (v, &bw) in acc.iter_mut().zip(b) {
-        *v += scale * half::f16::from_bits(bw).to_f32();
+    // A run of halves widened at once (`half`'s slice conversion: the
+    // hardware's on aarch64 / F16C), then a plain FMA the compiler
+    // vectorizes. One `to_f32` per element kept it scalar: a decode step on
+    // f16 weights ran 3.3x slower than on f32 (Qwen3-0.6B, CPU).
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+    const RUN: usize = 64;
+    let mut wide = [0f32; RUN];
+    for (acc, b) in acc.chunks_mut(RUN).zip(b.chunks(RUN)) {
+        let w = &mut wide[..b.len()];
+        b.reinterpret_cast::<half::f16>().convert_to_f32_slice(w);
+        for (v, &x) in acc.iter_mut().zip(w.iter()) {
+            *v += scale * x;
+        }
     }
 }
 
@@ -4910,6 +4921,37 @@ pub fn sgemm_f16_rhs(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n:
 #[cfg(test)]
 mod bf16_gemm_tests {
     use super::*;
+
+    /// The f16 SAXPY widens a run of halves at once: the same sums, bit for
+    /// bit, as widening one element at a time (decode-shaped and few-row).
+    #[test]
+    fn sgemm_f16_rhs_equals_per_element_widening() {
+        for &(m, k, n) in &[(1usize, 257usize, 130usize), (2, 96, 67), (3, 64, 200)] {
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0).collect();
+            let b: Vec<u16> = (0..k * n)
+                .map(|i| half::f16::from_f32(((i * 53 % 97) as f32 - 48.0) / 7.0).to_bits())
+                .collect();
+            let mut got = vec![0f32; m * n];
+            sgemm_f16_rhs(&a, &b, &mut got, m, k, n);
+            // Per element, rows accumulated in `k` order as the sweep does;
+            // one row splits `k` across threads, so compare it within float
+            // reassociation and the rest exactly.
+            for i in 0..m {
+                for j in 0..n {
+                    let mut want = 0f32;
+                    for kk in 0..k {
+                        want += a[i * k + kk] * half::f16::from_bits(b[kk * n + j]).to_f32();
+                    }
+                    let g = got[i * n + j];
+                    if m == 1 {
+                        assert!((g - want).abs() <= 1e-4 * want.abs().max(1.0), "{m}x{k}x{n} [{i},{j}]: {g} vs {want}");
+                    } else {
+                        assert_eq!(g.to_bits(), want.to_bits(), "{m}x{k}x{n} [{i},{j}]");
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn sgemm_bf16_rhs_matches_f32_rounded() {
         // B is [K, N] (standard): out[i,j] = Σ_k a[i,k]·bf16(b[k,j]).

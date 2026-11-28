@@ -468,6 +468,9 @@ impl Converter {
         for (k, v) in &self.meta {
             writer.set_meta(k.clone(), v.clone());
         }
+        // Two passes, so one tensor is in memory at a time: read each to pick
+        // its scheme and declare it, then re-read and encode it while the
+        // file is written.
         let mut input_bytes = 0usize;
         let mut output_bytes = 0usize;
         let mut schemes: Vec<(String, Scheme)> = Vec::with_capacity(names.len());
@@ -475,9 +478,9 @@ impl Converter {
             let NamedTensor {
                 name,
                 shape,
-                data,
                 native,
                 source_bytes,
+                ..
             } = self
                 .reader
                 .read_tensor(&name)
@@ -485,13 +488,21 @@ impl Converter {
             input_bytes += source_bytes;
             let scheme = self.resolve_scheme(&name, &shape, native);
             let dtype = scheme.to_ggml();
-            let bytes = rlx_gguf::quantize(&data, dtype)
-                .with_context(|| format!("quantize tensor {name} → {scheme:?}"))?;
-            output_bytes += bytes.len();
-            writer.add_tensor_bytes(name.clone(), shape, dtype, bytes)?;
+            let n: usize = shape.iter().product();
+            output_bytes += rlx_gguf::bytes_for_public(dtype, n)
+                .with_context(|| format!("tensor {name}: {n} elements at {scheme:?}"))?;
+            writer.add_tensor_later(name.clone(), shape, dtype)?;
             schemes.push((name, scheme));
         }
-        writer.write_to_path(&out_path)?;
+        writer.write_to_path_with(&out_path, |t| {
+            let data = self
+                .reader
+                .read_tensor(&t.name)
+                .with_context(|| format!("reading tensor {}", t.name))?
+                .data;
+            rlx_gguf::quantize(&data, t.dtype)
+                .with_context(|| format!("quantize tensor {} → {}", t.name, t.dtype))
+        })?;
         Ok(ConvertReport {
             tensors: schemes.len(),
             input_bytes,

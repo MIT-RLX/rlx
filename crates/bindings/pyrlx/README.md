@@ -63,6 +63,19 @@ Python bindings for RLX via [PyO3](https://pyo3.rs/) +
   `Trainer.from_package(path)` trains a function of an `.rlxp` package and
   `save_package` writes the trained weights back.
   `rlx.Optimizer("muon", lr=...)` drives `rlx-optim` over your own arrays.
+  Optimizers compose, on the host and on the device:
+
+  ```python
+  optimizer={"kind": "groups",
+             "default": {"kind": "adamw", "lr": 3e-4},
+             "groups": [{"names": "wte*", "optimizer": {"kind": "lion", "lr": 1e-4}},
+                        {"ndim": 2, "optimizer": {"kind": "chain", "lr": 0.02, "pieces": [
+                            {"piece": "clip_norm", "max": 1.0}, "muon",
+                            {"piece": "trust_cap", "rho": 0.05}]}}]}
+  ```
+
+  (Lion is host-only; on the device use `adam`, `adamw`, `muon`, `muon_adamw`
+  or `chain`, whose pieces may keep two state buffers a param.)
 - **Text** *(feature `text`, default)* — `load_tokenizer` (streaming
   `decode_incremental`), `Sampler` (carried RNG + repetition history),
   `sample_next`, `argmax`, `render_chat` (GGUF / HF config / `.jinja` / inline).

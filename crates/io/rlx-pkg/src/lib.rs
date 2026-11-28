@@ -27,13 +27,20 @@
 //! - `parallel` (default) — warm blocks decoded on rayon
 //! - `zstd-native` — libzstd's algorithm (zstd-pure-rs, Rust) for the warm/cold codec (native)
 //! - `encrypt` — [`seal_bytes`] / [`unseal_bytes`] (`RLXSEAL1`)
-//! - `remote` — [`RemoteFlat`] HTTP Range reader
+//! - `remote` — [`RemoteFlat`] HTTP Range reader; `http(s)://` section parts
+//! - `sign` — ed25519-signed releases ([`create_release`], [`verify_release`])
+//! - `keygen` — signing keys from the OS's randomness (native targets)
+//!
+//! Sections ([`sections`]): typed arrays, tables, state, indexes and
+//! external parts appended to a flat package after it is written —
+//! [`append_sections`], [`compact_sections`], [`Package::sections`].
 
 #[cfg(feature = "write")]
 mod auto_tier;
 #[cfg(feature = "write")]
 pub mod build;
 mod flat;
+pub mod format;
 #[cfg(feature = "write")]
 mod from_bake;
 #[cfg(feature = "convert")]
@@ -49,7 +56,9 @@ mod from_pt;
 mod manifest;
 mod package;
 mod placement;
+pub mod releases;
 mod seals;
+pub mod sections;
 mod store_zip;
 mod tier;
 mod verify;
@@ -66,6 +75,7 @@ pub use flat::{
     FLAG_BINCODE_TOC, FLAG_HYBRID, FLAT_CONTAINER_VERSION, FLAT_MAGIC, FlatHeader, FlatToc,
     is_flat_magic,
 };
+pub use format::{FORMAT_REVISION, FormatInfo, WrittenBy};
 #[cfg(feature = "write")]
 pub use from_bake::{BakeWeight, package_from_bake};
 #[cfg(feature = "convert")]
@@ -84,7 +94,20 @@ pub use manifest::{
 };
 pub use package::{Bytes, MaterializeMode, MemberSource, Package, dtype_for_weight_scheme};
 pub use placement::{ExpertPlacement, Placement, TensorShard};
+#[cfg(feature = "write")]
+pub use releases::create_release;
+pub use releases::{Release, ReleaseContents, ReleaseSignature, semver_cmp, verify_release};
 pub use seals::{SEAL_MAGIC, is_sealed, seal_bytes, unseal_bytes};
+pub use sections::{
+    Access, Column, FLAG_SECTIONS, Section, SectionCodec, SectionFile, SectionInfo, SectionKind,
+    Sections, Table, TextColumn, section_target,
+};
+#[cfg(feature = "write")]
+pub use sections::{
+    AppendReport, CompactReport, ExternalPart, SectionWrite, TableWrite, append_sections,
+    compact_sections, rollback_sections, tag_sections, untag_sections,
+};
+pub use sections::{Generation, Parent, Tag, is_reserved};
 pub use tier::{
     Codec, DEFAULT_WARM_BLOCK, StorageTier, checksum_hex, decode_zstd_block_at, decode_zstd_blocks,
     decode_zstd_blocks_parallel, encode_zstd_blocks,

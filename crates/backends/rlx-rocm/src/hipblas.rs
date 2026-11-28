@@ -236,9 +236,10 @@ impl HipblasRuntime {
     }
 }
 
-/// True when batched LU symbols are present on the loaded hipBLAS.
+/// True when batched LU symbols are present on the loaded hipBLAS, and the
+/// rocSOLVER under it has kernels for this GPU.
 pub fn batched_lu_available(rt: &HipblasRuntime) -> bool {
-    rt.sgetrf_batched.is_some() && rt.sgetrs_batched.is_some()
+    rt.sgetrf_batched.is_some() && rt.sgetrs_batched.is_some() && crate::rocsolver::runs_here()
 }
 
 /// hipBLAS handle bound to a stream. Mirrors `cudarc::cublas::CudaBlas`
@@ -280,9 +281,8 @@ impl HipblasContext {
         }
     }
 
-    /// Re-bind the handle to a different stream. Used when
-    /// MultiStream(n) dispatches a step on a non-default pool stream
-    /// and needs the hipBLAS internal kernel launches to follow.
+    /// Re-bind the handle to a different stream, for the hipBLAS
+    /// internal kernel launches to follow a step's own.
     ///
     /// # Safety
     ///

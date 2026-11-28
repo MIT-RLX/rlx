@@ -119,6 +119,7 @@ sub-ms timing in the user-facing layer.
 | `blas-mkl`          | Intel MKL                            |
 | `blas-openblas`     | OpenBLAS                             |
 | `cpu-wave-exec`     | `rlx-cpu`'s inter-thunk parallelism  |
+| `cpu-spin-pool`     | `rlx-cpu`'s spinning workers for small graphs (sub-µs splits; cores busy while a run lasts) |
 | `assoc-scan`        | log-depth affine `Scan` rewrite      |
 | `mmap-kv`           | file-backed quantized KV (memmap2)   |
 

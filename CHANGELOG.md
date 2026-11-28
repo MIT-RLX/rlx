@@ -25,6 +25,57 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **rlx-cpu `spin-pool` feature** (rlx-runtime `cpu-spin-pool`, opt-in): a
+  worker pool for small graphs (arena ≤ 64 MiB) that a run wakes once; its
+  workers spin on a job slot for the run (and `RLX_CPU_SPIN_LINGER_US`,
+  default 200 µs, after it), so a split step costs ~1 µs instead of rayon's
+  ~7 µs park/wake on an i9-12900H. The f32 FFT, fused gathers and the 2-D,
+  narrow, batched and permuting transposes split over it from 4096
+  elements. rlx-bispectrum CPU medians: torus 0.14 → 0.10 ms, DnonDn
+  0.033 → 0.016, OctaonOcta 0.035 → 0.014. `RLX_CPU_SPIN_POOL=0` turns it
+  off at run time; `RLX_CPU_SPIN_WORKERS` sets the thread count.
+
+- Vulkan, wgpu: leading-axis Gathers fused with the binary (or three-factor
+  product, or half-sum) that reads them, a term bucket's batched MatMul, and
+  axis-0 Concat tables, into one dispatch (`rlx_opt::gather_fold`, shared with
+  CUDA; planner option `fold_gathers`). Bispectrum SO3 on Vulkan 0.56 → 0.27
+  ms (42 → 13 dispatches); test `gpu_gather_folds` on every GPU backend.
+- Vulkan: FFTs read and write through the Transposes around them, and a
+  scalar factor before them folds into the output scale (`rlx_opt::fft_fold`,
+  shared with CUDA; planner option `fold_ffts`); fused gathers write through
+  a following Transpose; nodes left without a reader by a fold are skipped
+  (`gather_fold::fold_skips`, also on wgpu). Bispectrum torus 14 → 5
+  dispatches; SO3 0.27 → 0.19 ms.
+- wgpu: FFTs read and write through the Transposes around them
+  (`fft_mapped`), fused gathers write through a following Transpose; Vulkan
+  and wgpu read a gather table through a 2-D `[1, 0]` Transpose
+  (`GatherFolds::read_through`; CUDA's GEMM writes it transposed instead).
+  Bispectrum on wgpu: torus 11 → 5 steps, 0.111 → 0.091 ms; C₁₂₈, D₃₂, disk,
+  octa one GEMM plus fused gathers.
+- CPU: the same gather folds as one `GatherFused` thunk (blocks of rows kept
+  in L1, large steps split over the rayon pool; not Concat tables or
+  write-through, which measured slower there). `MemoryPlanOptions::fold_gathers`
+  is now on by default. Bispectrum SO3 median 1.92 → 0.98 ms (one core:
+  2.19 → 1.59). `RLX_CPU_NO_GATHER_FOLD=1` runs the gathers unfused.
+
+- `rlx-circuit`: exact `+`, `-`, `*` on integers of up to 6 digits as graph
+  nodes beside a language model, and (feature `package`) inside an `.rlxp`
+  package. Opt-in; weights untouched. Qwen3-0.6B on stated equations: 123/400
+  → 400/400; GSM8K unchanged. `Spec::closing` and `Spec::whole` keep digits off a
+  complete answer.
+- `rlx-optim` composition: `Groups` (a different optimizer per model part, by
+  name and shape) and `Chain` of `Piece`s (clip, momentum, EMA, Adam,
+  orthogonalize, sign, decay, scale, trust cap), both with exact resume.
+- `rlx-runtime`: `FusedRule::Chain(ChainSpec)` runs such a chain inside the
+  training graph, one for every param or one each (`ResidentTrainer::with_rules`).
+  A chain may keep two state buffers a param.
+- Bindings: optimizer configs `{"kind": "chain", "pieces": […]}` and
+  `{"kind": "groups", "groups": […], "default": …}`, on the host and the
+  resident path, in every binding that takes an optimizer config. Checkpoints
+  record how such an optimizer was built and refuse a differently built one.
+- `MuonAdamW::with_route` (keep chosen matrices, e.g. embeddings, on AdamW) and
+  `with_muon_scale`; `MuonAdamW` is exported by `rlx-tensor` and the `rlx`
+  prelude.
 - `rlx-tensor` MoE ops (`moe.rs`): `top_k`, `gather_elements`,
   `grouped_matmul`, `dequant_matmul`, `dequant_grouped_matmul`,
   `dequant_grouped_matmul_mlx` on `Tensor`, for graphs written with `rlx!`.
@@ -109,6 +160,53 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   `rlx-ir/tests/rlxmodel_every_op.rs::opset_1_legacy_convs_are_migrated`.
 
 ### Fixed
+
+- Vulkan, wgpu: an exclusive `CumMax` started from `-f32::MAX`, not `-inf` as
+  the CPU and CUDA do, so its first element differed.
+- wgpu on a discrete Vulkan / DX12 GPU: every f32 graph kept the f16 shadow
+  arena that only the opt-in CoopF16Vk matmul reads, so each input was
+  converted to f16 and uploaded twice (bispectrum SO3: 0.56 → 0.26 ms).
+- CUDA: a replay of a captured graph (`RLX_CUDA_EXEC_MODE=graph`
+  `RLX_CUDA_WHOLE_GRAPH_CAPTURE=1`) returned the previous run's outputs: it
+  read the page-locked staging before the asynchronous device→host copy
+  finished (test `replay_output_readback`). Captured timings measured before
+  this fix left that copy out. Inputs over 16 KiB now upload from the
+  caller's slice and smaller ones through cacheable pinned memory; the
+  write-combined staging took ~57 µs in `cuMemcpyHtoDAsync` for an 8 KB input.
+- `rlx-compile` (number formats): a fused `Op::Attention`'s mask / additive
+  bias (operands 3+) now stays in f32 like a softmax's inputs. An in-graph bias
+  (relative-position scores plus a `-1e9` key mask) was block-scaled to 8 bits
+  and its real entries flushed to zero: DeBERTa-v2 under `f8` gave cosine ≈ 0
+  against f32, now 0.97. Q, K and V are still rounded
+  (`emulate_format::softmax_feeds`, test
+  `attention_bias_stays_f32_but_qkv_round`).
+- CUDA: a multi-stream run gives the shared cuBLAS / cuDNN handles back to the
+  default stream.
+- ROCm: `ExecMode::MultiStream` (`RLX_ROCM_EXEC=msN`, opt-in) gave wrong results:
+  it ignored overwrites, reused slots and all but a tensor's last writer, and left
+  the shared hipBLAS handle on a stream it then destroyed. Steps are now ordered by
+  the bytes they touch. Slower than before on some graphs.
+- CUDA, ROCm: the half-precision GEMM over F16 / BF16 weights covered only the
+  first batch; with a weight per batch the others came out zero. Those go to the
+  f32 GEMM.
+- ROCm: setting an F16 / BF16 weight dropped the bits of those set before it. Where
+  hipBLAS declines that GEMM (3.1 on a Radeon 780M does) the f32 weights were used,
+  and still are; the half copy is no longer kept there.
+- ROCm: a cloned executable had no parameters, row feeds or f16-convolution
+  setting, and an empty resident cache: it computed on zeros, silently. CUDA,
+  Metal and wgpu: a clone lost a resident cache; on wgpu its row feeds too.
+- CUDA, ROCm: the static weight-pack skip marked steps by position and then
+  merged `Binary`+`Unary` pairs, which moves the steps after a pair: from the
+  second run on, the wrong steps were skipped, silently. The marks now follow.
+- CUDA, ROCm: a static weight pack could take bytes of a buffer that dies before
+  the pack is built, and the next run wrote that buffer over it. Packs now have
+  slots of their own.
+- ROCm: reading back a resident cache after `feed_kv_row` gave an empty vector,
+  so a rewind, growth, snapshot or batch continued from zeros. It reads the
+  device.
+- ROCm: dense solves and eigendecompositions crashed (SIGSEGV) where rocSOLVER
+  loads but holds no kernels for the GPU, as Ubuntu's does on gfx1103. They run
+  on the host there, with one message.
 
 - `with_param_sharing_scope` is serialized process-wide: two models compiled
   on different threads could map each other's weights, silently.
@@ -245,6 +343,81 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- Vulkan: a reduction over a long range with few outputs runs one workgroup
+  per output (`reduce_tree.comp`) instead of one thread: `[66848, 16]`
+  summed over axis 0, 18.7 → 0.68 ms (now the input upload); test
+  `long_reduce_parity` on every GPU backend. Softmax over long rows likewise
+  (`softmax_tree.comp`): `[16, 65536]` 31.8 → 1.6 ms, `[64, 8192]` 5.1 → 0.48 ms.
+  Plain last-axis LayerNorm / RmsNorm with rows of 128+ take the fused
+  residual norm's workgroup-per-row kernel (no residual): one 4096-wide row
+  2.46 → 0.046 ms, `[64, 4096]` 3.81 → 0.34 ms. CumSum / CumProd / CumMax
+  over rows of 512+ likewise (`cumscan_row.comp`): one 80 000-wide row
+  11.2 → 1.5 ms, `[16, 16384]` 3.1 → 0.76 ms.
+- Vulkan: softmax cross-entropy (soft targets and integer labels) and its
+  backward over rows of 512+ run a workgroup per row (`sce_row.comp`,
+  `sce_backward_row.comp`): `[64, 32000]` 13.7 → 1.3 ms forward, 20.7 →
+  1.5 ms backward.
+- Vulkan: LayerNorm backward w.r.t. the input over rows of 128+ likewise
+  (`layer_norm_backward_input_row.comp`): one 4096-wide row 2.97 → 0.062 ms,
+  `[2048, 768]` 8.9 → 2.8 ms.
+- Vulkan, CUDA: cumsum backward (a suffix sum) over rows of 512+ runs the
+  row scan from the end (`cumscan_row`'s `reverse`): one 80 000-wide row
+  13.5 → 1.7 ms on Vulkan, 3.0 → 1.05 ms on CUDA.
+- Vulkan: GroupNorm backward w.r.t. the input runs a workgroup per
+  (batch, group) (`group_norm_backward_input_row.comp`), one invocation having
+  walked the whole group four times: `[8, 256, 64, 64]` / 32 groups 49.9 →
+  22.5 ms, level with CUDA (both now the copies).
+- CUDA: `Op::WelchPeaks` runs a block per row (`welch_peaks_row`): the PSD
+  in shared memory, each peak a block-wide argmax. One thread per row, its
+  PSD in local memory, took 10.4 ms for 64 rows of 1022-point spectra × 8
+  segments; now 0.46 ms, the same peaks.
+- CUDA, wgpu: `Op::Sample` runs a block per row (`sample_row`). The thread-per-row
+  kernel rescanned the row once per kept token: top-k 50 over a 152k
+  vocabulary 201 → 2.3 ms, top-p 0.9 (thousands kept) minutes → 3.7 ms. The
+  kept set comes from a binary search over the probability bits, ties by
+  index as before; same tokens as the old kernel (test `gpu_sample_row`;
+  `RLX_CUDA_SAMPLE_SERIAL=1` / `RLX_WGPU_SAMPLE_SERIAL=1` run the old one).
+  wgpu: top-k 50 over 152k, 302 → 3.2 ms.
+- CUDA (and the ROCm source it shares): the same row-parallel scan,
+  `cumscan_row` in `cum_scan.cu`, in double as `cumsum` was: one 80 000-wide
+  row 8.6 → 1.05 ms, `[16, 16384]` 2.56 → 0.48 ms.
+- `rlx-bispectrum`: SO3's second spherical-harmonic stage is one Transpose
+  and a batched product against pre-transposed matrices (was a Transpose on
+  either side): 11 kernels on CUDA and Vulkan.
+
+- `rlx-cpu` (x86 AVX2, wasm/riscv mirror, scalar): `exp` returns exactly 0
+  below its −87.3 clamp instead of ≈1.2e-38. Softmax over masked scores used to
+  normalize that into subnormal probabilities, and P·V on subnormals runs in
+  x86 microcode. The attention ops of a 64-row bucket with 48 masked keys:
+  25 ms → under 1.3 ms in total. A 16-token DeBERTa-v2 forward on x86:
+  20.9 → 8.9 ms (31M), 59.8 → 18.3 ms (61M). Results move by ≤ 1.2e-38
+  absolute; NEON unchanged (Apple / Neoverse cores take subnormals at full
+  speed). Test `masked_softmax_rows_have_no_subnormals`.
+- `rlx-cuda`: the Tensor-Core attention kernels are rewritten in the
+  FlashAttention-2 layout: `mma.sync` (m16n8k16 as two m16n8k8, so the
+  portable sm_75 target still builds), with scores, the output accumulator
+  and the row max / sum in registers instead of shared memory, and P reused
+  as the P·V operand without a round trip. They take every mask kind the
+  scalar kernel does (binary key mask, sliding window, additive bias), where
+  they took only none or causal, and skip key tiles a causal or sliding
+  window hides from the whole block (about 2× on causal prefill). New split
+  variants (`attention_mma_precise`, `_d128`; `RLX_CUDA_ATTENTION=precise`)
+  carry each operand as f16 hi + f16 lo (`lo = (x − hi)·2¹¹`) and form
+  `hi·hi + (hi·lo + lo·hi)/2¹¹`, which keeps the f32 scalar kernel's
+  accuracy (synthetic: ≤ 1.1e-5 vs a host f64 reference, the scalar kernel
+  ≤ 7.6e-6; f16 operands ≤ 9.2e-4). `auto` now runs prefill of ≥ 32 queries
+  that it used to send to the f32 scalar kernel on the split kernel instead
+  (unless a tuned dispatch entry pins scalar / row). Above
+  `batch·heads·queries` = 12288 it keeps the f16 kernel, as before. Causal
+  attention at 8 heads × 2048 tokens: f32 scalar 7.2 ms, split 0.80 ms, f16
+  0.32 ms at head_dim 64; 10.7 / 1.92 / 1.24 ms at 128. A DeBERTa-v2 layer
+  with a `[1, 6, 2048, 2048]` bias: 6.2 ms → 1.0 ms. Tests
+  `attention_wmma_masks` (every mask kind at head dims 40 / 64 / 80 / 128,
+  plus 80 queries over 300 keys for the position offset and the tile skips;
+  each kernel against a host f64 reference).
+- ROCm: a half-precision GEMM type that hipBLAS refuses is asked for once, when a
+  weight is set, not at every matmul, and the half copy (2 B a value) is not made. Radeon 780M, 24 f16 matmuls: 0.96 → 0.90 ms (8×256), 5.13 → 5.05 ms
+  (64×1024).
 - Metal, Inkling-2-Mini `UD-Q4_K_M` (16.6 GB, 128-expert MoE) decode:
   ~3 s → 0.11 s per token on an M-series Mac — weights shared by the prefill
   and decode executables (footprint 45 → 26 GB, second executable built in

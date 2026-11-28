@@ -889,6 +889,9 @@ pub enum Thunk {
         act: Activation,
     },
     /// Gather axis=0: table\[idx\] → out
+    /// Leading-axis Gathers fused with what reads them
+    /// (`rlx_opt::gather_fold`; [`crate::thunk::FusedGather`]).
+    GatherFused(std::sync::Arc<crate::thunk::FusedGather>),
     Gather {
         table: usize,
         table_len: u32,

@@ -6038,6 +6038,31 @@ public final class RLX {
             }
         }
 
+        /** The optional parameters of solve, at their defaults. */
+        public static final class SolveOpts {
+            public Map<String, ?> options = null;
+            public SolveOpts options(Map<String, ?> v) { this.options = v; return this; }
+        }
+
+        /**
+         * The answer to JSON `params` (any JSON), for a package whose program
+         * answers `solve`.
+         */
+        public Object solve(Object params) { return solve(params, (SolveOpts) null); }
+
+        /**
+         * The answer to JSON `params` (any JSON), for a package whose program
+         * answers `solve`.
+         */
+        public Object solve(Object params, SolveOpts opts) {
+            if (opts == null) opts = new SolveOpts();
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment o0 = a.allocate(8);
+                Support.check((int) Support.call("rlx_model_solve", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS), h, Support.json(a, params), Support.json(a, opts.options), o0));
+                return Support.parse(Support.takeString(o0));
+            }
+        }
+
     }
 
 }

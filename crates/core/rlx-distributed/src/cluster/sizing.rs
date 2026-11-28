@@ -84,6 +84,25 @@ pub fn presets() -> Vec<NodeSpec> {
         gpu_tflops: gpu,
         reserve_gb: (ram * 0.1).clamp(4.0, 32.0),
     };
+    let dc = |name: &str, ram: f64, gpus: usize, hbm_gb: f64, hbm_bw: f64, fp32: f64| {
+        let g = gpus as f64;
+        NodeSpec {
+            pcie_gbs: g * 55.0,
+            ..n(
+                name,
+                ram,
+                1000.0,
+                g * hbm_gb,
+                g * hbm_bw,
+                false,
+                30000.0,
+                25.0,
+                g * 400.0,
+                6.0,
+                g * fp32,
+            )
+        }
+    };
     vec![
         n(
             "mac-mini-m4pro-64",
@@ -163,19 +182,23 @@ pub fn presets() -> Vec<NodeSpec> {
             2.0,
             23.0,
         ),
-        n(
-            "server-8xh100-2tb",
-            2048.0,
-            600.0,
-            640.0,
-            26800.0,
-            false,
-            30000.0,
-            25.0,
-            400.0,
-            6.0,
-            536.0,
-        ),
+        // Data-centre GPU nodes: per-GPU HBM size and bandwidth and FP32 vector
+        // rate times the GPU count, 8×400 Gb/s of scale-out network, PCIe Gen5
+        // host links (~55 GB/s per GPU), 30 TB of NVMe.
+        dc("server-8xa100-80g-2tb", 2048.0, 8, 80.0, 2039.0, 19.5),
+        dc("server-8xh100-2tb", 2048.0, 8, 80.0, 3350.0, 67.0),
+        dc("server-8xh200-2tb", 2048.0, 8, 141.0, 4800.0, 67.0),
+        dc("server-8xb200-2tb", 2048.0, 8, 180.0, 8000.0, 75.0),
+        dc("server-8xb300-4tb", 4096.0, 8, 288.0, 8000.0, 75.0),
+        dc("server-8xmi300x-2tb", 2048.0, 8, 192.0, 5300.0, 81.7),
+        dc("server-8xmi325x-2tb", 2048.0, 8, 256.0, 6000.0, 81.7),
+        dc("server-8xmi355x-3tb", 3072.0, 8, 288.0, 8000.0, 157.3),
+        dc("server-4xl40s-512", 512.0, 4, 48.0, 864.0, 91.6),
+        // One NVLink domain of 72 GPUs (36 Grace CPUs, 17 TB of LPDDR5X).
+        NodeSpec {
+            pcie_gbs: 72.0 * 450.0, // NVLink-C2C, Grace ↔ Blackwell
+            ..dc("rack-gb200-nvl72", 17280.0, 72, 186.0, 8000.0, 80.0)
+        },
         n(
             "cpu-epyc-768",
             768.0,

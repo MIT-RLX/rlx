@@ -76,13 +76,17 @@ pub mod rnn_gpu;
 pub mod mamba2_host {
     pub use super::host_ops::run_mamba2;
 }
+pub mod fp8_native;
 pub mod mamba2_gpu;
 pub mod miopen;
 mod numa_guard;
+#[cfg(feature = "rccl")]
+pub mod rccl;
 pub mod ms_deform_attn_host {
     pub use super::host_ops::run_ms_deform_attn;
 }
 pub mod rng_host;
+mod rocsolver;
 pub mod roctx;
 pub mod rsmi;
 pub mod scan_host;

@@ -334,3 +334,184 @@ fn a_package_with_token_inputs_trains() {
     eprintln!("token model: loss {first} -> {trained}");
     assert!(trained < 0.1 * first, "{first} -> {trained}");
 }
+
+/// The loss's `weight` scales it (negative too), and `distill` against
+/// one-hot targets is the hard cross-entropy, by hand; the teacher read
+/// through `open_function` gives the function's own logits.
+#[test]
+fn weighted_and_distilled_losses_are_the_cross_entropy_they_say() {
+    use rlx_runtime::model::trainer::open_function;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("mlp.rlxp");
+    rlxp::save_package(
+        &base,
+        &mlp(),
+        &[
+            Tensor::f32("w1", vec![D, H], &rand(D * H, 5)),
+            Tensor::f32("b1", vec![1, H], &rand(H, 7)),
+            Tensor::f32("w2", vec![H, C], &rand(H * C, 9)),
+        ],
+        &json!({"name": "mlp"}),
+    )
+    .unwrap();
+    let path = base.to_str().unwrap();
+    let (x, labels) = batch();
+    let mut f = open_function(path, "forward", &json!({}), rlx_runtime::Device::Cpu).unwrap();
+    let logits = f
+        .run(&[Tensor::f32("x", vec![B, D], &x)])
+        .unwrap()
+        .remove(0);
+    let want = cross_entropy(&logits, &labels);
+    let open = |loss| {
+        open_trainer(
+            path,
+            &json!({"function": "forward", "loss": loss, "train": "all"}),
+        )
+        .unwrap()
+    };
+    let mut ce = open(
+        json!({"cross_entropy": {"logits": "logits", "labels": "labels",
+                                                "weight": "w"}}),
+    );
+    for w in [1.0f32, -2.5] {
+        let got = ce
+            .loss(&[
+                Tensor::f32("x", vec![B, D], &x),
+                Tensor::f32("labels", vec![B], &labels),
+                Tensor::f32("w", vec![1], &[w]),
+            ])
+            .unwrap();
+        assert!(
+            (got - w * want).abs() < 1e-5,
+            "weight {w}: {got} vs {}",
+            w * want
+        );
+    }
+    let mut onehot = vec![0f32; B * C];
+    for (r, &l) in labels.iter().enumerate() {
+        onehot[r * C + l as usize] = 1.0;
+    }
+    let mut kd = open(json!({"distill": {"logits": "logits", "targets": "t"}}));
+    let got = kd
+        .loss(&[
+            Tensor::f32("x", vec![B, D], &x),
+            Tensor::f32("t", vec![B, C], &onehot),
+        ])
+        .unwrap();
+    assert!((got - want).abs() < 1e-5, "distill {got} vs {want}");
+    // Blended with the labels: still the same, the targets being the labels.
+    let mut both = open(json!({"distill": {"logits": "logits", "targets": "t",
+                                           "labels": "labels", "alpha": 0.3}}));
+    let got = both
+        .loss(&[
+            Tensor::f32("x", vec![B, D], &x),
+            Tensor::f32("t", vec![B, C], &onehot),
+            Tensor::f32("labels", vec![B], &labels),
+        ])
+        .unwrap();
+    assert!((got - want).abs() < 1e-5, "blend {got} vs {want}");
+}
+
+/// QAT: a weight on a 4-bit grid trains through its snap. Untrained, the
+/// loss is the plain model's (the weight is on its grid); trained, it is
+/// the plain model's with `snap(W + s·B·A)` — what recoding the merged
+/// weight onto the grid stores.
+#[test]
+fn qat_trains_the_weight_as_it_will_be_stored() {
+    use rlx_runtime::model::trainer::{open_function, open_trainer_with};
+    let dir = tempfile::tempdir().unwrap();
+    // w2 on a grid: per element σ, o, a code in 0..15.
+    let sigma: Vec<f32> = (0..H * C).map(|i| 0.02 + 0.01 * (i % 3) as f32).collect();
+    let off: Vec<f32> = (0..H * C).map(|i| -0.1 - 0.02 * (i % 5) as f32).collect();
+    let codes: Vec<f32> = rand(H * C, 13)
+        .iter()
+        .map(|v| ((v + 0.5) * 15.0).round())
+        .collect();
+    let w2: Vec<f32> = (0..H * C).map(|i| codes[i] * sigma[i] + off[i]).collect();
+    let save = |path: &std::path::Path, w2: &[f32]| {
+        rlxp::save_package(
+            path,
+            &mlp(),
+            &[
+                Tensor::f32("w1", vec![D, H], &rand(D * H, 5)),
+                Tensor::f32("b1", vec![1, H], &rand(H, 7)),
+                Tensor::f32("w2", vec![H, C], w2),
+            ],
+            &json!({"name": "mlp"}),
+        )
+        .unwrap();
+    };
+    let base = dir.path().join("mlp.rlxp");
+    save(&base, &w2);
+    let (x, labels) = batch();
+    let feed = || {
+        vec![
+            Tensor::f32("x", vec![B, D], &x),
+            Tensor::f32("labels", vec![B], &labels),
+        ]
+    };
+    let loss_of = |path: &std::path::Path| {
+        let mut f = open_function(
+            path.to_str().unwrap(),
+            "forward",
+            &json!({}),
+            rlx_runtime::Device::Cpu,
+        )
+        .unwrap();
+        let logits = f.run(&feed()[..1]).unwrap().remove(0);
+        cross_entropy(&logits, &labels)
+    };
+    let extra = [
+        ("qat.w2.scale".to_string(), sigma.clone()),
+        ("qat.w2.offset".to_string(), off.clone()),
+    ]
+    .into_iter()
+    .collect();
+    let mut t = open_trainer_with(
+        base.to_str().unwrap(),
+        &json!({"function": "forward",
+                "loss": {"cross_entropy": {"logits": "logits", "labels": "labels"}},
+                "train": {"lora": {"targets": ["w2"], "rank": 2, "alpha": 2}},
+                "qat": {"params": {"w2": {"lo": 0, "hi": 15}}},
+                "optimizer": {"lr": 0.05}}),
+        &extra,
+    )
+    .unwrap();
+    let start = t.loss(&feed()).unwrap();
+    assert!(
+        (start - loss_of(&base)).abs() < 1e-5,
+        "{start} vs {}",
+        loss_of(&base)
+    );
+    for _ in 0..30 {
+        t.step(&feed()).unwrap();
+    }
+    let trained = t.loss(&feed()).unwrap();
+    assert!(
+        trained < start - 1e-3,
+        "QAT did not train: {start} -> {trained}"
+    );
+    // The merged weight, snapped on the host.
+    let up = t.lora_updates().unwrap().remove(0);
+    let (rows, r) = (up.b.len() / up.rank, up.rank);
+    let cols = up.a.len() / r;
+    assert_eq!(rows * cols, H * C);
+    let snapped: Vec<f32> = (0..H * C)
+        .map(|i| {
+            let (row, col) = (i / cols, i % cols);
+            let d: f32 = (0..r)
+                .map(|k| up.b[row * r + k] * up.a[k * cols + col])
+                .sum();
+            let v = w2[i] + up.scale * d;
+            let q = ((v - off[i]) / sigma[i]).round().clamp(0.0, 15.0);
+            q * sigma[i] + off[i]
+        })
+        .collect();
+    let stored = dir.path().join("stored.rlxp");
+    save(&stored, &snapped);
+    let deployed = loss_of(&stored);
+    assert!(
+        (trained - deployed).abs() < 1e-4,
+        "trained {trained} vs stored {deployed}"
+    );
+}

@@ -10,7 +10,8 @@
 //!   kind: "program",
 //!   module: "sidecar:program.wasm",
 //!   tasks: ["synthesize"],          // what it answers: run, transcribe,
-//!                                   // synthesize, embed, generate, chat, score
+//!                                   // synthesize, embed, generate, chat,
+//!                                   // score, solve
 //!   task: "text-to-speech",         // what the model is
 //!   config: {…},                    // the program's `init`
 //! }}
@@ -649,6 +650,17 @@ impl Model for ProgramModel {
             .filter_map(Value::as_f64)
             .map(|v| v as f32)
             .collect())
+    }
+
+    fn solve(&mut self, params: &Value, options: &Value) -> Result<Value> {
+        let m = self.call(
+            "solve",
+            &Message::body(json!({"params": params, "options": options})),
+        )?;
+        m.body
+            .get("answer")
+            .cloned()
+            .context("the program's answer has no `answer`")
     }
 }
 

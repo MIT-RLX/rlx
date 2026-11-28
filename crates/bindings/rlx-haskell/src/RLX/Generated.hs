@@ -368,6 +368,10 @@ module RLX.Generated
   , defModelEmbed
   , modelEmbed
   , modelEmbedWith
+  , ModelSolveOpts (..)
+  , defModelSolve
+  , modelSolve
+  , modelSolveWith
   , InputOpts (..)
   , defInput
   , input
@@ -1069,6 +1073,7 @@ foreign import ccall safe "rlx_model_chat" c_rlx_model_chat :: Ptr () -> Ptr () 
 foreign import ccall safe "rlx_model_transcribe" c_rlx_model_transcribe :: Ptr () -> Ptr () -> CSize -> Word32 -> Ptr () -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_model_synthesize" c_rlx_model_synthesize :: Ptr () -> Ptr () -> Ptr () -> Ptr () -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_model_embed" c_rlx_model_embed :: Ptr () -> Ptr () -> CSize -> Ptr () -> Ptr () -> IO Int32
+foreign import ccall safe "rlx_model_solve" c_rlx_model_solve :: Ptr () -> Ptr () -> Ptr () -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_input" c_rlx_graph_input :: Ptr () -> Ptr () -> Ptr () -> CSize -> Ptr () -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_param" c_rlx_graph_param :: Ptr () -> Ptr () -> Ptr () -> CSize -> Ptr () -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_constant" c_rlx_graph_constant :: Ptr () -> CDouble -> Ptr () -> Ptr () -> IO Int32
@@ -3797,6 +3802,32 @@ modelEmbedWith opts' self' texts =
   allocaOut $ \o0 ->
   do
     checkRc P.=<< c_rlx_model_embed a0 a1 (P.fromIntegral (P.length texts)) a2 o0
+    takeJson o0
+
+-- | The optional parameters of 'modelSolve'; 'defModelSolve' holds the defaults.
+data ModelSolveOpts = ModelSolveOpts
+  { modelSolveOptions :: Maybe Value
+  }
+
+defModelSolve :: ModelSolveOpts
+defModelSolve = ModelSolveOpts
+  { modelSolveOptions = Nothing
+  }
+
+-- | The answer to JSON `params` (any JSON), for a package whose program
+-- answers `solve`.
+modelSolve :: Model -> Value -> IO Value
+modelSolve = modelSolveWith defModelSolve
+
+-- | 'modelSolve' with explicit optional parameters.
+modelSolveWith :: ModelSolveOpts -> Model -> Value -> IO Value
+modelSolveWith opts' self' params =
+  withH self' $ \a0 ->
+  withJson (Just params) $ \a1 ->
+  withJson (modelSolveOptions opts') $ \a2 ->
+  allocaOut $ \o0 ->
+  do
+    checkRc P.=<< c_rlx_model_solve a0 a1 a2 o0
     takeJson o0
 
 -- | The optional parameters of 'input'; 'defInput' holds the defaults.

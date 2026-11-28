@@ -1896,6 +1896,19 @@ static void m_rlx_model_embed(int nlhs, mxArray** plhs, int nrhs, const mxArray*
     plhs[1] = rlx_mx_from_string(o4);
 }
 
+static void m_rlx_model_solve(int nlhs, mxArray** plhs, int nrhs, const mxArray** prhs) {
+    rlx_mx_arity("rlx_model_solve", nlhs, 2, nrhs, 3);
+    char* c1 = rlx_mx_string(prhs[1]);
+    char* c2 = rlx_mx_string(prhs[2]);
+    char* o3 = NULL;
+    int32_t rc = rlx_model_solve((RlxModel*)rlx_mx_ptr(prhs[0]), c1, c2, &o3);
+    mxFree(c2);
+    mxFree(c1);
+    plhs[0] = mxCreateDoubleScalar(rc);
+    if (rc != RLX_OK) { rlx_mx_empty(plhs, 2); return; }
+    plhs[1] = rlx_mx_from_string(o3);
+}
+
 static void m_rlx_graph_input(int nlhs, mxArray** plhs, int nrhs, const mxArray** prhs) {
     rlx_mx_arity("rlx_graph_input", nlhs, 2, nrhs, 5);
     char* c1 = rlx_mx_string(prhs[1]);
@@ -4466,6 +4479,7 @@ const RlxMexFn RLX_MEX_FNS[] = {
     {"rlx_model_providers", m_rlx_model_providers},
     {"rlx_model_run", m_rlx_model_run},
     {"rlx_model_run_typed", m_rlx_model_run_typed},
+    {"rlx_model_solve", m_rlx_model_solve},
     {"rlx_model_synthesize", m_rlx_model_synthesize},
     {"rlx_model_task", m_rlx_model_task},
     {"rlx_model_transcribe", m_rlx_model_transcribe},

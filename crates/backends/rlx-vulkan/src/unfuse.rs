@@ -42,10 +42,15 @@ pub fn unfuse(graph: Graph) -> Graph {
     rlx_unfuse::unfuse(graph, &VulkanPolicy)
 }
 
-/// Expand `GatedDeltaNet` via `unfuse_fused_for_autodiff` (time-unrolled
-/// MatMul / Mul / Add / Sub / Exp chain). Vulkan has no dedicated GDN kernel;
-/// SelectiveScan is a different recurrence, so compose-to-primitives is the
-/// native path.
+/// Expand `GatedDeltaNet` into its time-unrolled MatMul / Mul / Add / Sub /
+/// Exp chain. Vulkan has no dedicated GDN kernel; SelectiveScan is a
+/// different recurrence, so compose-to-primitives is the native path.
+///
+/// Over the whole graph, not node by node: a `carry_state` GDN updates its
+/// state input in place, and its readers after the scan — including a graph
+/// output that returns the state — must be pointed at the computed final
+/// state. Expanding each node in a graph of its own kept only its output and
+/// lost that, so every decode step returned the initial state.
 pub fn expand_gated_delta_net(g: Graph) -> Graph {
     let needs = g
         .nodes()
@@ -54,20 +59,7 @@ pub fn expand_gated_delta_net(g: Graph) -> Graph {
     if !needs {
         return g;
     }
-    let mut out = Graph::new(g.name.clone());
-    let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-    for node in g.nodes() {
-        let new_inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-        let new_id = match &node.op {
-            Op::GatedDeltaNet { .. } => {
-                inline_unfused_compose(&mut out, &node.op, &new_inputs, &node.shape)
-            }
-            _ => out.add_node(node.op.clone(), new_inputs, node.shape.clone()),
-        };
-        id_map.insert(node.id, new_id);
-    }
-    out.set_outputs(g.outputs.iter().map(|i| id_map[i]).collect());
-    out
+    rlx_opt::unfuse_gated_delta_net_always(g)
 }
 
 /// Expand `PartitionedConv` into the frequency-domain chain
@@ -109,19 +101,6 @@ pub fn expand_partitioned_conv(g: Graph) -> Graph {
     }
     out.set_outputs(g.outputs.iter().map(|i| id_map[i]).collect());
     out
-}
-
-fn inline_unfused_compose(out: &mut Graph, op: &Op, inputs: &[NodeId], shape: &Shape) -> NodeId {
-    // Unconditional: Vulkan has no GDN kernel, so the flag-gated
-    // `unfuse_fused_for_autodiff` would leave the node fused and it would
-    // reach the scheduler and panic.
-    inline_compose(
-        out,
-        op,
-        inputs,
-        shape,
-        rlx_opt::unfuse_gated_delta_net_always,
-    )
 }
 
 /// Splice `op` into a one-node graph, run `expand` over it, and inline the

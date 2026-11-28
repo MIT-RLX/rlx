@@ -303,11 +303,11 @@ pub fn dump_thunk_profile() {
         v.sort_by_key(|b| std::cmp::Reverse(b.1.0));
         let total: u128 = v.iter().map(|(_, (ns, _))| *ns).sum();
         eprintln!(
-            "[thunk-profile] total {:.1}ms across kinds:",
-            total as f64 / 1e6
+            "[thunk-profile] total {:.1}µs across kinds:",
+            total as f64 / 1e3
         );
         for (name, (ns, c)) in v.iter().take(25) {
-            eprintln!("  {name:<28} {:>8.1}ms  ({c} calls)", *ns as f64 / 1e6);
+            eprintln!("  {name:<28} {:>9.1}µs  ({c} calls)", *ns as f64 / 1e3);
         }
     }
 }
@@ -412,6 +412,16 @@ fn coalesce_bcast_axes(dims: &[u32], ls: &[u32], rs: &[u32]) -> (Vec<u32>, Vec<u
 }
 
 pub fn execute_thunks(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
+    // A small run engages the spin pool (feature `spin-pool`) and stays on
+    // this thread: its split steps hand chunks to spinning workers, and the
+    // rayon hop below would cost a wake-up per run.
+    #[cfg(all(feature = "spin-pool", not(target_family = "wasm")))]
+    if arena_buf.len() <= crate::spin_pool::SMALL_ARENA_BYTES
+        && !waits_on_peers(schedule)
+        && let Some(_engaged) = crate::spin_pool::engage()
+    {
+        return execute_thunks_here(schedule, arena_buf);
+    }
     // Run the whole schedule on a pool worker (default; `RLX_CPU_EXEC_IN_POOL=0`
     // opts out). Called
     // from outside the pool, every parallel kernel parks this thread until the
@@ -1016,10 +1026,14 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     || slices_overlap(b_slice, c_slice)
                                 {
                                     let mut tmp = vec![0.0f32; c_mat];
-                                    crate::blas::sgemm(a_slice, b_slice, &mut tmp, m_, k_, n_);
+                                    if !small_batch_sgemm(a_slice, b_slice, &mut tmp, m_, k_, n_) {
+                                        crate::blas::sgemm(a_slice, b_slice, &mut tmp, m_, k_, n_);
+                                    }
                                     c_slice.copy_from_slice(&tmp);
                                 } else {
-                                    crate::blas::sgemm(a_slice, b_slice, c_slice, m_, k_, n_);
+                                    if !small_batch_sgemm(a_slice, b_slice, c_slice, m_, k_, n_) {
+                                        crate::blas::sgemm(a_slice, b_slice, c_slice, m_, k_, n_);
+                                    }
                                 }
                             }
                         });
@@ -1040,10 +1054,14 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             if slices_overlap(a_slice, c_slice) || slices_overlap(b_slice, c_slice)
                             {
                                 let mut tmp = vec![0.0f32; c_mat];
-                                crate::blas::sgemm_auto(a_slice, b_slice, &mut tmp, m_, k_, n_);
+                                if !small_batch_sgemm(a_slice, b_slice, &mut tmp, m_, k_, n_) {
+                                    crate::blas::sgemm_auto(a_slice, b_slice, &mut tmp, m_, k_, n_);
+                                }
                                 c_slice.copy_from_slice(&tmp);
                             } else {
-                                crate::blas::sgemm_auto(a_slice, b_slice, c_slice, m_, k_, n_);
+                                if !small_batch_sgemm(a_slice, b_slice, c_slice, m_, k_, n_) {
+                                    crate::blas::sgemm_auto(a_slice, b_slice, c_slice, m_, k_, n_);
+                                }
                             }
                         }
                     }
@@ -2132,6 +2150,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             }
 
             Thunk::Gather { .. } => exec_gather(thunk, base),
+            Thunk::GatherFused(g) => unsafe { exec_gather_fused(g, base) },
             Thunk::Narrow {
                 src,
                 dst,
@@ -4701,6 +4720,52 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 let s0 = in_strides[0] as usize;
                                 let s1 = in_strides[1] as usize;
                                 let out_addr = out.as_mut_ptr() as usize;
+                                // A plain `[d1, d0]` → `[d0, d1]` flip with a
+                                // narrow side: 8×W register blocks.
+                                if s0 == 1 && s1 == d0 {
+                                    let (ia, oa) = (inp.as_ptr() as usize, out_addr);
+                                    // Column ranges on an engaged spin pool.
+                                    let spun = match (d0, d1) {
+                                        (_, 8 | 16) => {
+                                            crate::pool::spin_split(d0, total, &|c0, c1| {
+                                                transpose_plane(
+                                                    (ia as *const f32).add(c0),
+                                                    d0,
+                                                    (oa as *mut f32).add(c0 * d1),
+                                                    d1,
+                                                    d1,
+                                                    c1 - c0,
+                                                )
+                                            })
+                                        }
+                                        (8 | 16, _) => {
+                                            crate::pool::spin_split(d1, total, &|j0, j1| {
+                                                transpose_plane(
+                                                    (ia as *const f32).add(j0 * d0),
+                                                    d0,
+                                                    (oa as *mut f32).add(j0),
+                                                    d1,
+                                                    j1 - j0,
+                                                    d0,
+                                                )
+                                            })
+                                        }
+                                        _ => false,
+                                    };
+                                    if spun {
+                                        continue;
+                                    }
+                                    match (d0, d1) {
+                                        (_, 8) => transpose_narrow::<8>(inp, out, d0),
+                                        (_, 16) => transpose_narrow::<16>(inp, out, d0),
+                                        (8, _) => transpose_from_narrow::<8>(inp, out, d1),
+                                        (16, _) => transpose_from_narrow::<16>(inp, out, d1),
+                                        _ => {}
+                                    }
+                                    if matches!(d1, 8 | 16) || matches!(d0, 8 | 16) {
+                                        continue;
+                                    }
+                                }
                                 let tile = |i0: usize, i1: usize| {
                                     let op = out_addr as *mut f32;
                                     const T: usize = 32;
@@ -4827,7 +4892,9 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                         }
                                     }
                                 };
-                                if crate::pool::should_parallelize(total) && batches >= 2 {
+                                if crate::pool::spin_split(batches, total, &|a, b| plane_tp(a, b)) {
+                                    // ran on the engaged spin pool
+                                } else if crate::pool::should_parallelize(total) && batches >= 2 {
                                     crate::pool::par_for(
                                         batches,
                                         crate::pool::outer_chunk(batches),
@@ -4861,16 +4928,173 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                         idx[d] = rem % dim;
                                         rem /= dim;
                                     }
-                                    for p in p0..p1 {
+                                    // Source offset kept up to date as the
+                                    // coordinates step (short rows: per-row
+                                    // recomputation was most of the cost).
+                                    let mut src: usize =
+                                        (0..rank - 1).map(|d| idx[d] * strides[d] as usize).sum();
+                                    // Whole runs along the second-to-last
+                                    // axis in a tight loop; carry between runs.
+                                    let k = rank - 2;
+                                    let (dk, sk) = (dims[k] as usize, strides[k] as usize);
+                                    let mut p = p0;
+                                    while p < p1 {
+                                        let run = (dk - idx[k]).min(p1 - p);
+                                        for j in 0..run {
+                                            copy_f32_row(
+                                                (in_addr as *const f32).add(src + j * sk),
+                                                (out_addr as *mut f32).add((p + j) * row),
+                                                row,
+                                            );
+                                        }
+                                        p += run;
+                                        idx[k] += run;
+                                        src += run * sk;
+                                        for d in (0..=k).rev() {
+                                            if idx[d] < dims[d] as usize {
+                                                break;
+                                            }
+                                            src -= dims[d] as usize * strides[d] as usize;
+                                            idx[d] = 0;
+                                            if d > 0 {
+                                                idx[d - 1] += 1;
+                                                src += strides[d - 1] as usize;
+                                            }
+                                        }
+                                    }
+                                };
+                                if crate::pool::spin_split(planes, total, &|a, b| copy_planes(a, b))
+                                {
+                                    // ran on the engaged spin pool
+                                } else if crate::pool::should_parallelize(total) && planes >= 4 {
+                                    crate::pool::par_for(
+                                        planes,
+                                        crate::pool::outer_chunk(planes),
+                                        &|off, cnt| copy_planes(off, off + cnt),
+                                    );
+                                } else {
+                                    copy_planes(0, planes);
+                                }
+                            } else if let Some(a) = (rank >= 3
+                                && in_strides[..rank].iter().all(|&st| st != 0)
+                                && out_dims[rank - 1] >= 8
+                                && (0..rank)
+                                    .map(|d| (out_dims[d] as usize - 1) * in_strides[d] as usize)
+                                    .sum::<usize>()
+                                    < in_total)
+                                .then(|| {
+                                    (0..rank - 1).find(|&d| in_strides[d] == 1 && out_dims[d] >= 8)
+                                })
+                                .flatten()
+                            {
+                                // Pure permutation whose input-contiguous axis
+                                // `a` is not the output's last: a tiled
+                                // transpose of the (a, last) planes
+                                // ([`transpose_plane`]), so input lines are
+                                // read whole (the strided-row walk
+                                // below reads one f32 per line — the 2-D FFT's
+                                // between-axis permute at 64 KB took 5 µs).
+                                let dims: Vec<usize> =
+                                    out_dims.iter().map(|&d| d as usize).collect();
+                                let strides: Vec<usize> =
+                                    in_strides.iter().map(|&st| st as usize).collect();
+                                let mut out_strides = vec![1usize; rank];
+                                for d in (0..rank - 1).rev() {
+                                    out_strides[d] = out_strides[d + 1] * dims[d + 1];
+                                }
+                                let (na, nl) = (dims[a], dims[rank - 1]);
+                                let (s_l, os_a) = (strides[rank - 1], out_strides[a]);
+                                let others: Vec<usize> =
+                                    (0..rank - 1).filter(|&d| d != a).collect();
+                                let n_other = total / (na * nl);
+                                let in_addr = inp.as_ptr() as usize;
+                                let out_addr = out.as_mut_ptr() as usize;
+                                // Planes p0..p1 of the non-(a, last) axes.
+                                let planes = |p0: usize, p1: usize| {
+                                    let (ip, op) = (in_addr as *const f32, out_addr as *mut f32);
+                                    let mut idx = vec![0usize; others.len()];
+                                    let mut rem = p0;
+                                    for (k, &d) in others.iter().enumerate().rev() {
+                                        idx[k] = rem % dims[d];
+                                        rem /= dims[d];
+                                    }
+                                    let mut ib: usize = others
+                                        .iter()
+                                        .zip(&idx)
+                                        .map(|(&d, &i)| i * strides[d])
+                                        .sum();
+                                    let mut ob: usize = others
+                                        .iter()
+                                        .zip(&idx)
+                                        .map(|(&d, &i)| i * out_strides[d])
+                                        .sum();
+                                    for _ in p0..p1 {
+                                        // rows: the out-last axis (input
+                                        // stride s_l); columns: axis a.
+                                        transpose_plane(ip.add(ib), s_l, op.add(ob), os_a, nl, na);
+                                        for (k, &d) in others.iter().enumerate().rev() {
+                                            idx[k] += 1;
+                                            ib += strides[d];
+                                            ob += out_strides[d];
+                                            if idx[k] < dims[d] {
+                                                break;
+                                            }
+                                            ib -= dims[d] * strides[d];
+                                            ob -= dims[d] * out_strides[d];
+                                            idx[k] = 0;
+                                        }
+                                    }
+                                };
+                                if crate::pool::spin_split(n_other, total, &|a, b| planes(a, b)) {
+                                    // ran on the engaged spin pool
+                                } else if crate::pool::should_parallelize(total) && n_other >= 4 {
+                                    crate::pool::par_for(
+                                        n_other,
+                                        crate::pool::outer_chunk(n_other),
+                                        &|off, cnt| planes(off, off + cnt),
+                                    );
+                                } else {
+                                    planes(0, n_other);
+                                }
+                            } else if rank >= 3
+                                && in_strides[..rank].iter().all(|&st| st != 0)
+                                && (0..rank)
+                                    .map(|d| (out_dims[d] as usize - 1) * in_strides[d] as usize)
+                                    .sum::<usize>()
+                                    < in_total
+                            {
+                                // Pure permutation, innermost axis strided: walk output
+                                // rows, decoding the leading coordinates once per row,
+                                // with a plain strided inner loop. The per-element walk
+                                // below costs a rank-length loop plus a modulo per
+                                // element (~4 ns/elem: a `[16,32,2,32]` axes-1↔3 permute,
+                                // between the two passes of a 2-D FFT, took 0.14 ms).
+                                let row = out_dims[rank - 1] as usize;
+                                let s_last = in_strides[rank - 1] as usize;
+                                let rows = total / row.max(1);
+                                let out_addr = out.as_mut_ptr() as usize;
+                                let in_addr = inp.as_ptr() as usize;
+                                let dims = out_dims.to_vec();
+                                let strides = in_strides.to_vec();
+                                let do_rows = |r0: usize, r1: usize| {
+                                    let mut idx = vec![0usize; rank - 1];
+                                    let mut rem = r0;
+                                    for d in (0..rank - 1).rev() {
+                                        let dim = dims[d] as usize;
+                                        idx[d] = rem % dim;
+                                        rem /= dim;
+                                    }
+                                    let ip = in_addr as *const f32;
+                                    let op = out_addr as *mut f32;
+                                    for r in r0..r1 {
                                         let mut src = 0usize;
                                         for d in 0..rank - 1 {
                                             src += idx[d] * strides[d] as usize;
                                         }
-                                        std::ptr::copy_nonoverlapping(
-                                            (in_addr as *const f32).add(src),
-                                            (out_addr as *mut f32).add(p * row),
-                                            row,
-                                        );
+                                        let o = op.add(r * row);
+                                        for j in 0..row {
+                                            *o.add(j) = *ip.add(src + j * s_last);
+                                        }
                                         for d in (0..rank - 1).rev() {
                                             idx[d] += 1;
                                             if idx[d] < dims[d] as usize {
@@ -4880,14 +5104,16 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                         }
                                     }
                                 };
-                                if crate::pool::should_parallelize(total) && planes >= 4 {
+                                if crate::pool::spin_split(rows, total, &|a, b| do_rows(a, b)) {
+                                    // ran on the engaged spin pool
+                                } else if crate::pool::should_parallelize(total) && rows >= 4 {
                                     crate::pool::par_for(
-                                        planes,
-                                        crate::pool::outer_chunk(planes),
-                                        &|off, cnt| copy_planes(off, off + cnt),
+                                        rows,
+                                        crate::pool::outer_chunk(rows),
+                                        &|off, cnt| do_rows(off, off + cnt),
                                     );
                                 } else {
-                                    copy_planes(0, planes);
+                                    do_rows(0, rows);
                                 }
                             } else if fast_conv_enabled() && crate::pool::should_parallelize(total)
                             {
@@ -5360,5 +5586,235 @@ mod split_k_tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         assert!(worst < 1e-5, "split-K attention off by {worst:e}");
+    }
+}
+
+/// Copy `n` f32s; short rows as one fixed-size move (a `memcpy` call costs
+/// more than a 32–128 B copy).
+#[inline(always)]
+unsafe fn copy_f32_row(src: *const f32, dst: *mut f32, n: usize) {
+    unsafe {
+        match n {
+            8 => dst
+                .cast::<[f32; 8]>()
+                .write_unaligned(src.cast::<[f32; 8]>().read_unaligned()),
+            16 => dst
+                .cast::<[f32; 16]>()
+                .write_unaligned(src.cast::<[f32; 16]>().read_unaligned()),
+            32 => dst
+                .cast::<[f32; 32]>()
+                .write_unaligned(src.cast::<[f32; 32]>().read_unaligned()),
+            _ => std::ptr::copy_nonoverlapping(src, dst, n),
+        }
+    }
+}
+
+/// One matrix of a `Thunk::BatchedSgemm` when it is a few-row product (a
+/// weighted sum of `k` rows: `[1, k]·[k, n]`), as a direct loop; `false`
+/// (nothing written) otherwise. Thousands of those per thunk as BLAS calls
+/// were mostly call overhead, and slower on several threads than on one.
+fn small_batch_sgemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) -> bool {
+    if m > 4 || k * n > 1 << 16 {
+        return false;
+    }
+    for (ci, ai) in c.chunks_exact_mut(n).zip(a.chunks_exact(k)).take(m) {
+        ci.fill(0.0);
+        for (&av, bs) in ai.iter().zip(b.chunks_exact(n)) {
+            for (cv, &bv) in ci.iter_mut().zip(bs) {
+                *cv += av * bv;
+            }
+        }
+    }
+    true
+}
+
+/// `out [d0, W] = inᵀ` for `in [W, d0]`.
+fn transpose_narrow<const W: usize>(inp: &[f32], out: &mut [f32], d0: usize) {
+    assert!(inp.len() >= W * d0 && out.len() >= W * d0);
+    // SAFETY: the W × d0 plane is in bounds of both slices.
+    unsafe { transpose_plane(inp.as_ptr(), d0, out.as_mut_ptr(), W, W, d0) };
+}
+
+/// `out[c·os + r] = in[r·is + c]` for `r < rows`, `c < cols`: 4×4 register
+/// transposes (SSE / NEON) in 16×16 tiles, column group outermost so each
+/// output row's run is finished before the next starts (rows a power-of-two
+/// stride apart share an L1 set; interleaving them evicted half-written
+/// lines). Scalar on other targets and for the edges.
+///
+/// # Safety
+/// Every addressed element of `inp` / `out` must be valid.
+unsafe fn transpose_plane(
+    inp: *const f32,
+    is: usize,
+    out: *mut f32,
+    os: usize,
+    rows: usize,
+    cols: usize,
+) {
+    const T: usize = 16;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let (r4, c4) = (rows / 4 * 4, cols / 4 * 4);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let (r4, c4) = (0, 0);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    for r0 in (0..r4).step_by(T) {
+        let r1 = (r0 + T).min(r4);
+        for c0 in (0..c4).step_by(T) {
+            let c1 = (c0 + T).min(c4);
+            for c in (c0..c1).step_by(4) {
+                for r in (r0..r1).step_by(4) {
+                    unsafe { tr4x4(inp.add(r * is + c), is, out.add(c * os + r), os) };
+                }
+            }
+        }
+    }
+    for r in r4..rows {
+        for c in 0..cols {
+            unsafe { *out.add(c * os + r) = *inp.add(r * is + c) };
+        }
+    }
+    for r in 0..r4 {
+        for c in c4..cols {
+            unsafe { *out.add(c * os + r) = *inp.add(r * is + c) };
+        }
+    }
+}
+
+/// One 4×4 block of [`transpose_plane`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn tr4x4(src: *const f32, ss: usize, dst: *mut f32, ds: usize) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let (a, b) = (_mm_loadu_ps(src), _mm_loadu_ps(src.add(ss)));
+        let (c, d) = (_mm_loadu_ps(src.add(2 * ss)), _mm_loadu_ps(src.add(3 * ss)));
+        let (t0, t1) = (_mm_unpacklo_ps(a, b), _mm_unpacklo_ps(c, d));
+        let (t2, t3) = (_mm_unpackhi_ps(a, b), _mm_unpackhi_ps(c, d));
+        _mm_storeu_ps(dst, _mm_movelh_ps(t0, t1));
+        _mm_storeu_ps(dst.add(ds), _mm_movehl_ps(t1, t0));
+        _mm_storeu_ps(dst.add(2 * ds), _mm_movelh_ps(t2, t3));
+        _mm_storeu_ps(dst.add(3 * ds), _mm_movehl_ps(t3, t2));
+    }
+}
+
+/// One 4×4 block of [`transpose_plane`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tr4x4(src: *const f32, ss: usize, dst: *mut f32, ds: usize) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let (a, b) = (vld1q_f32(src), vld1q_f32(src.add(ss)));
+        let (c, d) = (vld1q_f32(src.add(2 * ss)), vld1q_f32(src.add(3 * ss)));
+        let (t0, t1) = (vtrn1q_f32(a, b), vtrn2q_f32(a, b));
+        let (t2, t3) = (vtrn1q_f32(c, d), vtrn2q_f32(c, d));
+        let f = vreinterpretq_f64_f32;
+        let g = vreinterpretq_f32_f64;
+        vst1q_f32(dst, g(vtrn1q_f64(f(t0), f(t2))));
+        vst1q_f32(dst.add(ds), g(vtrn1q_f64(f(t1), f(t3))));
+        vst1q_f32(dst.add(2 * ds), g(vtrn2q_f64(f(t0), f(t2))));
+        vst1q_f32(dst.add(3 * ds), g(vtrn2q_f64(f(t1), f(t3))));
+    }
+}
+
+/// `out [W, d1] = inᵀ` for `in [d1, W]`: per tile of 64 input rows (4 KB at
+/// most, L1-resident), each output row's 64-wide run read straight from the
+/// tile. Whole-line writes; 2.4× faster than copying 8-row blocks out first.
+fn transpose_from_narrow<const W: usize>(inp: &[f32], out: &mut [f32], d1: usize) {
+    const T: usize = 64;
+    let full = d1 / T * T;
+    for j0 in (0..full).step_by(T) {
+        let tile = &inp[j0 * W..(j0 + T) * W];
+        for i in 0..W {
+            let o = &mut out[i * d1 + j0..i * d1 + j0 + T];
+            for (jj, v) in o.iter_mut().enumerate() {
+                *v = tile[jj * W + i];
+            }
+        }
+    }
+    for j in full..d1 {
+        for i in 0..W {
+            out[i * d1 + j] = inp[j * W + i];
+        }
+    }
+}
+
+#[cfg(test)]
+mod small_batch_sgemm_tests {
+    use super::small_batch_sgemm;
+
+    #[test]
+    fn few_row_products_match_reference_and_decline_the_rest() {
+        for (m, k, n) in [(1usize, 1usize, 1usize), (1, 7, 16), (2, 5, 3), (4, 33, 17)] {
+            let a: Vec<f32> = (0..m * k).map(|v| (v % 7) as f32 - 3.0).collect();
+            let b: Vec<f32> = (0..k * n).map(|v| (v % 5) as f32 * 0.5).collect();
+            let mut c = vec![f32::NAN; m * n];
+            assert!(small_batch_sgemm(&a, &b, &mut c, m, k, n));
+            for i in 0..m {
+                for j in 0..n {
+                    let want: f32 = (0..k).map(|s| a[i * k + s] * b[s * n + j]).sum();
+                    assert!(
+                        (c[i * n + j] - want).abs() <= 1e-4,
+                        "({m},{k},{n}) at {i},{j}"
+                    );
+                }
+            }
+        }
+        let mut c = vec![0.0; 5];
+        assert!(!small_batch_sgemm(&[0.0; 5], &[0.0; 1], &mut c, 5, 1, 1));
+    }
+}
+
+#[cfg(test)]
+mod narrow_transpose_tests {
+    use super::{copy_f32_row, transpose_from_narrow, transpose_narrow};
+
+    fn reference(inp: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+        let mut out = vec![0.0; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                out[c * rows + r] = inp[r * cols + c];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn narrow_flips_match_index_transpose() {
+        for long in [1usize, 7, 8, 13, 15, 16, 17, 63, 64, 65, 129, 2049] {
+            let inp: Vec<f32> = (0..long * 16).map(|v| v as f32).collect();
+            // [W, long] → [long, W]
+            let mut out = vec![0.0; long * 8];
+            transpose_narrow::<8>(&inp[..8 * long], &mut out, long);
+            assert_eq!(out, reference(&inp[..8 * long], 8, long), "W=8 long={long}");
+            let mut out = vec![0.0; long * 16];
+            transpose_narrow::<16>(&inp, &mut out, long);
+            assert_eq!(out, reference(&inp, 16, long), "W=16 long={long}");
+            // [long, W] → [W, long]
+            let mut out = vec![0.0; long * 8];
+            transpose_from_narrow::<8>(&inp[..8 * long], &mut out, long);
+            assert_eq!(
+                out,
+                reference(&inp[..8 * long], long, 8),
+                "from W=8 long={long}"
+            );
+            let mut out = vec![0.0; long * 16];
+            transpose_from_narrow::<16>(&inp, &mut out, long);
+            assert_eq!(out, reference(&inp, long, 16), "from W=16 long={long}");
+        }
+    }
+
+    #[test]
+    fn row_copy_covers_fixed_and_general_widths() {
+        for n in [1usize, 5, 8, 16, 31, 32, 33] {
+            let src: Vec<f32> = (0..n + 3).map(|v| v as f32 + 0.5).collect();
+            let mut dst = vec![-1.0f32; n + 2];
+            unsafe { copy_f32_row(src.as_ptr().add(1), dst.as_mut_ptr().add(1), n) };
+            assert_eq!(&dst[1..=n], &src[1..=n]);
+            assert_eq!(
+                (dst[0], dst[n + 1]),
+                (-1.0, -1.0),
+                "n={n}: wrote outside the row"
+            );
+        }
     }
 }

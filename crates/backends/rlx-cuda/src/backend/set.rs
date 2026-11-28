@@ -4,6 +4,7 @@
 //! `set` — extracted from the `backend` module for navigability (see `mod.rs`).
 #![allow(unused_imports)]
 
+use super::elem_off_u32;
 use crate::arena::{Arena, plan_f32_uniform};
 use crate::device::{
     CUBLASLT_WORKSPACE_BYTES, CUDNN_WORKSPACE_BYTES, cuda_blas, cuda_blas_lt_handle,
@@ -226,7 +227,7 @@ impl CudaExecutable {
             }
             return;
         }
-        let f32_off = (self.arena.offset(id) / 4) as u32;
+        let f32_off = elem_off_u32(self.arena.offset(id));
         let off = self
             .arena
             .register_half_param(&self.ctx, id, f32_off, bits.len(), dtype);

@@ -2018,6 +2018,18 @@ SEXP R_rlx_model_embed(SEXP a0, SEXP a1, SEXP a2, SEXP a3) {
     return out;
 }
 
+SEXP R_rlx_model_solve(SEXP a0, SEXP a1, SEXP a2) {
+    char* o3 = NULL;
+    int32_t rc = rlx_model_solve((RlxModel*)rlx_r_ptr(a0), rlx_r_string(a1), rlx_r_string(a2), &o3);
+    SEXP out = PROTECT(allocVector(VECSXP, 2));
+    SET_VECTOR_ELT(out, 0, ScalarInteger(rc));
+    if (rc == RLX_OK) {
+        SET_VECTOR_ELT(out, 1, rlx_r_from_string(o3));
+    }
+    UNPROTECT(1);
+    return out;
+}
+
 SEXP R_rlx_graph_input(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4) {
     uint32_t o5 = 0;
     int32_t rc = rlx_graph_input((RlxGraph*)rlx_r_ptr(a0), rlx_r_string(a1), (size_t*)rlx_r_u64s(a2), (size_t)rlx_r_number(a3), rlx_r_string(a4), &o5);
@@ -4756,6 +4768,7 @@ static const R_CallMethodDef CALLS[] = {
     {"R_rlx_model_transcribe", (DL_FUNC)&R_rlx_model_transcribe, 5},
     {"R_rlx_model_synthesize", (DL_FUNC)&R_rlx_model_synthesize, 3},
     {"R_rlx_model_embed", (DL_FUNC)&R_rlx_model_embed, 4},
+    {"R_rlx_model_solve", (DL_FUNC)&R_rlx_model_solve, 3},
     {"R_rlx_graph_input", (DL_FUNC)&R_rlx_graph_input, 5},
     {"R_rlx_graph_param", (DL_FUNC)&R_rlx_graph_param, 5},
     {"R_rlx_graph_constant", (DL_FUNC)&R_rlx_graph_constant, 3},

@@ -238,7 +238,11 @@ fn compile_glsl_to_spirv(name: &str, src: &str, shader_dir: &Path) -> Vec<u32> {
         || name.starts_with("q_matmul")
         || name.starts_with("q_conv")
         // Packed-bf16 matmul: reads the weight as u32 words (unpacks bf16→f32).
-        || name == "matmul_bf16";
+        || name == "matmul_bf16"
+        // Fused gathers: reads its u32 parameter block from the arena.
+        || name == "gather_fused"
+        // Mapped FFT: reads its u32 offset maps from the arena.
+        || name == "fft_mapped";
     let inc_name = if u32_arena {
         "arena_u32.inc"
     } else {

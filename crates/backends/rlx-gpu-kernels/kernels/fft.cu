@@ -287,6 +287,68 @@ extern "C" __global__ void fft_radix2_full(
     }
 }
 
+// `fft_radix2_full` reading and writing through per-element offset maps over
+// the `[outer, 2n]` view (`in_map` relative to `src_off`, `out_map` to
+// `dst_off`): the transposes around a multi-axis FFT, folded away.
+extern "C" __global__ void fft_radix2_mapped(
+    float* arena,
+    unsigned src_off,
+    unsigned dst_off,
+    const unsigned* in_map,
+    const unsigned* out_map,
+    unsigned n,
+    unsigned log2n,
+    unsigned inverse,
+    float norm_scale,
+    unsigned outer
+) {
+    extern __shared__ float smem[];
+    float* sre = smem;
+    float* sim = smem + 1024u;
+
+    unsigned row = blockIdx.y + blockIdx.z * gridDim.y;
+    if (row >= outer) return;
+    unsigned rb = row * 2u * n;
+    unsigned tid = threadIdx.x;
+    unsigned tg = blockDim.x;
+
+    for (unsigned k = tid; k < n; k += tg) {
+        unsigned rev = __brev(k) >> (32u - log2n);
+        sre[rev] = arena[src_off + in_map[rb + k]];
+        sim[rev] = arena[src_off + in_map[rb + n + k]];
+    }
+    __syncthreads();
+
+    float sign = inverse ? 1.0f : -1.0f;
+    for (unsigned len = 2u; len <= n; len <<= 1u) {
+        unsigned h2 = len >> 1u;
+        float theta_base = sign * 6.28318530717958647692f / (float)len;
+        for (unsigned b = tid; b < n / 2u; b += tg) {
+            unsigned group = b / h2;
+            unsigned k_in = b % h2;
+            unsigned i_lo = group * len + k_in;
+            unsigned i_hi = i_lo + h2;
+            float theta = theta_base * (float)k_in;
+            float wre, wim;
+            __sincosf(theta, &wim, &wre);
+            float t_re = wre * sre[i_hi] - wim * sim[i_hi];
+            float t_im = wre * sim[i_hi] + wim * sre[i_hi];
+            float u_re = sre[i_lo];
+            float u_im = sim[i_lo];
+            sre[i_lo] = u_re + t_re;
+            sim[i_lo] = u_im + t_im;
+            sre[i_hi] = u_re - t_re;
+            sim[i_hi] = u_im - t_im;
+        }
+        __syncthreads();
+    }
+
+    for (unsigned k = tid; k < n; k += tg) {
+        arena[dst_off + out_map[rb + k]] = sre[k] * norm_scale;
+        arena[dst_off + out_map[rb + n + k]] = sim[k] * norm_scale;
+    }
+}
+
 // ── cuFFT bridge: RLX 2N planar [re|im] block ⇄ interleaved float2 ──
 // cuFFT operates on interleaved cufftComplex; the RLX arena stores each row as
 // [re[0..n) | im[0..n)]. These two kernels convert in/out of a scratch buffer

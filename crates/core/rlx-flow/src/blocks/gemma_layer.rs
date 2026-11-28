@@ -77,9 +77,20 @@ pub fn gemma_attn_spec(
     }
 }
 
-/// Sliding-window mask for Gemma 2 local-attention layers.
-pub fn gemma2_layer_mask(_layer: usize, window: usize) -> MaskKind {
-    MaskKind::SlidingWindow(window)
+/// The mask of a layer that sees `window` tokens, its own included (HF's
+/// `sliding_window`, llama.cpp's `n_swa`). [`MaskKind::SlidingWindow`] counts
+/// the tokens before its own.
+fn sliding(window: usize) -> MaskKind {
+    MaskKind::SlidingWindow(window.saturating_sub(1))
+}
+
+/// Gemma 2 pattern: even layers sliding, odd ones full causal.
+pub fn gemma2_layer_mask(layer: usize, window: usize) -> MaskKind {
+    if layer.is_multiple_of(2) {
+        sliding(window)
+    } else {
+        MaskKind::Causal
+    }
 }
 
 /// Gemma 3 / 4 strided pattern: `stride-1` layers use full causal, others sliding.
@@ -87,7 +98,7 @@ pub fn gemma_strided_layer_mask(layer: usize, window: usize, stride: usize) -> M
     if stride > 1 && (layer + 1).is_multiple_of(stride) {
         MaskKind::Causal
     } else {
-        MaskKind::SlidingWindow(window)
+        sliding(window)
     }
 }
 
@@ -200,5 +211,29 @@ pub fn gemma_moe_decode_layer_composed(
         inner: Arc::new(FlowStage::GemmaDecodeLayer(GemmaDecodeLayerStage::layer(
             layer_idx, spec, kv_out,
         ))),
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+
+    #[test]
+    fn sliding_layers_see_window_tokens_and_the_patterns_alternate() {
+        let w = MaskKind::SlidingWindow(1023); // and the token itself: 1024
+        for layer in 0..6 {
+            let want = if layer % 2 == 0 { w } else { MaskKind::Causal };
+            assert_eq!(
+                gemma2_layer_mask(layer, 1024),
+                want,
+                "gemma 2 layer {layer}"
+            );
+            let want = if layer == 5 { MaskKind::Causal } else { w };
+            assert_eq!(
+                gemma_strided_layer_mask(layer, 1024, 6),
+                want,
+                "gemma 3 layer {layer}"
+            );
+        }
     }
 }

@@ -136,6 +136,15 @@ pub(crate) fn exp_poly(x: f32) -> f32 {
     // AVX2 arm still returns ~0 for a NaN input where this one returns NaN.
     // Fixing that costs a compare + blend per call in the AVX2 kernel; left
     // as a deliberate, documented difference rather than copying the bug.
+    //
+    // Below the clamp the answer is exactly 0 (as in `avx2_exp8`): the clamp
+    // value ≈1.2e-38 is the bottom of the normal range, and a softmax scaling
+    // it by `1/sum` turned masked scores into subnormal probabilities, which
+    // x86 multiplies in microcode. `x < -87.3` is false for NaN, so NaN still
+    // propagates through the `clamp` below.
+    if x < -87.3 {
+        return 0.0;
+    }
     let x = x.clamp(-87.3, 88.7);
     // n = round(x / ln2) to nearest-even, matching AVX2's
     // `_MM_FROUND_TO_NEAREST_INT`.
@@ -1191,7 +1200,10 @@ mod tests {
         assert!(worst_rel < 5e-7, "exp_poly rel err {worst_rel:e} at x={at}");
 
         // Saturation ends, where the clamp decides the result.
-        assert_eq!(exp_poly(-1000.0), exp_poly(-87.3));
+        // Below the low clamp: exactly 0, never the subnormal-prone ≈1.2e-38.
+        assert_eq!(exp_poly(-1000.0), 0.0);
+        assert_eq!(exp_poly(-87.31), 0.0);
+        assert!(exp_poly(-87.3) > 0.0 && exp_poly(-87.3) < 1.3e-38);
         assert_eq!(exp_poly(1000.0), exp_poly(88.7));
 
         // NaN must PROPAGATE, not vanish. A `x.max(lo).min(hi)` clamp returns

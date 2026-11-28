@@ -1,0 +1,54 @@
+#version 450
+// `reduce.comp` for few outputs over a long reduced range: one 256-thread
+// workgroup per output (o, j), its threads striding over the range, then a
+// tree in shared memory. Same view, push block and op codes as `reduce.comp`
+// (input [outer, r, inner]; op 0 sum 1 mean 2 max 3 min 4 prod).
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint outer;
+    uint r;
+    uint inner;
+    uint in_off;
+    uint out_off;
+    uint op;
+} pc;
+
+shared float part[256];
+
+float ident() {
+    if (pc.op == 2u) { return -3.402823466e38; }
+    if (pc.op == 3u) { return 3.402823466e38; }
+    if (pc.op == 4u) { return 1.0; }
+    return 0.0;
+}
+
+float combine(float a, float b) {
+    if (pc.op == 2u) { return max(a, b); }
+    if (pc.op == 3u) { return min(a, b); }
+    if (pc.op == 4u) { return a * b; }
+    return a + b;
+}
+
+void main() {
+    uint out_i = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint o = out_i / pc.inner;
+    uint j = out_i % pc.inner;
+    uint base = pc.in_off + o * pc.r * pc.inner + j;
+    float acc = ident();
+    for (uint k = tid; k < pc.r; k += 256u) {
+        acc = combine(acc, arena_load(base + k * pc.inner));
+    }
+    part[tid] = acc;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (tid < h) { part[tid] = combine(part[tid], part[tid + h]); }
+        barrier();
+    }
+    if (tid == 0u) {
+        float v = part[0];
+        if (pc.op == 1u && pc.r > 0u) { v /= float(pc.r); }
+        arena_store(pc.out_off + out_i, v);
+    }
+}

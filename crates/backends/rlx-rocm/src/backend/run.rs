@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use super::stream_order::StreamOrder;
 use super::*;
 
 impl RocmExecutable {
@@ -145,16 +146,19 @@ impl RocmExecutable {
             }
         }
 
-        // Multi-stream scheduler state. When `exec_mode ==
-        // MultiStream(n)`, each Step gets assigned to one of `n`
-        // pool streams based on producer-consumer dependencies on
-        // arena offsets. Independent ops parallelise; producer-
-        // consumer chains stay on one stream.
+        // Multi-stream scheduler state: see `stream_order`. Each run starts with
+        // every stream idle, its inputs uploaded.
         let multi_stream =
             matches!(self.exec_mode, ExecMode::MultiStream(_)) && !self.streams.is_empty();
-        let mut producer_of: HashMap<u32, usize> = HashMap::new();
-        let mut last_event: HashMap<usize, crate::hip::HipEvent> = HashMap::new();
-        let mut rr_cursor: usize = 0;
+        let mut order = multi_stream.then(|| {
+            let slots = self.arena.offsets.iter().map(|(id, &at)| {
+                let lo = at / 4;
+                let hi = lo + self.arena.lens.get(id).map_or(0, |l| l.div_ceil(4));
+                (lo as u32, hi as u32)
+            });
+            StreamOrder::new(self.streams.len(), slots.collect())
+        });
+        let mut events: Vec<crate::hip::HipEvent> = Vec::new();
 
         // Dispatch each step on the default stream.
         // RLX_ROCM_TRACE_STEPS: eprintln each step (synced) so a crashing kernel's
@@ -248,58 +252,37 @@ impl RocmExecutable {
             let _perf = rlx_ir::perfetto::TraceSpan::new(step_name(step), "rocm");
             let mut arena_ptr = arena_base;
 
-            // Per-step stream selection (multi-stream mode only).
-            let assigned_idx: Option<usize> = if multi_stream {
-                let (reads, _) = step_offsets(step);
-                let mut producer_streams: std::collections::HashSet<usize> =
-                    std::collections::HashSet::new();
-                for r in &reads {
-                    if let Some(&s) = producer_of.get(r) {
-                        producer_streams.insert(s);
-                    }
-                }
-                let chosen = if producer_streams.is_empty() {
-                    let s = rr_cursor % self.streams.len();
-                    rr_cursor += 1;
-                    s
-                } else if producer_streams.len() == 1 {
-                    *producer_streams.iter().next().unwrap()
-                } else {
-                    let chosen = *producer_streams.iter().next().unwrap();
-                    for s in &producer_streams {
-                        if *s != chosen
-                            && let Some(evt) = last_event.get(s)
-                        {
-                            unsafe {
-                                let _ = (self.ctx.runtime.hip_stream_wait_event)(
-                                    self.streams[chosen],
-                                    *evt,
-                                    0,
-                                );
+            // Shadow the outer `stream` with this step's (multi-stream mode only).
+            let stream = match order.as_mut() {
+                None => stream,
+                Some(order) => {
+                    let (chosen, after) = if step.runs_on_any_stream() {
+                        let (reads, writes) = step_offsets(step);
+                        order.step(&reads, &writes)
+                    } else {
+                        order.barrier()
+                    };
+                    // The default stream's index is one past the pool's.
+                    let of = |i: usize| self.streams.get(i).copied().unwrap_or(stream);
+                    for s in after {
+                        // Recorded now, it covers all that `s` was given so far.
+                        let mut evt: crate::hip::HipEvent = std::ptr::null_mut();
+                        let rt = &self.ctx.runtime;
+                        unsafe {
+                            let waits = (rt.hip_event_create)(&mut evt, 0).ok().is_ok()
+                                && (rt.hip_event_record)(evt, of(s)).ok().is_ok()
+                                && (rt.hip_stream_wait_event)(of(chosen), evt, 0).ok().is_ok();
+                            if !waits {
+                                let _ = (rt.hip_stream_sync)(of(s));
                             }
                         }
+                        if !evt.is_null() {
+                            events.push(evt);
+                        }
                     }
-                    chosen
-                };
-                Some(chosen)
-            } else {
-                None
-            };
-            // Shadow the outer `stream` with the assigned stream.
-            #[allow(unused_assignments)]
-            let stream = match assigned_idx {
-                Some(i) => self.streams[i],
-                None => stream,
-            };
-            // Re-bind hipBLAS handle to the active stream so the
-            // hipblasSgemm path's internal kernel launches go to the
-            // right queue.
-            if multi_stream && let Some(blas) = self.blas.as_ref() {
-                let blas = blas.lock().unwrap();
-                unsafe {
-                    let _ = blas.set_stream(stream);
+                    of(chosen)
                 }
-            }
+            };
             match step {
                 Step::Binary {
                     n,
@@ -1772,38 +1755,27 @@ impl RocmExecutable {
                     lhs_e5m2,
                     rhs_e5m2,
                 } => {
-                    let lt = self
-                        .blas_lt
-                        .as_ref()
-                        .expect("rlx-rocm ScaledMatMul: hipBLASLt required for FP8 GEMM");
-                    let workspace = self
-                        .blas_lt_workspace
-                        .as_ref()
-                        .expect("rlx-rocm ScaledMatMul: hipBLASLt workspace required");
-                    let r = unsafe {
-                        crate::hipblaslt::matmul_fused_fp8(
-                            lt,
-                            workspace.ptr,
-                            HIPBLASLT_WORKSPACE_BYTES,
-                            arena_base,
-                            *m,
-                            *k,
-                            *n,
-                            *lhs_byte_off,
-                            *rhs_byte_off,
-                            *lhs_scale_byte_off,
-                            *rhs_scale_byte_off,
-                            *out_byte_off,
-                            *has_bias != 0,
-                            *bias_byte_off,
-                            *lhs_e5m2 != 0,
-                            *rhs_e5m2 != 0,
-                            stream,
-                        )
-                    };
-                    r.expect(
-                        "rlx-rocm: hipBLASLt FP8 GEMM failed (needs CDNA3+ and verified fp8 \
-                         constants — see hipblaslt.rs)",
+                    crate::fp8_native::run(
+                        &self.ctx,
+                        self.blas_lt.as_deref(),
+                        self.blas_lt_workspace
+                            .as_ref()
+                            .map(|w| (w.ptr, HIPBLASLT_WORKSPACE_BYTES)),
+                        arena_base,
+                        stream,
+                        crate::fp8_native::Fp8Gemm {
+                            m: *m,
+                            k: *k,
+                            n: *n,
+                            lhs: *lhs_byte_off,
+                            rhs: *rhs_byte_off,
+                            lhs_scale: *lhs_scale_byte_off,
+                            rhs_scale: *rhs_scale_byte_off,
+                            out: *out_byte_off,
+                            bias: (*has_bias != 0).then_some(*bias_byte_off),
+                            lhs_e5m2: *lhs_e5m2 != 0,
+                            rhs_e5m2: *rhs_e5m2 != 0,
+                        },
                     );
                 }
                 Step::ScaledQuantScaleGeneral {
@@ -6496,29 +6468,6 @@ impl RocmExecutable {
                     );
                 }
             }
-
-            // Multi-stream tail: record an event so future steps can
-            // wait on this one, then update producer_of with the
-            // offsets this step wrote.
-            if let Some(idx) = assigned_idx {
-                let mut evt: crate::hip::HipEvent = std::ptr::null_mut();
-                unsafe {
-                    if (self.ctx.runtime.hip_event_create)(&mut evt, 0)
-                        .ok()
-                        .is_ok()
-                    {
-                        let _ = (self.ctx.runtime.hip_event_record)(evt, stream);
-                        // Replace any older event for this stream.
-                        if let Some(prev) = last_event.insert(idx, evt) {
-                            let _ = (self.ctx.runtime.hip_event_destroy)(prev);
-                        }
-                    }
-                }
-                let (_, writes) = step_offsets(step);
-                for w in &writes {
-                    producer_of.insert(*w, idx);
-                }
-            }
         }
 
         // Every static weight pack has now been launched for real, so later runs
@@ -6539,7 +6488,10 @@ impl RocmExecutable {
                     let _ = (self.ctx.runtime.hip_stream_sync)(*s);
                 }
             }
-            for (_, evt) in last_event.drain() {
+            unsafe {
+                let _ = (self.ctx.runtime.hip_stream_sync)(stream);
+            }
+            for evt in events {
                 unsafe {
                     let _ = (self.ctx.runtime.hip_event_destroy)(evt);
                 }

@@ -6,6 +6,7 @@
 
 #![allow(unused_imports)]
 
+use super::elem_off_u32;
 use crate::arena::{
     Arena, CastLower, HalfDtype, arena_lane_count, classify_cast, plan_f32_uniform,
 };
@@ -357,8 +358,8 @@ impl RocmExecutable {
                         CastLower::Kernel(op) => {
                             schedule.push(Step::Unary {
                                 n: elems,
-                                in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                                out_off: (arena.offset(node.id) / 4) as u32,
+                                in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                                out_off: elem_off_u32(arena.offset(node.id)),
                                 op,
                             });
                         }
@@ -397,7 +398,8 @@ impl RocmExecutable {
                     };
                     let native = lhs_format.is_native_fp8()
                         && rhs_format.is_native_fp8()
-                        && matches!(scale_layout, rlx_ir::ScaleLayout::PerTensor);
+                        && matches!(scale_layout, rlx_ir::ScaleLayout::PerTensor)
+                        && crate::hipblaslt::native_fp8_gemm();
                     if native {
                         schedule.push(Step::ScaledMatMul {
                             m,
@@ -423,7 +425,7 @@ impl RocmExecutable {
                             rhs_byte_off: arena.offset(node.inputs[1]) as u64,
                             lhs_scale_byte_off: arena.offset(node.inputs[2]) as u64,
                             rhs_scale_byte_off: arena.offset(node.inputs[3]) as u64,
-                            out_off_f32: (arena.offset(node.id) / 4) as u32,
+                            out_off_f32: elem_off_u32(arena.offset(node.id)),
                             lhs_fmt: lhs_format.kernel_id(),
                             rhs_fmt: rhs_format.kernel_id(),
                             scale_mode,
@@ -463,8 +465,8 @@ impl RocmExecutable {
                         weight_byte_off: arena.offset(node.inputs[1]) as u64,
                         input_scale_byte_off: arena.offset(node.inputs[2]) as u64,
                         weight_scale_byte_off: arena.offset(node.inputs[3]) as u64,
-                        idx_off_f32: (arena.offset(node.inputs[4]) / 4) as u32,
-                        out_off_f32: (arena.offset(node.id) / 4) as u32,
+                        idx_off_f32: elem_off_u32(arena.offset(node.inputs[4])),
+                        out_off_f32: elem_off_u32(arena.offset(node.id)),
                         bias_off_f32: bias_byte / 4,
                         lhs_fmt: lhs_format.kernel_id(),
                         rhs_fmt: rhs_format.kernel_id(),
@@ -483,8 +485,8 @@ impl RocmExecutable {
                     {
                         let n = graph.node(x_id).shape.num_elements().unwrap() as u32;
                         schedule.push(Step::ScaledQuantScale {
-                            x_off_f32: (arena.offset(x_id) / 4) as u32,
-                            scale_off_f32: (arena.offset(node.id) / 4) as u32,
+                            x_off_f32: elem_off_u32(arena.offset(x_id)),
+                            scale_off_f32: elem_off_u32(arena.offset(node.id)),
                             n,
                             max_finite: format.max_finite(),
                         });
@@ -495,7 +497,7 @@ impl RocmExecutable {
                             graph.node(x_id).shape.num_elements().unwrap() as u32 / cols.max(1);
                         let (scale_mode, block) = scale_layout.mode_block();
                         schedule.push(Step::ScaledQuantScaleGeneral {
-                            x_off_f32: (arena.offset(x_id) / 4) as u32,
+                            x_off_f32: elem_off_u32(arena.offset(x_id)),
                             scale_byte_off: arena.offset(node.id) as u64,
                             rows,
                             cols,
@@ -516,8 +518,8 @@ impl RocmExecutable {
                     {
                         let n = graph.node(x_id).shape.num_elements().unwrap() as u32;
                         schedule.push(Step::ScaledQuantizeFp8 {
-                            x_off_f32: (arena.offset(x_id) / 4) as u32,
-                            scale_off_f32: (arena.offset(scale_id) / 4) as u32,
+                            x_off_f32: elem_off_u32(arena.offset(x_id)),
+                            scale_off_f32: elem_off_u32(arena.offset(scale_id)),
                             out_byte_off: arena.offset(node.id) as u64,
                             n,
                             e5m2: u32::from(*format == rlx_ir::ScaledFormat::F8E5M2),
@@ -529,7 +531,7 @@ impl RocmExecutable {
                             graph.node(x_id).shape.num_elements().unwrap() as u32 / cols.max(1);
                         let (scale_mode, block) = scale_layout.mode_block();
                         schedule.push(Step::ScaledQuantizeGeneral {
-                            x_off_f32: (arena.offset(x_id) / 4) as u32,
+                            x_off_f32: elem_off_u32(arena.offset(x_id)),
                             scale_byte_off: arena.offset(scale_id) as u64,
                             out_byte_off: arena.offset(node.id) as u64,
                             rows,
@@ -556,7 +558,7 @@ impl RocmExecutable {
                     schedule.push(Step::ScaledDequantizeGeneral {
                         codes_byte_off: arena.offset(codes_id) as u64,
                         scale_byte_off: arena.offset(scale_id) as u64,
-                        out_off_f32: (arena.offset(node.id) / 4) as u32,
+                        out_off_f32: elem_off_u32(arena.offset(node.id)),
                         rows,
                         cols,
                         fmt: format.kernel_id(),
@@ -575,9 +577,9 @@ impl RocmExecutable {
                         a_batch_stride: a_bs,
                         b_batch_stride: b_bs,
                         c_batch_stride: c_bs,
-                        a_off_f32: (arena.offset(a_id) / 4) as u32,
-                        b_off_f32: (arena.offset(b_id) / 4) as u32,
-                        c_off_f32: (arena.offset(node.id) / 4) as u32,
+                        a_off_f32: elem_off_u32(arena.offset(a_id)),
+                        b_off_f32: elem_off_u32(arena.offset(b_id)),
+                        c_off_f32: elem_off_u32(arena.offset(node.id)),
                         has_bias: 0,
                         bias_off_f32: 0,
                         act_id: 0xFFFF,
@@ -599,11 +601,11 @@ impl RocmExecutable {
                         a_batch_stride: a_bs,
                         b_batch_stride: b_bs,
                         c_batch_stride: c_bs,
-                        a_off_f32: (arena.offset(a_id) / 4) as u32,
-                        b_off_f32: (arena.offset(b_id) / 4) as u32,
-                        c_off_f32: (arena.offset(node.id) / 4) as u32,
+                        a_off_f32: elem_off_u32(arena.offset(a_id)),
+                        b_off_f32: elem_off_u32(arena.offset(b_id)),
+                        c_off_f32: elem_off_u32(arena.offset(node.id)),
                         has_bias: 1,
-                        bias_off_f32: (arena.offset(bias_id) / 4) as u32,
+                        bias_off_f32: elem_off_u32(arena.offset(bias_id)),
                         act_id,
                     });
                 }
@@ -631,7 +633,7 @@ impl RocmExecutable {
                         Some(a) => activation_op_id(*a),
                     };
                     let (has_res, res_off) = if *has_residual {
-                        (1u32, (arena.offset(node.inputs[3]) / 4) as u32)
+                        (1u32, elem_off_u32(arena.offset(node.inputs[3])))
                     } else {
                         (0u32, 0u32)
                     };
@@ -652,11 +654,11 @@ impl RocmExecutable {
                         dh: dilation[0] as u32,
                         dw: dilation[1] as u32,
                         groups: *groups as u32,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        w_off: (arena.offset(w_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        w_off: elem_off_u32(arena.offset(w_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         has_bias: 1,
-                        bias_off_f32: (arena.offset(bias_id) / 4) as u32,
+                        bias_off_f32: elem_off_u32(arena.offset(bias_id)),
                         act_id,
                         has_residual: has_res,
                         residual_off_f32: res_off,
@@ -704,9 +706,9 @@ impl RocmExecutable {
                     if !elide_expand.contains(&a_id) && !elide_expand.contains(&b_id) {
                         schedule.push(Step::Binary {
                             n: elems,
-                            a_off: (arena.offset(a_id) / 4) as u32,
-                            b_off: (arena.offset(b_id) / 4) as u32,
-                            c_off: (arena.offset(node.id) / 4) as u32,
+                            a_off: elem_off_u32(arena.offset(a_id)),
+                            b_off: elem_off_u32(arena.offset(b_id)),
+                            c_off: elem_off_u32(arena.offset(node.id)),
                             op: binary_op_id(*bop),
                         });
                         continue;
@@ -745,9 +747,9 @@ impl RocmExecutable {
                     meta_buffers.push(upload_meta(&ctx, &meta_data));
                     schedule.push(Step::BinaryBroadcast {
                         n: elems,
-                        a_off: (arena.offset(a_src) / 4) as u32,
-                        b_off: (arena.offset(b_src) / 4) as u32,
-                        c_off: (arena.offset(node.id) / 4) as u32,
+                        a_off: elem_off_u32(arena.offset(a_src)),
+                        b_off: elem_off_u32(arena.offset(b_src)),
+                        c_off: elem_off_u32(arena.offset(node.id)),
                         op: binary_op_id(*bop),
                         rank: rank as u32,
                         meta_idx,
@@ -756,36 +758,36 @@ impl RocmExecutable {
                 Op::Activation(act) => {
                     schedule.push(Step::Unary {
                         n: elems,
-                        in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         op: activation_op_id(*act),
                     });
                 }
                 Op::Compare(cop) => {
                     schedule.push(Step::Compare {
                         n: elems,
-                        a_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        b_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        c_off: (arena.offset(node.id) / 4) as u32,
+                        a_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        b_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        c_off: elem_off_u32(arena.offset(node.id)),
                         op: compare_op_id(*cop),
                     });
                 }
                 Op::Where => {
                     schedule.push(Step::Where {
                         n: elems,
-                        cond_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        x_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        y_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        cond_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        x_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        y_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::Fma => {
                     schedule.push(Step::Fma {
                         n: elems,
-                        a_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        b_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        c_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        a_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        b_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        c_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::BatchElementwiseRegion {
@@ -806,12 +808,12 @@ impl RocmExecutable {
                     let slice_shape = rlx_ir::batch_region_slice_shape(&node.shape);
                     let slice_elems = rlx_ir::batch_region_slice_elems(&node.shape, n)
                         .expect("batch region static shape");
-                    let base_dst_off = (arena.offset(node.id) / 4) as u32;
+                    let base_dst_off = elem_off_u32(arena.offset(node.id));
                     let use_single = rlx_ir::fk_batch_use_single_launch(n, *prologue);
                     if use_single {
                         let mut batch_input_offs = [0u32; 64];
                         for i in 0..n {
-                            batch_input_offs[i] = (arena.offset(node.inputs[i]) / 4) as u32;
+                            batch_input_offs[i] = elem_off_u32(arena.offset(node.inputs[i]));
                         }
                         let input_offs_meta = [0u32; 16];
                         let meta_arr = rlx_ir::encode_elementwise_region_meta(
@@ -843,7 +845,7 @@ impl RocmExecutable {
                     } else {
                         for i in 0..n {
                             let mut input_offs = [0u32; 16];
-                            input_offs[0] = (arena.offset(node.inputs[i]) / 4) as u32;
+                            input_offs[0] = elem_off_u32(arena.offset(node.inputs[i]));
                             let meta_arr = rlx_ir::encode_elementwise_region_meta(
                                 &input_offs,
                                 chain,
@@ -902,7 +904,7 @@ impl RocmExecutable {
                     }
                     let mut input_offs = [0u32; 16];
                     for (i, &id) in node.inputs.iter().enumerate() {
-                        input_offs[i] = (arena.offset(id) / 4) as u32;
+                        input_offs[i] = elem_off_u32(arena.offset(id));
                     }
                     let meta_arr = rlx_ir::encode_elementwise_region_meta(
                         &input_offs,
@@ -920,7 +922,7 @@ impl RocmExecutable {
                         len: elems,
                         num_inputs: *num_inputs,
                         num_steps: chain.len() as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
+                        dst_off: elem_off_u32(arena.offset(node.id)),
                         input_offs,
                         scalar_input_mask: *scalar_input_mask,
                         input_modulus: *input_modulus,
@@ -974,8 +976,8 @@ impl RocmExecutable {
                     schedule.push(Step::Reduce {
                         outer,
                         inner,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         op: reduce_op_id(*op),
                     });
                 }
@@ -992,8 +994,8 @@ impl RocmExecutable {
                         outer,
                         inner,
                         stride: 1,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::ReluBackward => {
@@ -1001,9 +1003,9 @@ impl RocmExecutable {
                     let dy_id = node.inputs[1];
                     schedule.push(Step::ReluBackward {
                         n: elems,
-                        x_off: (arena.offset(x_id) / 4) as u32,
-                        dy_off: (arena.offset(dy_id) / 4) as u32,
-                        dx_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(x_id)),
+                        dy_off: elem_off_u32(arena.offset(dy_id)),
+                        dx_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::ActivationBackward { kind } => {
@@ -1011,9 +1013,9 @@ impl RocmExecutable {
                     let dy_id = node.inputs[1];
                     schedule.push(Step::ActivationBackward {
                         n: elems,
-                        x_off: (arena.offset(x_id) / 4) as u32,
-                        dy_off: (arena.offset(dy_id) / 4) as u32,
-                        dx_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(x_id)),
+                        dy_off: elem_off_u32(arena.offset(dy_id)),
+                        dx_off: elem_off_u32(arena.offset(node.id)),
                         op: activation_op_id(*kind),
                     });
                 }
@@ -1030,9 +1032,9 @@ impl RocmExecutable {
                     schedule.push(Step::SoftmaxCrossEntropy {
                         outer,
                         inner,
-                        logits_off: (arena.offset(logits_id) / 4) as u32,
-                        targets_off: (arena.offset(targets_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        logits_off: elem_off_u32(arena.offset(logits_id)),
+                        targets_off: elem_off_u32(arena.offset(targets_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::SoftmaxCrossEntropyWithLogits => {
@@ -1048,9 +1050,9 @@ impl RocmExecutable {
                     schedule.push(Step::SoftmaxCrossEntropyWithLogits {
                         outer,
                         inner,
-                        logits_off: (arena.offset(logits_id) / 4) as u32,
-                        labels_off: (arena.offset(labels_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        logits_off: elem_off_u32(arena.offset(logits_id)),
+                        labels_off: elem_off_u32(arena.offset(labels_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::SoftmaxCrossEntropyBackward => {
@@ -1067,10 +1069,10 @@ impl RocmExecutable {
                     schedule.push(Step::SoftmaxCrossEntropyBackward {
                         outer,
                         inner,
-                        logits_off: (arena.offset(logits_id) / 4) as u32,
-                        labels_off: (arena.offset(labels_id) / 4) as u32,
-                        d_loss_off: (arena.offset(d_loss_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        logits_off: elem_off_u32(arena.offset(logits_id)),
+                        labels_off: elem_off_u32(arena.offset(labels_id)),
+                        d_loss_off: elem_off_u32(arena.offset(d_loss_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::LayerNorm { axis: _, eps } | Op::RmsNorm { axis: _, eps } => {
@@ -1091,10 +1093,10 @@ impl RocmExecutable {
                     schedule.push(Step::LayerNorm {
                         outer,
                         inner,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
-                        gamma_off: (arena.offset(gamma_id) / 4) as u32,
-                        beta_off: (arena.offset(beta_id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
+                        gamma_off: elem_off_u32(arena.offset(gamma_id)),
+                        beta_off: elem_off_u32(arena.offset(beta_id)),
                         eps_bits: eps.to_bits(),
                         op: if is_layer { 0 } else { 1 },
                     });
@@ -1114,12 +1116,12 @@ impl RocmExecutable {
                     schedule.push(Step::FusedResidualLn {
                         outer,
                         inner,
-                        in_off: (arena.offset(x_id) / 4) as u32,
-                        residual_off: (arena.offset(r_id) / 4) as u32,
-                        bias_off: (arena.offset(bias_id) / 4) as u32,
-                        gamma_off: (arena.offset(g_id) / 4) as u32,
-                        beta_off: (arena.offset(b_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(x_id)),
+                        residual_off: elem_off_u32(arena.offset(r_id)),
+                        bias_off: elem_off_u32(arena.offset(bias_id)),
+                        gamma_off: elem_off_u32(arena.offset(g_id)),
+                        beta_off: elem_off_u32(arena.offset(b_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         eps_bits: eps.to_bits(),
                         has_bias: if *has_bias { 1 } else { 0 },
                     });
@@ -1142,12 +1144,12 @@ impl RocmExecutable {
                     schedule.push(Step::FusedResidualRmsNorm {
                         outer,
                         inner,
-                        in_off: (arena.offset(x_id) / 4) as u32,
-                        residual_off: (arena.offset(r_id) / 4) as u32,
-                        bias_off: (arena.offset(bias_id) / 4) as u32,
-                        gamma_off: (arena.offset(g_id) / 4) as u32,
-                        beta_off: (arena.offset(b_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(x_id)),
+                        residual_off: elem_off_u32(arena.offset(r_id)),
+                        bias_off: elem_off_u32(arena.offset(bias_id)),
+                        gamma_off: elem_off_u32(arena.offset(g_id)),
+                        beta_off: elem_off_u32(arena.offset(b_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         eps_bits: eps.to_bits(),
                         has_bias: if *has_bias { 1 } else { 0 },
                     });
@@ -1181,10 +1183,10 @@ impl RocmExecutable {
                     schedule.push(Step::AdaLayerNorm {
                         outer,
                         inner,
-                        in_off: (arena.offset(x_id) / 4) as u32,
-                        scale_off: (arena.offset(scale_id) / 4) as u32,
-                        shift_off: (arena.offset(shift_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(x_id)),
+                        scale_off: elem_off_u32(arena.offset(scale_id)),
+                        shift_off: elem_off_u32(arena.offset(shift_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         eps_bits: eps.to_bits(),
                         layer_norm: u32::from(matches!(norm, rlx_ir::op::AdaNormKind::LayerNorm)),
                         meta_idx,
@@ -1218,10 +1220,10 @@ impl RocmExecutable {
                     schedule.push(Step::GatedResidual {
                         total,
                         inner,
-                        x_off: (arena.offset(x_id) / 4) as u32,
-                        y_off: (arena.offset(y_id) / 4) as u32,
-                        gate_off: (arena.offset(gate_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(x_id)),
+                        y_off: elem_off_u32(arena.offset(y_id)),
+                        gate_off: elem_off_u32(arena.offset(gate_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         meta_idx,
                     });
                 }
@@ -1246,10 +1248,10 @@ impl RocmExecutable {
                         mod_rows,
                         seq_per_mod,
                         inner,
-                        x_off: (arena.offset(x_id) / 4) as u32,
-                        scale_off: (arena.offset(scale_id) / 4) as u32,
-                        dy_off: (arena.offset(dy_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(x_id)),
+                        scale_off: elem_off_u32(arena.offset(scale_id)),
+                        dy_off: elem_off_u32(arena.offset(dy_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         eps_bits: eps.to_bits(),
                         layer_norm: u32::from(matches!(norm, rlx_ir::op::AdaNormKind::LayerNorm)),
                     });
@@ -1282,10 +1284,10 @@ impl RocmExecutable {
                         mod_rows,
                         seq_per_mod,
                         inner,
-                        y_off: (arena.offset(y_id) / 4) as u32,
-                        gate_off: (arena.offset(gate_id) / 4) as u32,
-                        dy_off: (arena.offset(dy_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        y_off: elem_off_u32(arena.offset(y_id)),
+                        gate_off: elem_off_u32(arena.offset(gate_id)),
+                        dy_off: elem_off_u32(arena.offset(dy_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::Gather { axis } => {
@@ -1318,9 +1320,9 @@ impl RocmExecutable {
                             n_idx,
                             dim,
                             vocab,
-                            in_off: (arena.offset(table_id) / 4) as u32,
-                            idx_off: (arena.offset(idx_id) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            in_off: elem_off_u32(arena.offset(table_id)),
+                            idx_off: elem_off_u32(arena.offset(idx_id)),
+                            out_off: elem_off_u32(arena.offset(node.id)),
                         });
                     } else {
                         let table_shape = graph.node(table_id).shape.dims();
@@ -1346,9 +1348,9 @@ impl RocmExecutable {
                             axis_dim,
                             num_idx,
                             trailing,
-                            table_off: (arena.offset(table_id) / 4) as u32,
-                            idx_off: (arena.offset(idx_id) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            table_off: elem_off_u32(arena.offset(table_id)),
+                            idx_off: elem_off_u32(arena.offset(idx_id)),
+                            out_off: elem_off_u32(arena.offset(node.id)),
                         });
                     }
                 }
@@ -1386,8 +1388,8 @@ impl RocmExecutable {
                         _ => 1,
                     };
                     schedule.push(Step::KvAppend {
-                        src_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
+                        src_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        dst_off: elem_off_u32(arena.offset(node.id)),
                         outer: outer as u32,
                         seq_cap: seq_cap as u32,
                         pos: *pos as u32,
@@ -1426,8 +1428,8 @@ impl RocmExecutable {
                         axis_in_size: axis_in,
                         axis_out_size: *len as u32,
                         start: *start as u32,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::Transpose { perm } => {
@@ -1471,8 +1473,8 @@ impl RocmExecutable {
                     schedule.push(Step::Transpose {
                         rank: rank as u32,
                         out_total: elems * lanes,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         meta_idx,
                     });
                 }
@@ -1546,8 +1548,8 @@ impl RocmExecutable {
                     schedule.push(Step::Expand {
                         rank: rank as u32,
                         out_total: elems * lanes,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         meta_idx,
                     });
                 }
@@ -1594,8 +1596,8 @@ impl RocmExecutable {
                             axis_in_size: axis_in,
                             axis_out_size,
                             start,
-                            in_off: (arena.offset(in_id) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            in_off: elem_off_u32(arena.offset(in_id)),
+                            out_off: elem_off_u32(arena.offset(node.id)),
                         });
                         start += axis_in;
                     }
@@ -1689,7 +1691,7 @@ impl RocmExecutable {
                         )
                     };
                     let (q_off, k_off, v_off) = if let Some((parent, head_width)) = packed_parent {
-                        let p = (arena.offset(parent) / 4) as u32;
+                        let p = elem_off_u32(arena.offset(parent));
                         (
                             p,
                             p.saturating_add(head_width),
@@ -1697,17 +1699,19 @@ impl RocmExecutable {
                         )
                     } else {
                         (
-                            (arena.offset(q_id) / 4) as u32,
-                            (arena.offset(k_id) / 4) as u32,
-                            (arena.offset(v_id) / 4) as u32,
+                            elem_off_u32(arena.offset(q_id)),
+                            elem_off_u32(arena.offset(k_id)),
+                            elem_off_u32(arena.offset(v_id)),
                         )
                     };
                     let (mask_kind_id, mask_off, window) = match mask_kind {
                         MaskKind::None => (0u32, 0u32, 0u32),
                         MaskKind::Causal => (1u32, 0u32, 0u32),
-                        MaskKind::Custom => (2u32, (arena.offset(node.inputs[3]) / 4) as u32, 0u32),
+                        MaskKind::Custom => {
+                            (2u32, elem_off_u32(arena.offset(node.inputs[3])), 0u32)
+                        }
                         MaskKind::SlidingWindow(w) => (3u32, 0u32, *w as u32),
-                        MaskKind::Bias => (4u32, (arena.offset(node.inputs[3]) / 4) as u32, 0u32),
+                        MaskKind::Bias => (4u32, elem_off_u32(arena.offset(node.inputs[3])), 0u32),
                     };
                     schedule.push(Step::Attention {
                         batch,
@@ -1718,7 +1722,7 @@ impl RocmExecutable {
                         q_off,
                         k_off,
                         v_off,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         mask_off,
                         mask_kind: mask_kind_id,
                         scale_bits: scale.to_bits(),
@@ -1788,9 +1792,11 @@ impl RocmExecutable {
                     let (mask_kind_id, mask_off, window) = match mask_kind {
                         MaskKind::None => (0u32, 0u32, 0u32),
                         MaskKind::Causal => (1u32, 0u32, 0u32),
-                        MaskKind::Custom => (2u32, (arena.offset(node.inputs[4]) / 4) as u32, 0u32),
+                        MaskKind::Custom => {
+                            (2u32, elem_off_u32(arena.offset(node.inputs[4])), 0u32)
+                        }
                         MaskKind::SlidingWindow(w) => (3u32, 0u32, *w as u32),
-                        MaskKind::Bias => (4u32, (arena.offset(node.inputs[4]) / 4) as u32, 0u32),
+                        MaskKind::Bias => (4u32, elem_off_u32(arena.offset(node.inputs[4])), 0u32),
                     };
                     let wrt_id = match wrt {
                         AttentionBwdWrt::Query => 0u32,
@@ -1803,11 +1809,11 @@ impl RocmExecutable {
                         seq_q,
                         seq_k,
                         head_dim: hd,
-                        q_off: (arena.offset(q_id) / 4) as u32,
-                        k_off: (arena.offset(k_id) / 4) as u32,
-                        v_off: (arena.offset(v_id) / 4) as u32,
-                        dy_off: (arena.offset(dy_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        q_off: elem_off_u32(arena.offset(q_id)),
+                        k_off: elem_off_u32(arena.offset(k_id)),
+                        v_off: elem_off_u32(arena.offset(v_id)),
+                        dy_off: elem_off_u32(arena.offset(dy_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         mask_off,
                         mask_kind: mask_kind_id,
                         scale_bits: scale.to_bits(),
@@ -1864,10 +1870,10 @@ impl RocmExecutable {
                         // Partial rotary: rotate only n_rot dims (Gemma); == half for
                         // full rope (qwen/llama). Mirrors rlx-cuda's Step::Rope.
                         rot_half: (*n_rot / 2) as u32,
-                        in_off: (arena.offset(x_id) / 4) as u32,
-                        cos_off: (arena.offset(cos_id) / 4) as u32,
-                        sin_off: (arena.offset(sin_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(x_id)),
+                        cos_off: elem_off_u32(arena.offset(cos_id)),
+                        sin_off: elem_off_u32(arena.offset(sin_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         last_dim: last as u32,
                         interleaved,
                     });
@@ -1884,8 +1890,8 @@ impl RocmExecutable {
                     schedule.push(Step::Cumsum {
                         outer,
                         inner,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         exclusive: if *exclusive { 1 } else { 0 },
                     });
                 }
@@ -1901,8 +1907,8 @@ impl RocmExecutable {
                     schedule.push(Step::CumScan {
                         outer,
                         inner,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         exclusive: if *exclusive { 1 } else { 0 },
                         is_max: matches!(node.op, Op::CumMax { .. }) as u32,
                     });
@@ -1920,8 +1926,8 @@ impl RocmExecutable {
                         outer,
                         inner,
                         k: *k as u32,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::GroupedMatMul => {
@@ -1944,10 +1950,10 @@ impl RocmExecutable {
                         k,
                         n,
                         num_experts: ne,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        w_off: (arena.offset(w_id) / 4) as u32,
-                        idx_off: (arena.offset(idx_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        w_off: elem_off_u32(arena.offset(w_id)),
+                        idx_off: elem_off_u32(arena.offset(idx_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::ScatterAdd { axis } => {
@@ -1974,12 +1980,12 @@ impl RocmExecutable {
                         .max(1);
                     let out_dim = out_dims[0].unwrap_static() as u32;
                     let out_total = out_dim * trailing;
-                    let out_off = (arena.offset(node.id) / 4) as u32;
+                    let out_off = elem_off_u32(arena.offset(node.id));
                     schedule.push(Step::ScatterAddZero { out_off, out_total });
                     schedule.push(Step::ScatterAddAcc {
                         out_off,
-                        upd_off: (arena.offset(upd_id) / 4) as u32,
-                        idx_off: (arena.offset(idx_id) / 4) as u32,
+                        upd_off: elem_off_u32(arena.offset(upd_id)),
+                        idx_off: elem_off_u32(arena.offset(idx_id)),
                         num_updates,
                         trailing,
                         out_dim,
@@ -2056,11 +2062,11 @@ impl RocmExecutable {
                             n,
                             block_size,
                             scheme_id,
-                            x_off: (arena.offset(x_id) / 4) as u32,
-                            w_off: (arena.offset(w_id) / 4) as u32,
-                            scale_off: (arena.offset(scale_id) / 4) as u32,
-                            zp_off: (arena.offset(zp_id) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            x_off: elem_off_u32(arena.offset(x_id)),
+                            w_off: elem_off_u32(arena.offset(w_id)),
+                            scale_off: elem_off_u32(arena.offset(scale_id)),
+                            zp_off: elem_off_u32(arena.offset(zp_id)),
+                            out_off: elem_off_u32(arena.offset(node.id)),
                         });
                     }
                 }
@@ -2151,12 +2157,12 @@ impl RocmExecutable {
                         seq: in_dims[1].unwrap_static() as u32,
                         hidden: in_dims[2].unwrap_static() as u32,
                         state_size: *state_size as u32,
-                        x_off: (arena.offset(x_id) / 4) as u32,
-                        delta_off: (arena.offset(dt_id) / 4) as u32,
-                        a_off: (arena.offset(a_id) / 4) as u32,
-                        b_off: (arena.offset(b_id) / 4) as u32,
-                        c_off: (arena.offset(c_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(x_id)),
+                        delta_off: elem_off_u32(arena.offset(dt_id)),
+                        a_off: elem_off_u32(arena.offset(a_id)),
+                        b_off: elem_off_u32(arena.offset(b_id)),
+                        c_off: elem_off_u32(arena.offset(c_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::Fft { inverse, norm, .. } => {
@@ -2244,8 +2250,8 @@ impl RocmExecutable {
                     .unwrap_or(false);
                     if use_gpu {
                         schedule.push(Step::WelchPeaksGpu {
-                            spec_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                            dst_off: (arena.offset(node.id) / 4) as u32,
+                            spec_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            dst_off: elem_off_u32(arena.offset(node.id)),
                             welch_batch: meta.welch_batch as u32,
                             n_fft: meta.n_fft as u32,
                             n_segments: meta.n_segments as u32,
@@ -2271,12 +2277,12 @@ impl RocmExecutable {
                         "rlx-rocm Op::FftButterflyStage requires F32 state"
                     );
                     schedule.push(Step::FftButterflyStage {
-                        state_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
-                        gate_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        rev_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        tw_re_off: (arena.offset(node.inputs[3]) / 4) as u32,
-                        tw_im_off: (arena.offset(node.inputs[4]) / 4) as u32,
+                        state_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
+                        gate_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        rev_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        tw_re_off: elem_off_u32(arena.offset(node.inputs[3])),
+                        tw_im_off: elem_off_u32(arena.offset(node.inputs[4])),
                         batch: state_shape.dim(0).unwrap_static() as u32,
                         n_fft: *n_fft,
                         stage: *stage,
@@ -2392,8 +2398,8 @@ impl RocmExecutable {
                 } => {
                     let in_shape = &graph.node(node.inputs[0]).shape;
                     schedule.push(Step::AxialRope2d {
-                        in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         batch: in_shape.dim(0).unwrap_static() as u32,
                         seq: in_shape.dim(1).unwrap_static() as u32,
                         hidden: in_shape.dim(2).unwrap_static() as u32,
@@ -2704,9 +2710,9 @@ impl RocmExecutable {
                         let n = attrs.len().min(20);
                         attr_buf[..n].copy_from_slice(&attrs[..n]);
                         schedule.push(Step::Llada2GroupLimitedGate {
-                            sig_off: (arena.offset(sig_id) / 4) as u32,
-                            route_off: (arena.offset(route_id) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            sig_off: elem_off_u32(arena.offset(sig_id)),
+                            route_off: elem_off_u32(arena.offset(route_id)),
+                            out_off: elem_off_u32(arena.offset(node.id)),
                             n_elems,
                             attrs: attr_buf,
                         });
@@ -2716,8 +2722,8 @@ impl RocmExecutable {
                         let n = graph.node(pw_id).shape.dims()[0].unwrap_static() as u32;
                         let k = u32::from_le_bytes(attrs[..4].try_into().unwrap());
                         schedule.push(Step::UmapKnn {
-                            pairwise_off: (arena.offset(pw_id) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            pairwise_off: elem_off_u32(arena.offset(pw_id)),
+                            out_off: elem_off_u32(arena.offset(node.id)),
                             n,
                             k,
                         });
@@ -2728,13 +2734,13 @@ impl RocmExecutable {
                             .iter()
                             .map(|&id| {
                                 let len = graph.node(id).shape.num_elements().unwrap() as u32;
-                                ((arena.offset(id) / 4) as u32, len)
+                                (elem_off_u32(arena.offset(id)), len)
                             })
                             .collect();
                         let out_len = node.shape.num_elements().unwrap() as u32;
                         schedule.push(Step::MsDeformAttnHost {
                             in_offs,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            out_off: elem_off_u32(arena.offset(node.id)),
                             out_len,
                             attrs: attrs.clone(),
                         });
@@ -2749,9 +2755,9 @@ impl RocmExecutable {
                         let out_len = node.shape.num_elements().unwrap() as u32;
                         schedule.push(Step::CollectiveHost {
                             name: n.to_string(),
-                            in_off: (arena.offset(in_id) / 4) as u32,
+                            in_off: elem_off_u32(arena.offset(in_id)),
                             in_len,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            out_off: elem_off_u32(arena.offset(node.id)),
                             out_len,
                             attrs: attrs.clone(),
                         });
@@ -2768,14 +2774,14 @@ impl RocmExecutable {
                             .iter()
                             .map(|&id| {
                                 (
-                                    (arena.offset(id) / 4) as u32,
+                                    elem_off_u32(arena.offset(id)),
                                     graph.node(id).shape.num_elements().unwrap_or(0) as u32,
                                 )
                             })
                             .collect();
                         schedule.push(Step::RocmGpuKernel {
                             name: other.to_string(),
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            out_off: elem_off_u32(arena.offset(node.id)),
                             out_len: node.shape.num_elements().unwrap_or(0) as u32,
                             in_offs,
                         });
@@ -2952,10 +2958,10 @@ impl RocmExecutable {
                 Op::LayerNorm2d { eps } => {
                     let in_shape = &graph.node(node.inputs[0]).shape;
                     schedule.push(Step::LayerNorm2d {
-                        src_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        g_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        b_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
+                        src_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        g_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        b_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        dst_off: elem_off_u32(arena.offset(node.id)),
                         n: in_shape.dim(0).unwrap_static() as u32,
                         c: in_shape.dim(1).unwrap_static() as u32,
                         h: in_shape.dim(2).unwrap_static() as u32,
@@ -2974,9 +2980,9 @@ impl RocmExecutable {
                     let in_shape = &graph.node(node.inputs[0]).shape;
                     let out_shape = &node.shape;
                     schedule.push(Step::ConvTranspose2d {
-                        src_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        w_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
+                        src_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        w_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        dst_off: elem_off_u32(arena.offset(node.id)),
                         n: in_shape.dim(0).unwrap_static() as u32,
                         c_in: in_shape.dim(1).unwrap_static() as u32,
                         h: in_shape.dim(2).unwrap_static() as u32,
@@ -3030,9 +3036,9 @@ impl RocmExecutable {
                         dh: dilation[1] as u32,
                         dw: dilation[2] as u32,
                         groups: (*groups).max(1) as u32,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        w_off: (arena.offset(w_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        w_off: elem_off_u32(arena.offset(w_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::FusedSwiGLU {
@@ -3042,8 +3048,8 @@ impl RocmExecutable {
                     let n_half = node.shape.dim(node.shape.rank() - 1).unwrap_static() as u32;
                     let total = node.shape.num_elements().unwrap() as u32;
                     schedule.push(Step::FusedSwiGLU {
-                        in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         n_half,
                         total,
                         gate_first: if *gate_first { 1 } else { 0 },
@@ -3052,11 +3058,12 @@ impl RocmExecutable {
                 Op::GroupNorm { num_groups, eps } => {
                     let in_shape = &graph.node(node.inputs[0]).shape;
                     schedule.push(Step::GroupNorm {
-                        src_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        g_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        b_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        dst_off: (arena.offset(gn_act.get(&node.id).map_or(node.id, |f| f.out)) / 4)
-                            as u32,
+                        src_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        g_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        b_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        dst_off: elem_off_u32(
+                            arena.offset(gn_act.get(&node.id).map_or(node.id, |f| f.out)),
+                        ),
                         n: in_shape.dim(0).unwrap_static() as u32,
                         c: in_shape.dim(1).unwrap_static() as u32,
                         // Every axis after the channels, as one plane: the
@@ -3078,12 +3085,12 @@ impl RocmExecutable {
                     let channels = in_shape.dim(rank - 1).unwrap_static() as u32;
                     let total = in_shape.num_elements().unwrap_or(0) as u32;
                     schedule.push(Step::BatchNormInference {
-                        src_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        g_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        b_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        mean_off: (arena.offset(node.inputs[3]) / 4) as u32,
-                        var_off: (arena.offset(node.inputs[4]) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
+                        src_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        g_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        b_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        mean_off: elem_off_u32(arena.offset(node.inputs[3])),
+                        var_off: elem_off_u32(arena.offset(node.inputs[4])),
+                        dst_off: elem_off_u32(arena.offset(node.id)),
                         count: total / channels.max(1),
                         channels,
                         eps_bits: eps.to_bits(),
@@ -3095,10 +3102,10 @@ impl RocmExecutable {
                     let channels = x_shape.dim(rank - 1).unwrap_static() as u32;
                     let total = x_shape.num_elements().unwrap_or(0) as u32;
                     schedule.push(Step::BatchNormInferenceBackwardInput {
-                        gamma_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        var_off: (arena.offset(node.inputs[3]) / 4) as u32,
-                        dy_off: (arena.offset(node.inputs[4]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        gamma_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        var_off: elem_off_u32(arena.offset(node.inputs[3])),
+                        dy_off: elem_off_u32(arena.offset(node.inputs[4])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         count: total / channels.max(1),
                         channels,
                         eps_bits: eps.to_bits(),
@@ -3110,11 +3117,11 @@ impl RocmExecutable {
                     let channels = x_shape.dim(rank - 1).unwrap_static() as u32;
                     let total = x_shape.num_elements().unwrap_or(0) as u32;
                     schedule.push(Step::BatchNormInferenceBackwardGamma {
-                        x_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        mean_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        var_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        dy_off: (arena.offset(node.inputs[3]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        mean_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        var_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        dy_off: elem_off_u32(arena.offset(node.inputs[3])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         count: total / channels.max(1),
                         channels,
                         eps_bits: eps.to_bits(),
@@ -3126,8 +3133,8 @@ impl RocmExecutable {
                     let channels = dy_shape.dim(rank - 1).unwrap_static() as u32;
                     let total = dy_shape.num_elements().unwrap_or(0) as u32;
                     schedule.push(Step::BatchNormInferenceBackwardBeta {
-                        dy_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        dy_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         count: total / channels.max(1),
                         channels,
                     });
@@ -3145,10 +3152,10 @@ impl RocmExecutable {
                     match &node.op {
                         Op::GroupNormBackwardInput { .. } => {
                             schedule.push(Step::GroupNormBackwardInput {
-                                x_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                                gamma_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                                dy_off: (arena.offset(node.inputs[3]) / 4) as u32,
-                                out_off: (arena.offset(node.id) / 4) as u32,
+                                x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                                gamma_off: elem_off_u32(arena.offset(node.inputs[1])),
+                                dy_off: elem_off_u32(arena.offset(node.inputs[3])),
+                                out_off: elem_off_u32(arena.offset(node.id)),
                                 n,
                                 c,
                                 h,
@@ -3159,9 +3166,9 @@ impl RocmExecutable {
                         }
                         Op::GroupNormBackwardGamma { .. } => {
                             schedule.push(Step::GroupNormBackwardGamma {
-                                x_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                                dy_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                                out_off: (arena.offset(node.id) / 4) as u32,
+                                x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                                dy_off: elem_off_u32(arena.offset(node.inputs[1])),
+                                out_off: elem_off_u32(arena.offset(node.id)),
                                 n,
                                 c,
                                 h,
@@ -3172,8 +3179,8 @@ impl RocmExecutable {
                         }
                         Op::GroupNormBackwardBeta { .. } => {
                             schedule.push(Step::GroupNormBackwardBeta {
-                                dy_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                                out_off: (arena.offset(node.id) / 4) as u32,
+                                dy_off: elem_off_u32(arena.offset(node.inputs[1])),
+                                out_off: elem_off_u32(arena.offset(node.id)),
                                 n,
                                 c,
                                 h,
@@ -3188,10 +3195,10 @@ impl RocmExecutable {
                     let h = x_shape.dim(x_shape.rank() - 1).unwrap_static() as u32;
                     let rows = (x_shape.num_elements().unwrap() / h.max(1) as usize) as u32;
                     schedule.push(Step::LayerNormBackwardInput {
-                        x_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        gamma_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        dy_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        gamma_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        dy_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         rows,
                         h,
                         eps_bits: eps.to_bits(),
@@ -3202,9 +3209,9 @@ impl RocmExecutable {
                     let h = x_shape.dim(x_shape.rank() - 1).unwrap_static() as u32;
                     let rows = (x_shape.num_elements().unwrap() / h.max(1) as usize) as u32;
                     schedule.push(Step::LayerNormBackwardGamma {
-                        x_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        dy_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        dy_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         rows,
                         h,
                         eps_bits: eps.to_bits(),
@@ -3226,12 +3233,12 @@ impl RocmExecutable {
                         rlx_ir::double_single::DfPlan::from_pair_shapes(op, &refs, &dims(node.id))
                             .unwrap_or_else(|e| panic!("rlx-rocm: {e}"));
                     let mut args = rlx_gpu_kernels::DfArgs::from_plan(op, &plan);
-                    args.a_off = (arena.offset(node.inputs[0]) / 4) as u32;
+                    args.a_off = elem_off_u32(arena.offset(node.inputs[0]));
                     args.b_off = node
                         .inputs
                         .get(1)
-                        .map_or(args.a_off, |&b| (arena.offset(b) / 4) as u32);
-                    args.out_off = (arena.offset(node.id) / 4) as u32;
+                        .map_or(args.a_off, |&b| elem_off_u32(arena.offset(b)));
+                    args.out_off = elem_off_u32(arena.offset(node.id));
                     schedule.push(Step::DoubleSingle { args });
                 }
                 Op::RoundToFormat { format, scaling } => {
@@ -3243,12 +3250,12 @@ impl RocmExecutable {
                         FormatScaling::FineBlock(b) => (3, (*b).max(1)),
                     };
                     schedule.push(Step::RoundToFormat {
-                        in_off: (arena.offset(node.inputs[0]) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(node.inputs[0])),
                         amax_off: node
                             .inputs
                             .get(1)
-                            .map_or(0, |&a| (arena.offset(a) / 4) as u32),
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                            .map_or(0, |&a| elem_off_u32(arena.offset(a))),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         n: node.shape.num_elements().unwrap() as u32,
                         last_dim: node
                             .shape
@@ -3295,9 +3302,9 @@ impl RocmExecutable {
                     match scale_mode {
                         ScaleMode::Fixed => {
                             schedule.push(Step::FakeQuantizeFixed {
-                                in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                                scale_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                                out_off: (arena.offset(node.id) / 4) as u32,
+                                in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                                scale_off: elem_off_u32(arena.offset(node.inputs[1])),
+                                out_off: elem_off_u32(arena.offset(node.id)),
                                 n,
                                 chan_dim,
                                 inner,
@@ -3306,8 +3313,8 @@ impl RocmExecutable {
                         }
                         ScaleMode::PerBatch => {
                             schedule.push(Step::FakeQuantizePerBatch {
-                                in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                                out_off: (arena.offset(node.id) / 4) as u32,
+                                in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                                out_off: elem_off_u32(arena.offset(node.id)),
                                 n,
                                 chan_dim,
                                 inner,
@@ -3316,9 +3323,9 @@ impl RocmExecutable {
                         }
                         ScaleMode::EMA { decay } => {
                             schedule.push(Step::FakeQuantizeEma {
-                                in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                                scale_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                                out_off: (arena.offset(node.id) / 4) as u32,
+                                in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                                scale_off: elem_off_u32(arena.offset(node.inputs[1])),
+                                out_off: elem_off_u32(arena.offset(node.id)),
                                 n,
                                 chan_dim,
                                 inner,
@@ -3347,9 +3354,9 @@ impl RocmExecutable {
                         }
                     };
                     schedule.push(Step::FakeQuantizeFixed {
-                        in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        scale_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        scale_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         n: node.shape.num_elements().unwrap() as u32,
                         chan_dim: chan_dim as u32,
                         inner: inner as u32,
@@ -3375,10 +3382,10 @@ impl RocmExecutable {
                         }
                     };
                     schedule.push(Step::FakeQuantizeLsqBwdX {
-                        x_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        scale_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        dy_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        dx_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        scale_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        dy_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        dx_off: elem_off_u32(arena.offset(node.id)),
                         n: node.shape.num_elements().unwrap() as u32,
                         chan_dim: chan_dim as u32,
                         inner: inner as u32,
@@ -3405,10 +3412,10 @@ impl RocmExecutable {
                         }
                     };
                     schedule.push(Step::FakeQuantizeLsqBwdScale {
-                        x_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        scale_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        dy_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                        dscale_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        scale_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        dy_off: elem_off_u32(arena.offset(node.inputs[2])),
+                        dscale_off: elem_off_u32(arena.offset(node.id)),
                         n: in_shape.num_elements().unwrap() as u32,
                         chan_dim: chan_dim as u32,
                         inner: inner as u32,
@@ -3441,9 +3448,9 @@ impl RocmExecutable {
                         }
                     };
                     schedule.push(Step::FakeQuantizeBackward {
-                        x_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        dy_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                        dx_off: (arena.offset(node.id) / 4) as u32,
+                        x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        dy_off: elem_off_u32(arena.offset(node.inputs[1])),
+                        dx_off: elem_off_u32(arena.offset(node.id)),
                         n: node.shape.num_elements().unwrap() as u32,
                         chan_dim: chan_dim as u32,
                         inner: inner as u32,
@@ -3478,7 +3485,7 @@ impl RocmExecutable {
                     let meta_idx = meta_buffers.len();
                     meta_buffers.push(meta);
                     schedule.push(Step::QuantizeI8 {
-                        in_off: (arena.offset(node.inputs[0]) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(node.inputs[0])),
                         q_byte_off: arena.offset(node.id) as u64,
                         n: node.shape.num_elements().unwrap() as u32,
                         chan_dim: chan_dim as u32,
@@ -3514,7 +3521,7 @@ impl RocmExecutable {
                     meta_buffers.push(meta);
                     schedule.push(Step::DequantizeI8 {
                         q_byte_off: arena.offset(node.inputs[0]) as u64,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        out_off: elem_off_u32(arena.offset(node.id)),
                         n: node.shape.num_elements().unwrap() as u32,
                         chan_dim: chan_dim as u32,
                         inner: inner as u32,
@@ -3535,7 +3542,7 @@ impl RocmExecutable {
                         n: w_shape.dim(1).unwrap_static() as u32,
                         x_byte_off: arena.offset(node.inputs[0]) as u64,
                         w_byte_off: arena.offset(node.inputs[1]) as u64,
-                        bias_off: (arena.offset(node.inputs[2]) / 4) as u32,
+                        bias_off: elem_off_u32(arena.offset(node.inputs[2])),
                         out_byte_off: arena.offset(node.id) as u64,
                         x_zp: *x_zp,
                         w_zp: *w_zp,
@@ -3575,7 +3582,7 @@ impl RocmExecutable {
                         groups: *groups as u32,
                         x_byte_off: arena.offset(node.inputs[0]) as u64,
                         w_byte_off: arena.offset(node.inputs[1]) as u64,
-                        bias_off: (arena.offset(node.inputs[2]) / 4) as u32,
+                        bias_off: elem_off_u32(arena.offset(node.inputs[2])),
                         out_byte_off: arena.offset(node.id) as u64,
                         x_zp: *x_zp,
                         w_zp: *w_zp,
@@ -3586,8 +3593,8 @@ impl RocmExecutable {
                 Op::ResizeNearest2x => {
                     let in_shape = &graph.node(node.inputs[0]).shape;
                     schedule.push(Step::ResizeNearest2x {
-                        src_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
+                        src_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        dst_off: elem_off_u32(arena.offset(node.id)),
                         n: in_shape.dim(0).unwrap_static() as u32,
                         c: in_shape.dim(1).unwrap_static() as u32,
                         h: in_shape.dim(2).unwrap_static() as u32,
@@ -3608,8 +3615,8 @@ impl RocmExecutable {
                 {
                     let in_shape = &graph.node(node.inputs[0]).shape;
                     schedule.push(Step::ResizeNearest2x {
-                        src_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
+                        src_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        dst_off: elem_off_u32(arena.offset(node.id)),
                         n: in_shape.dim(0).unwrap_static() as u32,
                         c: in_shape.dim(1).unwrap_static() as u32,
                         h: in_shape.dim(2).unwrap_static() as u32,
@@ -3619,8 +3626,8 @@ impl RocmExecutable {
                 Op::Interpolate3d { size } => {
                     let in_shape = &graph.node(node.inputs[0]).shape;
                     schedule.push(Step::Interpolate3d {
-                        src_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
+                        src_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        dst_off: elem_off_u32(arena.offset(node.id)),
                         n: in_shape.dim(0).unwrap_static() as u32,
                         c: in_shape.dim(1).unwrap_static() as u32,
                         d_in: in_shape.dim(2).unwrap_static() as u32,
@@ -3643,8 +3650,8 @@ impl RocmExecutable {
                     let out_dims = node.shape.dims();
                     // Pool kernels use their own legend; see `pool_op_id`.
                     let op_id = pool_op_id(*kind);
-                    let in_off = (arena.offset(in_id) / 4) as u32;
-                    let out_off = (arena.offset(node.id) / 4) as u32;
+                    let in_off = elem_off_u32(arena.offset(in_id));
+                    let out_off = elem_off_u32(arena.offset(node.id));
                     match kernel_size.len() {
                         1 => schedule.push(Step::Pool1d {
                             n: in_dims[0].unwrap_static() as u32,
@@ -3712,9 +3719,9 @@ impl RocmExecutable {
                     let in_dims = graph.node(in_id).shape.dims();
                     let w_dims = graph.node(w_id).shape.dims();
                     let out_dims = node.shape.dims();
-                    let in_off = (arena.offset(in_id) / 4) as u32;
-                    let w_off = (arena.offset(w_id) / 4) as u32;
-                    let out_off = (arena.offset(node.id) / 4) as u32;
+                    let in_off = elem_off_u32(arena.offset(in_id));
+                    let w_off = elem_off_u32(arena.offset(w_id));
+                    let out_off = elem_off_u32(arena.offset(node.id));
                     match kernel_size.len() {
                         1 => schedule.push(Step::Conv1d {
                             n: in_dims[0].unwrap_static() as u32,
@@ -3821,9 +3828,9 @@ impl RocmExecutable {
                         dh: dilation[1] as u32,
                         dw: dilation[2] as u32,
                         groups: *groups as u32,
-                        in_off: (arena.offset(in_id) / 4) as u32,
-                        w_off: (arena.offset(w_id) / 4) as u32,
-                        out_off: (arena.offset(node.id) / 4) as u32,
+                        in_off: elem_off_u32(arena.offset(in_id)),
+                        w_off: elem_off_u32(arena.offset(w_id)),
+                        out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
                 Op::Sample {
@@ -3847,15 +3854,15 @@ impl RocmExecutable {
                         schedule.push(Step::Argmax {
                             outer,
                             inner,
-                            in_off: (arena.offset(in_id) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            in_off: elem_off_u32(arena.offset(in_id)),
+                            out_off: elem_off_u32(arena.offset(node.id)),
                         });
                     } else {
                         schedule.push(Step::Sample {
                             outer,
                             inner,
-                            in_off: (arena.offset(in_id) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
+                            in_off: elem_off_u32(arena.offset(in_id)),
+                            out_off: elem_off_u32(arena.offset(node.id)),
                             top_k: *top_k as u32,
                             top_p_bits: top_p.to_bits(),
                             temp_bits: temperature.to_bits(),
@@ -4399,7 +4406,15 @@ impl RocmExecutable {
             }
         }
 
+        // The static packs' steps, where fusing leaves them.
+        let concats = concat_positions(&schedule);
         let schedule = fuse_elementwise_chains(schedule);
+        let static_once_steps = concats
+            .into_iter()
+            .zip(concat_positions(&schedule))
+            .filter(|(was, _)| static_once_steps.contains(was))
+            .map(|(_, now)| now)
+            .collect();
         let blas = rocm_blas();
         let blas_lt = rocm_blas_lt();
         let blas_lt_workspace = if blas_lt.is_some() {

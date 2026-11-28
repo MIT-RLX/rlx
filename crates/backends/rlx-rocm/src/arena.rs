@@ -307,6 +307,7 @@ pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> Memory
     // skipping is the worst of both worlds — it pays the residency and buys
     // nothing. `RLX_STATIC_WEIGHT_PACK=0` gives back the ~940 MB (measured on a
     // 28-layer decode graph, roughly +67% arena) along with the recompute.
+    let mut packs: HashSet<NodeId> = HashSet::new();
     if rlx_opt::memory::static_weight_pack_skip_enabled() {
         let last = schedule.len();
         let mut memo: HashMap<NodeId, bool> = HashMap::new();
@@ -322,6 +323,7 @@ pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> Memory
             }
             let root = *alias_of.get(&node.id).unwrap_or(&node.id);
             death.entry(root).and_modify(|d| *d = last).or_insert(last);
+            packs.insert(root);
         }
     }
 
@@ -381,10 +383,13 @@ pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> Memory
         // output here: the graph ran, the convolution overwrote the slope, and
         // every negative activation came out scaled by whatever was there.
         // Positive activations were untouched, so the result looked plausible.
-        let fresh_only = matches!(
-            graph.node(*id).op,
-            Op::Input { .. } | Op::Param { .. } | Op::Constant { .. }
-        );
+        // A static weight pack is the same case from run 2 on: whatever dies
+        // before it is built is written again, over a pack that is not.
+        let fresh_only = packs.contains(id)
+            || matches!(
+                graph.node(*id).op,
+                Op::Input { .. } | Op::Param { .. } | Op::Constant { .. }
+            );
         let mut recycled = false;
         let offset = match (reuse && !fresh_only)
             .then(|| free.iter().position(|&(_, len)| len >= size))
@@ -490,16 +495,34 @@ impl Arena {
         n_elems: usize,
         dtype: HalfDtype,
     ) -> usize {
+        // Set again: its own place, unless it outgrew it.
+        if let Some(&(off, _)) = self.half_offsets.get(&id) {
+            let others = self.half_offsets.values().map(|&(o, _)| o);
+            let end = others.filter(|&o| o > off).min().unwrap_or(self.half_size);
+            if off + n_elems <= end {
+                self.half_offsets.insert(id, (off, dtype));
+                self.half_by_f32_off.insert(f32_off, (off, dtype));
+                return off;
+            }
+        }
         let off = self.half_size;
         self.half_size += n_elems;
         self.half_offsets.insert(id, (off, dtype));
         self.half_by_f32_off.insert(f32_off, (off, dtype));
         let new_buf = HipBuffer::<u16>::alloc_zeros(&ctx.runtime, self.half_size.max(4))
             .expect("rlx-rocm: half-arena allocation failed");
-        // (We don't preserve the previous half_buffer's contents on
-        // resize — simpler than rlx-cuda's dtod copy and matches our
-        // "set_param_half is a load-time op, not a hot-path op"
-        // assumption. Could be tightened later.)
+        // The weights set before this one.
+        if let Some(old) = self.half_buffer.as_ref()
+            && off > 0
+        {
+            unsafe {
+                (ctx.runtime.hip_memcpy_dtod)(new_buf.ptr, old.ptr, off * 2)
+                    .ok()
+                    .expect("rlx-rocm: half-arena copy failed");
+                // The old buffer is freed below.
+                let _ = (ctx.runtime.hip_stream_sync)(ctx.default_stream);
+            }
+        }
         self.half_buffer = Some(new_buf);
         off
     }

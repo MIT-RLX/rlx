@@ -230,6 +230,40 @@ fn dequant_matmul_iq1_s_metal_fused_mv() {
     );
 }
 
+/// `iq4_xs_mv_f32_sg`: three blocks a row and a partial last threadgroup.
+#[test]
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn dequant_matmul_iq4_xs_metal_fused_mv() {
+    run_dequant_matmul_case(
+        Device::Metal,
+        QuantScheme::GgufIQ4XS,
+        rlx_gguf::GgmlType::IQ4XS,
+        768,
+        13,
+        1,
+        1e-4,
+    );
+}
+
+/// Packed BF16: `bf16_mv_f32_sg` at m == 1 (k = 776: a lane's last 8-weight
+/// step is partial across the row, 13 rows leave a partial threadgroup), the
+/// widen into scratch + MPS GEMM at m > 1.
+#[test]
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn dequant_matmul_bf16_metal_gemv_and_gemm() {
+    for m in [1, 5] {
+        run_dequant_matmul_case(
+            Device::Metal,
+            QuantScheme::GgufBF16,
+            rlx_gguf::GgmlType::BF16,
+            776,
+            13,
+            m,
+            1e-5,
+        );
+    }
+}
+
 #[test]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn dequant_matmul_iq1_m_metal_fused_mv() {

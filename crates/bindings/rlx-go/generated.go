@@ -2755,6 +2755,35 @@ func (self *Model) Embed(texts []string, opts *ModelEmbedOpts) (res any, err err
 	return takeJSON[any](o0)
 }
 
+// ModelSolveOpts holds the optional parameters of Solve; a nil field keeps its default.
+type ModelSolveOpts struct {
+	Options map[string]any
+}
+
+// Solve: The answer to JSON `params` (any JSON), for a package whose program
+// answers `solve`.
+func (self *Model) Solve(params any, opts *ModelSolveOpts) (res any, err error) {
+	var options map[string]any
+	if opts != nil {
+		options = opts.Options
+	}
+	cParams, err := cJSON(params)
+	if err != nil {
+		return
+	}
+	defer freeC(cParams)
+	cOptions, err := cJSON(options)
+	if err != nil {
+		return
+	}
+	defer freeC(cOptions)
+	var o0 *C.char
+	if err = check(C.rlx_model_solve(self.h, cParams, cOptions, &o0)); err != nil {
+		return
+	}
+	return takeJSON[any](o0)
+}
+
 // GraphInputOpts holds the optional parameters of Input; a nil field keeps its default.
 type GraphInputOpts struct {
 	Dtype *string // default "f32"

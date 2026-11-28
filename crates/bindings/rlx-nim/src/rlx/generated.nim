@@ -190,6 +190,7 @@ proc c_rlx_model_chat(a0: pointer, a1: cstring, a2: cstring, a3: pointer): int32
 proc c_rlx_model_transcribe(a0: pointer, a1: pointer, a2: csize_t, a3: uint32, a4: cstring, a5: pointer): int32 {.importc: "rlx_model_transcribe", dynlib: rlxLib, cdecl.}
 proc c_rlx_model_synthesize(a0: pointer, a1: cstring, a2: cstring, a3: pointer, a4: pointer): int32 {.importc: "rlx_model_synthesize", dynlib: rlxLib, cdecl.}
 proc c_rlx_model_embed(a0: pointer, a1: pointer, a2: csize_t, a3: cstring, a4: pointer): int32 {.importc: "rlx_model_embed", dynlib: rlxLib, cdecl.}
+proc c_rlx_model_solve(a0: pointer, a1: cstring, a2: cstring, a3: pointer): int32 {.importc: "rlx_model_solve", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_input(a0: pointer, a1: cstring, a2: pointer, a3: csize_t, a4: cstring, a5: pointer): int32 {.importc: "rlx_graph_input", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_param(a0: pointer, a1: cstring, a2: pointer, a3: csize_t, a4: cstring, a5: pointer): int32 {.importc: "rlx_graph_param", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_constant(a0: pointer, a1: cdouble, a2: cstring, a3: pointer): int32 {.importc: "rlx_graph_constant", dynlib: rlxLib, cdecl.}
@@ -1740,6 +1741,14 @@ proc embed*(self: Model; texts: openArray[string]; options: JsonNode = nil): Jso
   var k: Keep
   var o0: pointer
   check c_rlx_model_embed(self.h, k.strs(texts), csize_t(texts.len), k.json(options), addr o0)
+  parseJson(takeString(o0))
+
+proc solve*(self: Model; params: JsonNode; options: JsonNode = nil): JsonNode =
+  ## The answer to JSON `params` (any JSON), for a package whose program
+  ## answers `solve`.
+  var k: Keep
+  var o0: pointer
+  check c_rlx_model_solve(self.h, k.json(params), k.json(options), addr o0)
   parseJson(takeString(o0))
 
 proc input*(self: Graph; name: string; shape: openArray[int]; dtype: string = "f32"): int =

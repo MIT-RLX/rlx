@@ -54,6 +54,32 @@ fn zeros_like(graph: &mut Graph, shape: &rlx_ir::Shape) -> NodeId {
     )
 }
 
+/// A transpose that moves only size-1 axes leaves the row-major bytes where
+/// they were: the non-unit axes keep their relative order. Decode-time graphs
+/// are full of them (`[1, h, d] → [h, 1, d]` at one token), and as reshapes they
+/// cost no copy. Static shapes only.
+fn transpose_is_reshape(graph: &Graph, input: NodeId, perm: &[usize]) -> bool {
+    let shape = &graph.node(input).shape;
+    if shape.rank() != perm.len() {
+        return false;
+    }
+    let mut last = None;
+    for &axis in perm {
+        let d = shape.dim(axis);
+        if !d.is_static() {
+            return false;
+        }
+        let d = d.unwrap_static();
+        if d != 1 {
+            if last.is_some_and(|l| axis < l) {
+                return false;
+            }
+            last = Some(axis);
+        }
+    }
+    true
+}
+
 /// One pass of local binary simplification.
 pub fn algebraic_simplify(graph: &Graph) -> Graph {
     let mut out = Graph::new(graph.name.clone());
@@ -122,10 +148,28 @@ pub fn algebraic_simplify(graph: &Graph) -> Graph {
             None
         };
 
+        let op = match &node.op {
+            Op::Transpose { perm }
+                if new_inputs.len() == 1 && transpose_is_reshape(&out, new_inputs[0], perm) =>
+            {
+                let dims = node.shape.dims();
+                match dims
+                    .iter()
+                    .map(|d| d.is_static().then(|| d.unwrap_static()))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(dims) => Op::Reshape {
+                        new_shape: dims.into_iter().map(|d| d as i64).collect(),
+                    },
+                    None => node.op.clone(),
+                }
+            }
+            _ => node.op.clone(),
+        };
         let new_id = if let Some(reuse_id) = simplified {
             reuse_id
         } else {
-            out.add_node(node.op.clone(), new_inputs, node.shape.clone())
+            out.add_node(op, new_inputs, node.shape.clone())
         };
         id_map.insert(node.id, new_id);
     }
@@ -171,5 +215,33 @@ mod tests {
 
         let out = algebraic_simplify(&g);
         assert!(matches!(out.node(out.outputs[0]).op, Op::Constant { .. }));
+    }
+
+    #[test]
+    fn transpose_of_unit_axes_becomes_reshape() {
+        let mut g = Graph::new("t");
+        let x = g.input("x", Shape::new(&[1, 4, 3], DType::F32));
+        let moved = g.add_node(
+            Op::Transpose {
+                perm: vec![1, 0, 2],
+            },
+            vec![x],
+            Shape::new(&[4, 1, 3], DType::F32),
+        );
+        let real = g.add_node(
+            Op::Transpose {
+                perm: vec![0, 2, 1],
+            },
+            vec![x],
+            Shape::new(&[1, 3, 4], DType::F32),
+        );
+        g.set_outputs(vec![moved, real]);
+
+        let out = algebraic_simplify(&g);
+        match &out.node(out.outputs[0]).op {
+            Op::Reshape { new_shape } => assert_eq!(new_shape, &[4, 1, 3]),
+            other => panic!("unit-axis transpose kept as {other:?}"),
+        }
+        assert!(matches!(out.node(out.outputs[1]).op, Op::Transpose { .. }));
     }
 }

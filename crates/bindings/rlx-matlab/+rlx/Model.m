@@ -123,6 +123,15 @@ classdef Model < rlx.internal.Handle
             r = rlx.internal.decode(r0_0);
         end
 
+        function r = solve(self, params, varargin)
+            % The answer to JSON `params` (any JSON), for a package whose program
+            % answers `solve`.
+            o = rlx.internal.opts(varargin, {'options'}, {[]});
+            [rc, r0_0] = rlx_mex('rlx_model_solve', self.h, rlx.internal.json(params), rlx.internal.json_or_empty(o.options));
+            rlx.internal.check(rc);
+            r = rlx.internal.decode(r0_0);
+        end
+
     end
 
     methods (Static)

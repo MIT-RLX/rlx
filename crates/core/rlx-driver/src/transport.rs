@@ -222,6 +222,18 @@ pub enum ReduceMode {
 /// **Every rank must agree** (mismatched modes mix incompatible message sizes and
 /// would desync), so set it on all nodes — the same discipline as any other
 /// cluster-wide `RLX_*` flag.
+/// `RLX_COLLECTIVE_TIMEOUT` (seconds): the longest a collective waits for a peer.
+fn collective_timeout() -> Option<Duration> {
+    static T: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        rlx_ir::env::read("RLX_COLLECTIVE_TIMEOUT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs)
+    })
+}
+
 pub fn env_reduce_mode() -> ReduceMode {
     static MODE: std::sync::OnceLock<ReduceMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
@@ -602,7 +614,27 @@ impl ProcessGroup {
     }
 
     fn recv_f32_tagged(&self, from: u32, tag: u32) -> Result<Vec<f32>, CollectiveError> {
-        le_bytes_to_f32(&self.transport.recv_bytes(from, tag)?)
+        le_bytes_to_f32(&self.recv_coll(from, tag)?)
+    }
+
+    /// A collective's receive: unbounded, or bounded by
+    /// `RLX_COLLECTIVE_TIMEOUT` (seconds; the TCP transport applies the same
+    /// bound itself) so a peer that went away — a machine unplugged or
+    /// asleep keeps its sockets open — turns into an error naming it instead
+    /// of a hang, on every transport.
+    fn recv_coll(&self, from: u32, tag: u32) -> Result<Vec<u8>, CollectiveError> {
+        match collective_timeout() {
+            None => self.transport.recv_bytes(from, tag),
+            Some(t) => self.transport.recv_bytes_timeout(from, tag, t)?.ok_or_else(|| {
+                CollectiveError::TransportError {
+                    reason: format!(
+                        "rank {} heard nothing from rank {from} for {:.0} s (RLX_COLLECTIVE_TIMEOUT)",
+                        self.rank(),
+                        t.as_secs_f64()
+                    ),
+                }
+            }),
+        }
     }
 
     // ---- collectives (tensor parallel) -------------------------------
@@ -789,7 +821,7 @@ impl ProcessGroup {
             send.clear();
             send.extend(acc[ss..se].iter().flat_map(|v| v.to_le_bytes()));
             self.transport.send_bytes(next, TAG_ALL_REDUCE, &send)?;
-            let incoming = self.transport.recv_bytes(prev, TAG_ALL_REDUCE)?;
+            let incoming = self.recv_coll(prev, TAG_ALL_REDUCE)?;
             expect_len(incoming.len(), (re - rs) * 8)?;
             for (a, c) in acc[rs..re]
                 .iter_mut()
@@ -856,7 +888,7 @@ impl ProcessGroup {
             let (rs, re) = chunk((me + n - step - 1) % n);
             self.transport
                 .send_bytes(next, TAG_ALL_REDUCE, &data[ss..se])?;
-            let incoming = self.transport.recv_bytes(prev, TAG_ALL_REDUCE)?;
+            let incoming = self.recv_coll(prev, TAG_ALL_REDUCE)?;
             if incoming.len() != re - rs {
                 return Err(CollectiveError::LengthMismatch {
                     expected: re - rs,
@@ -871,7 +903,7 @@ impl ProcessGroup {
             let (rs, re) = chunk((me + n - step) % n);
             self.transport
                 .send_bytes(next, TAG_ALL_REDUCE, &data[ss..se])?;
-            let incoming = self.transport.recv_bytes(prev, TAG_ALL_REDUCE)?;
+            let incoming = self.recv_coll(prev, TAG_ALL_REDUCE)?;
             if incoming.len() != re - rs {
                 return Err(CollectiveError::LengthMismatch {
                     expected: re - rs,
@@ -1063,9 +1095,9 @@ impl ProcessGroup {
             let their = if rank < p {
                 self.transport
                     .send_bytes(p as u32, TAG_ALL_TO_ALL_V, &my_count)?;
-                self.transport.recv_bytes(p as u32, TAG_ALL_TO_ALL_V)?
+                self.recv_coll(p as u32, TAG_ALL_TO_ALL_V)?
             } else {
-                let r = self.transport.recv_bytes(p as u32, TAG_ALL_TO_ALL_V)?;
+                let r = self.recv_coll(p as u32, TAG_ALL_TO_ALL_V)?;
                 self.transport
                     .send_bytes(p as u32, TAG_ALL_TO_ALL_V, &my_count)?;
                 r
@@ -1259,12 +1291,14 @@ pub struct InProcessTransport {
     mailbox: Arc<Mailbox>,
 }
 
-type Mailbox = (
-    std::sync::Mutex<
-        std::collections::HashMap<(u32, u32, u32), std::collections::VecDeque<Vec<u8>>>,
-    >,
-    std::sync::Condvar,
-);
+type Mailbox = (std::sync::Mutex<MailboxState>, std::sync::Condvar);
+
+#[derive(Default)]
+struct MailboxState {
+    queues: std::collections::HashMap<(u32, u32, u32), std::collections::VecDeque<Vec<u8>>>,
+    /// Set by [`InProcessTransport::abort`]: every wait then fails with it.
+    failed: Option<String>,
+}
 
 impl InProcessTransport {
     /// One transport per rank `0..world`, all sharing one mailbox.
@@ -1279,6 +1313,16 @@ impl InProcessTransport {
                 })
             })
             .collect()
+    }
+
+    /// Mark the group failed (a rank panicked or gave up): every rank
+    /// waiting in a receive, now or later, gets an error carrying `reason`
+    /// instead of waiting for a message that will not come.
+    pub fn abort(&self, reason: impl Into<String>) {
+        let (m, cv) = &*self.mailbox;
+        let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+        st.failed.get_or_insert_with(|| reason.into());
+        cv.notify_all();
     }
 }
 
@@ -1297,7 +1341,8 @@ impl Transport for InProcessTransport {
         }
         let (m, cv) = &*self.mailbox;
         m.lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
+            .queues
             .entry((to, self.rank, tag))
             .or_default()
             .push_back(bytes.to_vec());
@@ -1317,21 +1362,28 @@ impl Transport for InProcessTransport {
     ) -> Result<Option<Vec<u8>>, CollectiveError> {
         let deadline = Instant::now().checked_add(timeout);
         let (m, cv) = &*self.mailbox;
-        let mut guard = m.lock().unwrap();
+        let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(q) = guard.get_mut(&(self.rank, from, tag))
+            if let Some(q) = guard.queues.get_mut(&(self.rank, from, tag))
                 && let Some(v) = q.pop_front()
             {
                 return Ok(Some(v));
             }
+            if let Some(reason) = &guard.failed {
+                return Err(CollectiveError::TransportError {
+                    reason: format!("rank {} waiting on rank {from}: {reason}", self.rank),
+                });
+            }
             guard = match deadline {
-                None => cv.wait(guard).unwrap(),
+                None => cv.wait(guard).unwrap_or_else(|e| e.into_inner()),
                 Some(d) => {
                     let now = Instant::now();
                     if now >= d {
                         return Ok(None);
                     }
-                    cv.wait_timeout(guard, d - now).unwrap().0
+                    cv.wait_timeout(guard, d - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
                 }
             };
         }

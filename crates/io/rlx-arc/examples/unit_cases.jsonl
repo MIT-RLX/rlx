@@ -1,0 +1,40 @@
+{"entry": "units.length", "query": "a trench 14.2 meters deep is how many feet", "params": {"value": 14.2, "from": "m", "to": "ft"}}
+{"entry": "units.length", "query": "what is 7.25 inches in mm", "params": {"value": 7.25, "from": "in", "to": "mm"}}
+{"entry": "units.length", "query": "tell me 310 feet in yards", "params": {"value": 310, "from": "ft", "to": "yd"}}
+{"entry": "units.length", "query": "the marathon swim covered 21 miles; kilometers?", "params": {"value": 21, "from": "mi", "to": "km"}}
+{"entry": "units.length", "query": "96 inches equals how many feet", "params": {"value": 96, "from": "in", "to": "ft"}}
+{"entry": "units.length", "query": "I need 1.15 kilometres as metres", "params": {"value": 1.15, "from": "km", "to": "m"}}
+{"entry": "units.length", "query": "a ribbon of 480 millimetres, length in centimetres", "params": {"value": 480, "from": "mm", "to": "cm"}}
+{"entry": "units.length", "query": "how many yards does a 63 metre track have", "params": {"value": 63, "from": "m", "to": "yd"}}
+{"entry": "units.length", "query": "rewrite 5.6 miles as feet", "params": {"value": 5.6, "from": "mi", "to": "ft"}}
+{"entry": "units.length", "query": "she is 5.4 feet tall, how many centimeters is she", "params": {"value": 5.4, "from": "ft", "to": "cm"}}
+{"entry": "units.length", "query": "88 yd in m", "params": {"value": 88, "from": "yd", "to": "m"}}
+{"entry": "units.length", "query": "how long in inches is a 31 cm ruler", "params": {"value": 31, "from": "cm", "to": "in"}}
+{"entry": "units.length", "query": "the trail is 9.7 km, and in miles?", "params": {"value": 9.7, "from": "km", "to": "mi"}}
+{"entry": "units.length", "query": "work out 2600 mm in feet", "params": {"value": 2600, "from": "mm", "to": "ft"}}
+{"entry": "time.duration", "query": "a 75 hour fast is how many days", "params": {"amount": 75, "from": "hours", "to": "days"}}
+{"entry": "time.duration", "query": "turn 23 minutes into seconds", "params": {"amount": 23, "from": "minutes", "to": "seconds"}}
+{"entry": "time.duration", "query": "the cruise lasts 19 days; weeks?", "params": {"amount": 19, "from": "days", "to": "weeks"}}
+{"entry": "time.duration", "query": "how long in hours is a 340 minute surgery", "params": {"amount": 340, "from": "minutes", "to": "hours"}}
+{"entry": "time.duration", "query": "6.5 days in hours", "params": {"amount": 6.5, "from": "days", "to": "hours"}}
+{"entry": "time.duration", "query": "what is 8 weeks in days", "params": {"amount": 8, "from": "weeks", "to": "days"}}
+{"entry": "geometry.right_triangle", "query": "a right triangle has legs of 11 cm and 60 cm, how long is the hypotenuse", "params": {"leg_a": 11, "leg_b": 60, "find": "hypotenuse"}}
+{"entry": "geometry.right_triangle", "query": "area of a right triangle with legs 19 m and 8 m", "params": {"leg_a": 19, "leg_b": 8, "find": "area"}}
+{"entry": "geometry.right_triangle", "query": "a leg is 48 ft and the hypotenuse 73 ft; find the other leg", "params": {"leg_a": 48, "hypotenuse": 73, "find": "leg"}}
+{"entry": "stats.describe", "query": "mean of 12, 19, 31 and 46 minutes", "params": {"stats": ["mean"], "values": [12, 19, 31, 46]}}
+{"entry": "stats.describe", "query": "median of 4.4, 6.1 and 5.2 feet", "params": {"stats": ["median"], "values": [4.4, 6.1, 5.2]}}
+{"entry": "percent.change", "query": "percent change from 340 meters to 391 meters", "params": {"old": 340, "new": 391}}
+{"entry": "percent.change", "query": "the commute went from 50 minutes to 42 minutes, percent decrease", "params": {"old": 50, "new": 42}}
+{"entry": "percent.of", "query": "what is 35% of 260 miles", "params": {"percent": 35, "of": 260}}
+{"entry": "percent.of", "query": "what is 12% of 90 days", "params": {"percent": 12, "of": 90}}
+{"entry": "finance.compound", "query": "6200 at 3.6% for 12 years compounded daily, that is every day", "params": {"principal": 6200, "rate_percent": 3.6, "years": 12, "compounds_per_year": 365}}
+{"entry": null, "query": "how many meters tall is the Eiffel Tower", "params": null}
+{"entry": null, "query": "who ran the first mile in under 4 minutes", "params": null}
+{"entry": null, "query": "which foot did she break", "params": null}
+{"entry": null, "query": "what can I do in Rome in 3 days", "params": null}
+{"entry": null, "query": "how many feet does a centipede have", "params": null}
+{"entry": null, "query": "give me a 2 minute breathing exercise", "params": null}
+{"entry": null, "query": "what does going the extra mile mean", "params": null}
+{"entry": null, "query": "who invented the parking meter", "params": null}
+{"entry": null, "query": "is 20 miles a day too much to hike", "params": null}
+{"entry": null, "query": "the best time of day to water tomatoes", "params": null}

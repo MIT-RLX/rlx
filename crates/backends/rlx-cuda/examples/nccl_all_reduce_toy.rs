@@ -6,7 +6,7 @@
 //!
 //! **One rank (any single NVIDIA GPU):**
 //! ```sh
-//! export LD_LIBRARY_PATH=$HOME/nccl-shim:$LD_LIBRARY_PATH   # if libnccl.so is not on the default path
+//! export LD_LIBRARY_PATH=/path/to/nccl/lib:$LD_LIBRARY_PATH   # if libnccl.so.2 is not on the default path
 //! RANK=0 WORLD=1 cargo run -p rlx-cuda --features nccl --example nccl_all_reduce_toy
 //! ```
 //!

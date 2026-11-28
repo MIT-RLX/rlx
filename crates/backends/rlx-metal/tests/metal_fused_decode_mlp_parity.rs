@@ -28,8 +28,11 @@ use rlx_ir::quant::QuantScheme;
 use rlx_ir::{DType, Graph, Op, Shape};
 use rlx_runtime::{Device, Session};
 
-const H: usize = 256; // hidden dim  (gate/up k, down n) — Q4_K needs % 256
-const I: usize = 512; // intermediate (gate/up n, down k) — Q6_K needs % 256
+/// The tests flip process-wide env switches.
+static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const H: usize = 1024; // hidden dim  (gate/up k, down n) — Q4_K needs % 256
+const I: usize = 2048; // intermediate (gate/up n, down k) — Q6_K needs % 256
 
 /// Row-major `[n, k]` weight: output column c owns k contiguous values.
 fn weight(seed: f32, k: usize, n: usize, ggml: rlx_gguf::GgmlType) -> Vec<u8> {
@@ -98,6 +101,11 @@ fn build(down_scheme: QuantScheme, packed_lens: (usize, usize, usize)) -> Graph 
 }
 
 fn max_abs(a: &[f32], b: &[f32]) -> f32 {
+    // `f32::max` drops a NaN, so an all-NaN output would pass as no error.
+    assert!(
+        a.iter().chain(b).all(|v| v.is_finite()),
+        "non-finite output"
+    );
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).abs())
@@ -166,6 +174,93 @@ fn run_case(down_ggml: rlx_gguf::GgmlType, down_scheme: QuantScheme, label: &str
     assert!(fu < 1e-3, "{label}: fused vs unfused (prod, rel) {fu}");
     assert!(fc < 5e-3, "{label}: fused vs cpu (rel) {fc}");
 
+    // ── Weights in the shared weight buffer: the fused kernels read them there
+    // (both the simdgroup and the one-thread-per-row ones), next to an expert
+    // bank as in an MoE.
+    let bank_p = weight(0.019, H, H, rlx_gguf::GgmlType::Q8_0);
+    let mut moe = g.clone();
+    let x = moe.input("bank_x", Shape::new(&[1, H], DType::F32));
+    let e = moe.input("bank_e", Shape::new(&[1], DType::F32));
+    let bank_w = moe.param("bank_w", Shape::new(&[bank_p.len()], DType::U8));
+    let y = moe.dequant_grouped_matmul_packed(
+        x,
+        bank_w,
+        e,
+        QuantScheme::GgufQ8_0,
+        Shape::new(&[1, H], DType::F32),
+    );
+    let mlp_out = moe.outputs[0];
+    moe.set_outputs(vec![mlp_out, y]);
+    rlx_ir::env::set("RLX_METAL_WEIGHT_SPLIT_MIN", "1");
+    rlx_ir::env::set("RLX_ARENA_NO_REUSE", "1");
+    // `down_w` in the arena, next to a shared gate/up: each kernel has to bind
+    // its own weight's buffer, not inherit the previous one's.
+    let mut split = moe.clone();
+    let down_id = split
+        .nodes()
+        .iter()
+        .find(|n| matches!(&n.op, Op::Param { name } if name == "down_w"))
+        .unwrap()
+        .id;
+    let other = split.add_node(
+        Op::Cast { to: DType::F32 },
+        vec![down_id],
+        Shape::new(&[down_p.len()], DType::F32),
+    );
+    let mut outs = split.outputs.clone();
+    outs.push(other);
+    split.set_outputs(outs);
+    for (sg, graph, weight_params) in [
+        ("1", &moe, 4),
+        ("0", &moe, 4),
+        ("1", &split, 3),
+        ("0", &split, 3),
+    ] {
+        rlx_ir::env::set("RLX_METAL_MLP_SG", sg);
+        let before = rlx_metal::thunk::fused_decode_mlp_blocks();
+        let shared = rlx_runtime::with_param_sharing_scope(
+            &format!("mlp-{label}-{sg}-{weight_params}"),
+            || {
+                let mut s = Session::new(Device::Metal).compile(graph.clone());
+                let stats = s.memory_stats().expect("Metal reports memory stats");
+                assert_eq!(stats.weight_params, weight_params, "{label}: {stats:?}");
+                for (name, p) in [
+                    ("gate_w", &gate_p),
+                    ("up_w", &up_p),
+                    ("down_w", &down_p),
+                    ("bank_w", &bank_p),
+                ] {
+                    s.set_param_typed(name, p, DType::U8);
+                }
+                let inputs: [(&str, &[f32]); 5] = [
+                    ("r", &r),
+                    ("gamma", &gamma),
+                    ("beta", &beta),
+                    ("bank_x", &r),
+                    ("bank_e", &[0.0]),
+                ];
+                s.run(&inputs).remove(0)
+            },
+        );
+        assert_eq!(
+            rlx_metal::thunk::fused_decode_mlp_blocks() - before,
+            1,
+            "{label}: the shared-buffer MLP did not fuse"
+        );
+        let sc = max_rel(&shared, &cpu);
+        assert!(
+            sc < 5e-3,
+            "{label} sg={sg} weight_params={weight_params}: shared-buffer vs cpu (rel) {sc}"
+        );
+    }
+    for v in [
+        "RLX_METAL_MLP_SG",
+        "RLX_METAL_WEIGHT_SPLIT_MIN",
+        "RLX_ARENA_NO_REUSE",
+    ] {
+        rlx_ir::env::unset(v);
+    }
+
     // ── Bit-exactness config (single-thread GEMV both sides). ───────────────
     // With the simdgroup GEMV disabled the unfused gate/up/down run the same
     // single-thread q4k_mv_f32 accumulation the fused kernels inline, so the
@@ -204,6 +299,7 @@ fn run_case(down_ggml: rlx_gguf::GgmlType, down_scheme: QuantScheme, label: &str
 
 #[test]
 fn metal_fused_decode_mlp_matches_unfused_and_cpu() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
     if rlx_ir::env::skip_unless_device(
         "metal",
         cfg!(target_os = "macos"),
@@ -444,4 +540,204 @@ fn run_q5_combined_gelu_post_ffn_case(label: &str) {
     eprintln!("[{label}] fused-vs-unfused rel={fu:.3e} fused-vs-cpu rel={fc:.3e}");
     assert!(fu < 5e-3, "{label}: fused vs unfused rel {fu}");
     assert!(fc < 5e-2, "{label}: fused vs cpu rel {fc}");
+}
+
+/// A decode stack in an arena that reuses slots: every block fuses (one value's
+/// readers are not another's that held its slot), and the fused stack computes
+/// what the unfused one and the CPU do. `combined`: gate and up are the halves
+/// of one matmul; `gemma`: GeLU, and a norm between down and the residual add.
+/// Gates reach about 30 · `gate_scale`: both around ±1, where the activation is
+/// not yet the identity or zero, and large, where its `exp` / `tanh` overflow
+/// if nothing clamps them (MedGemma decoded NaN).
+fn run_stack(combined: bool, gemma: bool, gate_scale: f32) {
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        return;
+    }
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let label = format!("combined={combined} gemma={gemma} gate_scale={gate_scale}");
+    // Past 64 MB of arena, where the plan is redone with slot reuse.
+    const LAYERS: usize = 22;
+    let f = DType::F32;
+    let sh = |n: usize| Shape::new(&[1, 1, n], f);
+    let (row, wide) = (|| sh(H), || sh(I));
+    let q4 = rlx_gguf::GgmlType::Q4K;
+    let gates = |seed: f32, n: usize| {
+        let w: Vec<f32> = (0..H * n)
+            .map(|i| ((i as f32) * seed).sin() * gate_scale)
+            .collect();
+        rlx_gguf::quantize(&w, q4).expect("quantize")
+    };
+    let (gate_p, up_p, both_p, down_p) = (
+        gates(0.011, I),
+        gates(0.017, I),
+        gates(0.011, 2 * I),
+        weight(0.013, I, H, q4),
+    );
+    let mut params: Vec<(String, &Vec<u8>)> = Vec::new();
+    let mut g = Graph::new("decode_mlp_stack");
+    let mut h = g.input("r", row());
+    let gamma = g.input("gamma", Shape::new(&[H], f));
+    let beta = g.input("beta", Shape::new(&[H], f));
+    let mut outs = Vec::new();
+    for l in 0..LAYERS {
+        let mut w = |g: &mut Graph, n: &str, p| {
+            let name = format!("{n}{l}");
+            params.push((name.clone(), p));
+            g.param(name, Shape::new(&[p.len()], DType::U8))
+        };
+        let gw = w(&mut g, "g", &gate_p);
+        let dw = w(&mut g, "d", &down_p);
+        let norm = || Op::RmsNorm {
+            axis: -1,
+            eps: 1e-5,
+        };
+        let mm = || Op::DequantMatMul {
+            scheme: QuantScheme::GgufQ4K,
+        };
+        let n = g.add_node(norm(), vec![h, gamma, beta], row());
+        let (gate, up) = if combined {
+            let bw = w(&mut g, "b", &both_p);
+            let both = g.add_node(mm(), vec![n, bw], sh(2 * I));
+            let mut half = |start| {
+                let op = Op::Narrow {
+                    axis: 2,
+                    start,
+                    len: I,
+                };
+                g.add_node(op, vec![both], wide())
+            };
+            (half(0), half(I))
+        } else {
+            let uw = w(&mut g, "u", &up_p);
+            (
+                g.add_node(mm(), vec![n, gw], wide()),
+                g.add_node(mm(), vec![n, uw], wide()),
+            )
+        };
+        let act = if gemma {
+            Activation::GeluApprox
+        } else {
+            Activation::Silu
+        };
+        let act = g.add_node(Op::Activation(act), vec![gate], wide());
+        let prod = g.add_node(Op::Binary(BinaryOp::Mul), vec![act, up], wide());
+        let mut down = g.add_node(mm(), vec![prod, dw], row());
+        if gemma {
+            down = g.add_node(norm(), vec![down, gamma, beta], row());
+        }
+        // Attention's stand-in: a value as wide as the MLP's intermediates,
+        // and so in their slots, that four ops read.
+        let mlp = g.add_node(Op::Binary(BinaryOp::Add), vec![h, down], row());
+        let t = g.add_node(mm(), vec![mlp, gw], wide());
+        let t = g.add_node(Op::Activation(Activation::Tanh), vec![t], wide());
+        let sq = g.add_node(Op::Binary(BinaryOp::Mul), vec![t, t], wide());
+        let mix = g.add_node(Op::Binary(BinaryOp::Sub), vec![t, sq], wide());
+        let mix = g.add_node(Op::Binary(BinaryOp::Add), vec![mix, t], wide());
+        let mix = g.add_node(mm(), vec![mix, dw], row());
+        h = g.add_node(Op::Binary(BinaryOp::Sub), vec![mlp, mix], row());
+        if l == 2 {
+            outs.push(mix); // an output mid-stack, as a decode step's K / V rows
+        }
+    }
+    outs.insert(0, h);
+    g.set_outputs(outs);
+
+    let r: Vec<f32> = (0..H).map(|i| ((i as f32) * 0.03).sin() * 0.1).collect();
+    let (gamma_v, beta_v) = (vec![1.0f32; H], vec![0.0f32; H]);
+    let run = |device: Device| {
+        let mut s = Session::new(device).compile(g.clone());
+        for (n, p) in &params {
+            s.set_param_typed(n, p, DType::U8);
+        }
+        let arena = s.memory_stats().map_or(0, |m| m.arena_bytes);
+        (
+            s.run(&[("r", &r), ("gamma", &gamma_v), ("beta", &beta_v)]),
+            arena,
+        )
+    };
+    rlx_ir::env::set("RLX_METAL_FORCE_UNPIN_OUTPUT_ANCESTORS", "1");
+    let (cpu, _) = run(Device::Cpu);
+    rlx_ir::env::set("RLX_METAL_FUSE_DECODE", "0");
+    let (unfused, _) = run(Device::Metal);
+    rlx_ir::env::unset("RLX_METAL_FUSE_DECODE");
+    let mut fired = Vec::new();
+    for sg in ["1", "0"] {
+        rlx_ir::env::set("RLX_METAL_MLP_SG", sg);
+        let before = rlx_metal::thunk::fused_decode_mlp_blocks();
+        let (fused, arena) = run(Device::Metal);
+        fired.push(rlx_metal::thunk::fused_decode_mlp_blocks() - before);
+        assert!(arena > 64 << 20, "arena {arena} too small to be replanned");
+        for i in 0..cpu.len() {
+            let (fu, fc) = (max_rel(&fused[i], &unfused[i]), max_rel(&fused[i], &cpu[i]));
+            assert!(
+                fu < 1e-3 * gate_scale.max(0.2) && fc < 1e-3 * gate_scale.max(0.2),
+                "{label} sg={sg} output {i}: vs unfused {fu}, vs cpu {fc}"
+            );
+        }
+    }
+    rlx_ir::env::unset("RLX_METAL_MLP_SG");
+    // The same from weights two executables share: one copy, every block fused.
+    rlx_ir::env::set("RLX_METAL_WEIGHT_SPLIT_MIN", "1");
+    rlx_runtime::with_param_sharing_scope(&format!("stack-{label}"), || {
+        let before = rlx_metal::thunk::fused_decode_mlp_blocks();
+        let mut exes = Vec::new();
+        for second in [false, true] {
+            let mut s = Session::new(Device::Metal).compile(g.clone());
+            let stats = s.memory_stats().expect("Metal reports memory stats");
+            assert_eq!(stats.weight_params, params.len(), "{label}: {stats:?}");
+            for (n, p) in &params {
+                assert_eq!(s.param_already_set(n), second, "{label}: {n}");
+                if !second {
+                    s.set_param_typed(n, p, DType::U8);
+                }
+            }
+            exes.push(s);
+        }
+        assert_eq!(
+            rlx_metal::thunk::fused_decode_mlp_blocks() - before,
+            2 * LAYERS,
+            "{label}: blocks fused from shared weights"
+        );
+        for s in &mut exes {
+            let got = s.run(&[("r", &r), ("gamma", &gamma_v), ("beta", &beta_v)]);
+            for i in 0..cpu.len() {
+                let d = max_rel(&got[i], &cpu[i]);
+                assert!(
+                    d < 1e-3 * gate_scale.max(0.2),
+                    "{label} shared output {i}: vs cpu {d}"
+                );
+            }
+        }
+    });
+    rlx_ir::env::unset("RLX_METAL_WEIGHT_SPLIT_MIN");
+    rlx_ir::env::unset("RLX_METAL_FORCE_UNPIN_OUTPUT_ANCESTORS");
+    assert_eq!(fired, [LAYERS, LAYERS], "{label}: blocks fused");
+}
+
+#[test]
+fn every_layer_fuses_under_slot_reuse() {
+    run_stack(false, false, 0.05);
+    run_stack(false, false, 4.0);
+}
+
+#[test]
+fn every_gelu_layer_fuses_under_slot_reuse() {
+    run_stack(false, true, 0.05);
+    run_stack(false, true, 4.0);
+}
+
+#[test]
+fn every_combined_layer_fuses_under_slot_reuse() {
+    run_stack(true, false, 0.05);
+    run_stack(true, false, 4.0);
+}
+
+#[test]
+fn every_combined_gelu_layer_fuses_under_slot_reuse() {
+    run_stack(true, true, 0.05);
+    run_stack(true, true, 4.0);
 }

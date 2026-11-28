@@ -3525,4 +3525,16 @@ pub const Model = struct {
         try support.check(c.rlx_model_embed(self.h, @ptrCast(texts.ptr), texts.len, if (opts.options) |rlx_s| rlx_s.ptr else null, &out0));
         return try support.takeString(alloc, out0);
     }
+
+    /// The optional parameters of `solve`.
+    pub const SolveOpts = struct {
+        options: ?[:0]const u8 = null,
+    };
+    /// The answer to JSON `params` (any JSON), for a package whose program
+    /// answers `solve`.
+    pub fn solve(self: Model, alloc: std.mem.Allocator, params_: [:0]const u8, opts: SolveOpts) Error![]u8 {
+        var out0: [*c]u8 = null;
+        try support.check(c.rlx_model_solve(self.h, params_.ptr, if (opts.options) |rlx_s| rlx_s.ptr else null, &out0));
+        return try support.takeString(alloc, out0);
+    }
 };

@@ -685,7 +685,7 @@ mod tests {
 }
 
 mod bind;
-mod compile;
+pub(crate) mod compile;
 pub(crate) use compile::fold_weight_transposes;
 mod encode;
 mod output;
@@ -1250,8 +1250,15 @@ impl MetalExecutable {
         // all-zero weights: embeddings/matmuls collapse to zero on the 2nd+ run.
         exe.copy_params_from(self);
         for (name, data) in &self.gpu_handles {
-            if !data.is_empty() {
-                exe.bind_gpu_handle(name, data);
+            // A resident handle's host mirror is empty: the arena holds it.
+            match self.input_ids.get(name) {
+                Some(&id) if self.gpu_handle_resident.contains(name) => {
+                    exe.bind_gpu_handle(name, &self.arena.read_as_f32(id));
+                }
+                _ if !data.is_empty() => {
+                    exe.bind_gpu_handle(name, data);
+                }
+                _ => {}
             }
         }
         for (name, &idx) in &self.gpu_handle_feeds {

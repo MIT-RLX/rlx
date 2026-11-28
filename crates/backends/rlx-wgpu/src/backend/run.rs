@@ -1160,6 +1160,20 @@ impl WgpuExecutable {
                         dev.queue
                             .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
                     }
+                    Step::GatherFused { params } => {
+                        dev.queue.write_buffer(
+                            &self.uniforms[gpu_ui],
+                            0,
+                            bytemuck::bytes_of(params),
+                        );
+                    }
+                    Step::FftMapped { params } => {
+                        dev.queue.write_buffer(
+                            &self.uniforms[gpu_ui],
+                            0,
+                            bytemuck::bytes_of(params),
+                        );
+                    }
                     Step::GatherAxis { params } => {
                         let mut p = *params;
                         // Active-extent trims the LEADING (outer) dim only; the
@@ -2656,6 +2670,29 @@ impl WgpuExecutable {
                                     let (gx, gy, gz) = dispatch_dims(total_s, 64);
                                     pass.dispatch_workgroups(gx, gy, gz);
                                 }
+                                Step::FftMapped { params } => {
+                                    let fk = crate::kernels::fft_mapped_kernel(&dev.device);
+                                    pass.set_pipeline(&fk.pipeline);
+                                    pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
+                                    // One workgroup per row: row = wg.y + wg.z · groups.y.
+                                    let y = params.outer.clamp(1, 65535);
+                                    pass.dispatch_workgroups(1, y, params.outer.div_ceil(y));
+                                }
+                                Step::GatherFused { params } => {
+                                    let fk = crate::kernels::gather_fused_kernel(&dev.device);
+                                    pass.set_pipeline(&fk.pipeline);
+                                    pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
+                                    // Words 0, 1, 15: n_out, dim, split (`FOLD_WORDS`).
+                                    let (n_out, dim, split) =
+                                        (params.w[0], params.w[1].max(1), params.w[15]);
+                                    let threads = if split > 1 {
+                                        (n_out / dim) * 256
+                                    } else {
+                                        n_out
+                                    };
+                                    let (gx, gy, gz) = dispatch_dims(threads, 256);
+                                    pass.dispatch_workgroups(gx, gy, gz);
+                                }
                                 Step::Gather { params } => {
                                     let n_out_s = scale(params.n_out);
                                     if n_out_s == 0 {
@@ -3610,11 +3647,21 @@ impl WgpuExecutable {
                                         step_i += 1;
                                         continue;
                                     }
-                                    let sk = sample_kernel(&dev.device);
+                                    // Same choice as at compile (`sample_kernel_for`,
+                                    // full `outer`): a workgroup per row, or the
+                                    // thread-per-row kernel past the dispatch limit.
+                                    let sk = crate::kernels::sample_kernel_for(
+                                        &dev.device,
+                                        params.outer,
+                                    );
                                     pass.set_pipeline(&sk.pipeline);
                                     pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                    let (gx, gy, gz) = dispatch_dims(outer_s, 64);
-                                    pass.dispatch_workgroups(gx, gy, gz);
+                                    if crate::kernels::sample_by_row(params.outer) {
+                                        pass.dispatch_workgroups(outer_s, 1, 1);
+                                    } else {
+                                        let (gx, gy, gz) = dispatch_dims(outer_s, 64);
+                                        pass.dispatch_workgroups(gx, gy, gz);
+                                    }
                                 }
                                 Step::SelectiveScan { params } => {
                                     // Predicate-gated to batch=1; the seq scaling

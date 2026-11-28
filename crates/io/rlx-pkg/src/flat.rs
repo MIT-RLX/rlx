@@ -516,6 +516,7 @@ pub fn write_flat(path: impl AsRef<Path>, manifest: Manifest, payload: FlatPaylo
     if payload.bincode_toc {
         push_feat(&mut manifest.features, "toc_bincode");
     }
+    manifest.requires = crate::format::required_of(&manifest.features);
 
     let toc = FlatToc {
         manifest,

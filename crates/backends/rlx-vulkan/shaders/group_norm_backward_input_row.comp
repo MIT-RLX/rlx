@@ -1,0 +1,74 @@
+#version 450
+// `group_norm_backward_input.comp` with one 256-thread workgroup per
+// (batch, group) instead of one invocation: a group is one contiguous block
+// of cpg · H · W elements (NCHW), which the threads stride; the mean,
+// variance and two gradient sums reduce in shared memory. Same push block.
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint c;
+    uint h;
+    uint w;
+    uint num_groups;
+    uint x_off;
+    uint gamma_off;
+    uint dy_off;
+    uint out_off;
+    float eps;
+} pc;
+
+shared float red[256];
+
+float block_sum(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (t < st) { red[t] += red[t + st]; }
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint ng = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint bn = ng / pc.num_groups;
+    uint g = ng % pc.num_groups;
+    uint spatial = pc.h * pc.w;
+    uint cpg = pc.c / pc.num_groups;
+    uint len = cpg * spatial;
+    float n_inv = 1.0 / float(len);
+    uint c0 = g * cpg;
+    uint base = bn * pc.c * spatial + c0 * spatial;
+
+    float s = 0.0;
+    for (uint k = t; k < len; k += 256u) { s += arena_load(pc.x_off + base + k); }
+    float mean = block_sum(s) * n_inv;
+    float v = 0.0;
+    for (uint k = t; k < len; k += 256u) {
+        float d = arena_load(pc.x_off + base + k) - mean;
+        v += d * d;
+    }
+    float inv_std = inversesqrt(block_sum(v) * n_inv + pc.eps);
+    float s_sy = 0.0;
+    float s_sxh = 0.0;
+    for (uint k = t; k < len; k += 256u) {
+        float gamm = arena_load(pc.gamma_off + c0 + k / spatial);
+        float xh = (arena_load(pc.x_off + base + k) - mean) * inv_std;
+        float sy = arena_load(pc.dy_off + base + k) * gamm;
+        s_sy += sy;
+        s_sxh += sy * xh;
+    }
+    float m_sy = block_sum(s_sy) * n_inv;
+    float m_sxh = block_sum(s_sxh) * n_inv;
+    for (uint k = t; k < len; k += 256u) {
+        float gamm = arena_load(pc.gamma_off + c0 + k / spatial);
+        float xh = (arena_load(pc.x_off + base + k) - mean) * inv_std;
+        float sy = arena_load(pc.dy_off + base + k) * gamm;
+        arena_store(pc.out_off + base + k, inv_std * (sy - m_sy - xh * m_sxh));
+    }
+}

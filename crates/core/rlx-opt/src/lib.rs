@@ -63,6 +63,16 @@ pub mod memory {
 }
 
 #[cfg(feature = "compile")]
+pub mod fft_fold {
+    pub use rlx_compile::fft_fold::*;
+}
+
+#[cfg(feature = "compile")]
+pub mod gather_fold {
+    pub use rlx_compile::gather_fold::*;
+}
+
+#[cfg(feature = "compile")]
 pub mod fusion_pipeline {
     pub use rlx_compile::fusion_pipeline::*;
 }

@@ -513,6 +513,12 @@ kernel_cache!(
     "scaled_matmul_decode"
 );
 kernel_cache!(
+    FP8_OCP_TO_FNUZ,
+    fp8_ocp_to_fnuz_kernel,
+    SCALED_LOWP_GENERAL_CU,
+    "fp8_ocp_to_fnuz"
+);
+kernel_cache!(
     SCALED_GROUPED_MATMUL_DECODE,
     scaled_grouped_matmul_decode_kernel,
     SCALED_LOWP_GENERAL_CU,

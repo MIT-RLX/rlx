@@ -122,11 +122,11 @@ extern "C" __global__ void scaled_quantize_fp8_per_tensor(
     float s = arena[scale_off_f32];
     float v = (s != 0.0f) ? (arena[x_off_f32 + i] / s) : 0.0f;
     unsigned char* out = reinterpret_cast<unsigned char*>(arena) + out_byte_off;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-    // CDNA3 hipBLASLt FP8 is "FNUZ"; CDNA4 supports OCP. Use FNUZ here.
-    unsigned int id = (fmt == 0u) ? 2u : 3u;
-#else
-    unsigned int id = (fmt == 0u) ? 0u : 1u; // OCP e4m3 / e5m2
-#endif
+    // OCP e4m3 / e5m2 on every backend: the IR's F8E4M3 / F8E5M2 are the OCP
+    // encodings, which the decode kernels and OCP matrix cores (CDNA4, RDNA4,
+    // NVIDIA) read. FNUZ-only hardware (CDNA3) does not get these codes on its
+    // matrix cores (`rlx-rocm` `native_fp8_gemm`); writing FNUZ here made the
+    // decode path read OCP NaN (0x7F, FNUZ's 240) on every AMD GPU.
+    unsigned int id = (fmt == 0u) ? 0u : 1u;
     out[i] = rlx_fp8_encode(id, v);
 }

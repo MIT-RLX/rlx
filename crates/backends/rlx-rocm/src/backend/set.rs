@@ -6,6 +6,7 @@
 
 #![allow(unused_imports)]
 
+use super::elem_off_u32;
 use crate::arena::{Arena, HalfDtype, plan_f32_uniform};
 use crate::device::{RocmContext, rocm_blas, rocm_blas_lt, rocm_context, rocm_dnn};
 use crate::hip::{HipBuffer, HipDeviceptr};
@@ -87,7 +88,11 @@ impl RocmExecutable {
             Some(&id) if self.arena.has(id) => id,
             _ => return,
         };
-        let f32_off = (self.arena.offset(id) / 4) as u32;
+        // Never read otherwise: its f32 slot is, so there is nothing to keep.
+        if !half_gemm_supported(&self.ctx, self.blas.as_ref(), dtype) {
+            return;
+        }
+        let f32_off = elem_off_u32(self.arena.offset(id));
         let off = self
             .arena
             .register_half_param(&self.ctx, id, f32_off, bits.len(), dtype);

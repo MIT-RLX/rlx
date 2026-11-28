@@ -42,15 +42,22 @@ use crate::{ALL_GATHER, ALL_REDUCE, REDUCE_SCATTER, register, register_group, un
 use rlx_driver::{InProcessTransport, ProcessGroup, TcpTransport, Transport};
 use rlx_ir::hir::{HirMut, HirNodeId};
 use rlx_ir::{HirGraphExt, Op, Shape};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Group ids handed out by [`TpGroup::register`]. Starts high so it never
 /// collides with the small hand-picked ids existing callers use.
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1 << 40);
+
+/// Per-group shares set by [`TpGroup::set_shares`], by group id.
+fn shares_registry() -> &'static RwLock<HashMap<u64, Arc<[f64]>>> {
+    static S: OnceLock<RwLock<HashMap<u64, Arc<[f64]>>>> = OnceLock::new();
+    S.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 /// A shard that does not divide evenly, or a rank outside its group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +66,12 @@ pub enum TpError {
     Uneven { extent: usize, world: u32 },
     /// A block list whose sizes do not match the weight's width.
     BlockMismatch { blocks: usize, cols: usize },
+    /// Shares that are not one positive finite number per rank.
+    BadShares { got: usize, world: u32 },
+    /// Fewer units than ranks: a weighted split gives every rank at least one.
+    TooFewUnits { units: usize, world: u32 },
+    /// A host collective failed (or the group is not registered).
+    Collective(String),
 }
 
 impl fmt::Display for TpError {
@@ -72,6 +85,15 @@ impl fmt::Display for TpError {
                 f,
                 "tensor parallel: column blocks sum to {blocks}, weight has {cols} columns"
             ),
+            TpError::BadShares { got, world } => write!(
+                f,
+                "tensor parallel: need {world} positive shares, one per rank, got {got}"
+            ),
+            TpError::TooFewUnits { units, world } => write!(
+                f,
+                "tensor parallel: {units} units cannot give each of {world} ranks one"
+            ),
+            TpError::Collective(e) => write!(f, "tensor parallel: {e}"),
         }
     }
 }
@@ -144,12 +166,134 @@ impl TpGroup {
         Ok(Self::with_transport(Arc::new(t)))
     }
 
-    /// Drop the registry's reference to this group's [`ProcessGroup`].
-    /// Graphs built with this handle must not run afterwards.
+    /// Drop the registry's reference to this group's [`ProcessGroup`] (and
+    /// its shares). Graphs built with this handle must not run afterwards.
     pub fn release(self) {
         if !self.is_single() {
             unregister_group(self.group_id);
+            self.clear_shares();
+            crate::set_group_wire(self.group_id, rlx_ir::DType::F32);
         }
+    }
+
+    /// Split work across the ranks in proportion to `shares` (one per rank,
+    /// e.g. each device's measured speed) instead of evenly, so a fast GPU is
+    /// not held to a slow one's pace. Every rank must set the same shares
+    /// (see [`TpGroup::agree_shares`]) before any weight is sharded.
+    pub fn set_shares(&self, shares: &[f64]) -> Result<(), TpError> {
+        if shares.len() != self.world as usize
+            || shares.iter().any(|s| !(s.is_finite() && *s > 0.0))
+        {
+            return Err(TpError::BadShares {
+                got: shares.len(),
+                world: self.world,
+            });
+        }
+        if self.is_single() {
+            return Ok(());
+        }
+        let mut reg = shares_registry().write().unwrap_or_else(|e| e.into_inner());
+        reg.insert(self.group_id, shares.into());
+        Ok(())
+    }
+
+    /// Send this group's all-reduces as `dtype` (`BF16` / `F16` halve the
+    /// bytes; `F32` is the default). See [`crate::set_group_wire`].
+    pub fn set_wire(&self, dtype: rlx_ir::DType) {
+        if !self.is_single() {
+            crate::set_group_wire(self.group_id, dtype);
+        }
+    }
+
+    /// Back to the even split.
+    pub fn clear_shares(&self) {
+        let mut reg = shares_registry().write().unwrap_or_else(|e| e.into_inner());
+        reg.remove(&self.group_id);
+    }
+
+    /// The shares set with [`TpGroup::set_shares`], `None` for an even split.
+    pub fn shares(&self) -> Option<Arc<[f64]>> {
+        if self.is_single() {
+            return None;
+        }
+        let reg = shares_registry().read().unwrap_or_else(|e| e.into_inner());
+        reg.get(&self.group_id).cloned()
+    }
+
+    /// Every rank contributes its own share (a speed measurement, memory
+    /// size, …); one all-reduce makes all ranks hold the same list, which is
+    /// then set as the group's shares. Returns the list.
+    pub fn agree_shares(&self, mine: f64) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
+        if self.is_single() {
+            return Ok(vec![mine]);
+        }
+        let mut all = vec![0f32; self.world as usize];
+        all[self.rank as usize] = mine as f32;
+        self.all_reduce_host(&mut all)?;
+        let all: Vec<f64> = all.into_iter().map(f64::from).collect();
+        self.set_shares(&all)?;
+        Ok(all)
+    }
+
+    /// Every rank's range of `units` items: even (and an error unless it
+    /// divides) without shares; with shares, proportional by largest
+    /// remainder (ties to the lower rank), then at least one unit each.
+    pub fn split(&self, units: usize) -> Result<Vec<Range<usize>>, TpError> {
+        let w = self.world as usize;
+        let counts: Vec<usize> = match self.shares() {
+            None => {
+                let n = self.local_even(units)?;
+                vec![n; w]
+            }
+            Some(sh) => {
+                if units < w {
+                    return Err(TpError::TooFewUnits {
+                        units,
+                        world: self.world,
+                    });
+                }
+                let total: f64 = sh.iter().sum();
+                let quota: Vec<f64> = sh.iter().map(|s| units as f64 * s / total).collect();
+                let mut c: Vec<usize> = quota.iter().map(|q| q.floor() as usize).collect();
+                let left = units - c.iter().sum::<usize>();
+                let mut order: Vec<usize> = (0..w).collect();
+                order.sort_by(|&a, &b| {
+                    let (fa, fb) = (quota[a] - quota[a].floor(), quota[b] - quota[b].floor());
+                    fb.total_cmp(&fa).then(a.cmp(&b))
+                });
+                for &r in order.iter().take(left) {
+                    c[r] += 1;
+                }
+                // a rank with nothing takes one unit from the largest
+                while let Some(z) = c.iter().position(|&n| n == 0) {
+                    let big = (0..w)
+                        .max_by_key(|&r| (c[r], std::cmp::Reverse(r)))
+                        .unwrap_or(0);
+                    c[big] -= 1;
+                    c[z] += 1;
+                }
+                c
+            }
+        };
+        let mut start = 0;
+        Ok(counts
+            .into_iter()
+            .map(|n| {
+                let r = start..start + n;
+                start += n;
+                r
+            })
+            .collect())
+    }
+
+    /// The largest rank's count of `units` (what a gather pads every rank to).
+    pub fn max_local(&self, units: usize) -> Result<usize, TpError> {
+        Ok(self
+            .split(units)?
+            .iter()
+            .map(|r| r.len())
+            .max()
+            .unwrap_or(0))
     }
 
     pub fn rank(&self) -> u32 {
@@ -203,21 +347,137 @@ impl TpGroup {
         }
     }
 
+    /// Sequence parallelism on host buffers: `full` is `[rows, width]` of
+    /// per-rank partial sums; returns this rank's rows of the sum — rows
+    /// split by [`TpGroup::split_rows`]. One ring
+    /// reduce-scatter: each rank's rows sit, zero-padded to the longest
+    /// share, in the chunk the ring leaves it owning. The whole of `full` for
+    /// a group of one.
+    pub fn reduce_scatter_rows_host(
+        &self,
+        full: &[f32],
+        width: usize,
+    ) -> Result<Vec<f32>, TpError> {
+        if self.is_single() {
+            return Ok(full.to_vec());
+        }
+        let (pg, split, m) = self.row_layout(full.len(), width)?;
+        let n = self.world as usize;
+        let slot = |r: usize| (r + 1) % n; // the ring chunk rank r ends owning
+        let mut buf = vec![0f32; n * m * width];
+        for (r, rows) in split.iter().enumerate() {
+            let at = slot(r) * m * width;
+            buf[at..at + rows.len() * width]
+                .copy_from_slice(&full[rows.start * width..rows.end * width]);
+        }
+        let owned = pg
+            .reduce_scatter_owned(&mut buf, rlx_driver::ReduceKind::Sum)
+            .map_err(|e| TpError::Collective(e.to_string()))?;
+        let me = self.rank as usize;
+        debug_assert_eq!(owned.start, slot(me) * m * width);
+        let mine = split[me].len() * width;
+        Ok(buf[owned.start..owned.start + mine].to_vec())
+    }
+
+    /// The inverse of [`TpGroup::reduce_scatter_rows_host`]: every rank
+    /// passes its rows (`[rows(rows).len(), width]`) and gets all `rows`.
+    pub fn all_gather_rows_host(
+        &self,
+        mine: &[f32],
+        rows: usize,
+        width: usize,
+    ) -> Result<Vec<f32>, TpError> {
+        if self.is_single() {
+            return Ok(mine.to_vec());
+        }
+        let (pg, split, m) = self.row_layout(rows * width, width)?;
+        let n = self.world as usize;
+        let slot = |r: usize| (r + 1) % n;
+        let me = self.rank as usize;
+        if mine.len() != split[me].len() * width {
+            return Err(TpError::Collective(format!(
+                "all_gather_rows: rank {me} passed {} values for {} rows",
+                mine.len(),
+                split[me].len()
+            )));
+        }
+        let mut buf = vec![0f32; n * m * width];
+        let at = slot(me) * m * width;
+        buf[at..at + mine.len()].copy_from_slice(mine);
+        pg.all_gather_owned(&mut buf)
+            .map_err(|e| TpError::Collective(e.to_string()))?;
+        let mut out = vec![0f32; rows * width];
+        for (r, rs) in split.iter().enumerate() {
+            let at = slot(r) * m * width;
+            out[rs.start * width..rs.end * width].copy_from_slice(&buf[at..at + rs.len() * width]);
+        }
+        Ok(out)
+    }
+
+    /// How `rows` rows split over the group for sequence parallelism: in
+    /// proportion to the shares when set ([`TpGroup::split`]), else as evenly
+    /// as possible — rows need not divide by the group size, unlike heads
+    /// or channels. Contiguous, in rank order.
+    pub fn split_rows(&self, rows: usize) -> Result<Vec<Range<usize>>, TpError> {
+        match self.split(rows) {
+            Err(TpError::Uneven { .. }) => {
+                let n = self.world as usize;
+                let (base, rem) = (rows / n, rows % n);
+                let bound = |j: usize| j * base + j.min(rem);
+                Ok((0..n).map(|j| bound(j)..bound(j + 1)).collect())
+            }
+            r => r,
+        }
+    }
+
+    /// This rank's rows of [`TpGroup::split_rows`].
+    pub fn rows(&self, rows: usize) -> Result<Range<usize>, TpError> {
+        if self.is_single() {
+            return Ok(0..rows);
+        }
+        Ok(self.split_rows(rows)?.swap_remove(self.rank as usize))
+    }
+
+    /// The group, the row split and the longest share, for the row collectives.
+    fn row_layout(
+        &self,
+        len: usize,
+        width: usize,
+    ) -> Result<(Arc<ProcessGroup>, Vec<Range<usize>>, usize), TpError> {
+        let pg = self.process_group().ok_or_else(|| {
+            TpError::Collective(format!("group {} is not registered", self.group_id))
+        })?;
+        if width == 0 || !len.is_multiple_of(width) {
+            return Err(TpError::Collective(format!(
+                "{len} values are not rows of width {width}"
+            )));
+        }
+        let split = self.split_rows(len / width)?;
+        let m = split.iter().map(|r| r.len()).max().unwrap_or(0);
+        Ok((pg, split, m))
+    }
+
     /// `true` for a group of one: no collectives are emitted.
     pub fn is_single(&self) -> bool {
         self.world == 1
     }
 
-    /// This rank's contiguous slice of `extent` items split evenly over the
-    /// group (`extent / world` each).
+    /// This rank's contiguous slice of `extent` items: `extent / world` each,
+    /// or in proportion to the group's shares ([`TpGroup::set_shares`]).
     pub fn shard(&self, extent: usize) -> Result<Range<usize>, TpError> {
-        let n = self.local(extent)?;
-        let start = self.rank as usize * n;
-        Ok(start..start + n)
+        if self.is_single() {
+            return Ok(0..extent);
+        }
+        Ok(self.split(extent)?.swap_remove(self.rank as usize))
     }
 
-    /// `extent / world`, or an error when it does not divide evenly.
+    /// The length of [`TpGroup::shard`]: `extent / world` (an error when it
+    /// does not divide evenly), or this rank's proportional count.
     pub fn local(&self, extent: usize) -> Result<usize, TpError> {
+        Ok(self.shard(extent)?.len())
+    }
+
+    fn local_even(&self, extent: usize) -> Result<usize, TpError> {
         let w = self.world as usize;
         if !extent.is_multiple_of(w) {
             return Err(TpError::Uneven {
@@ -371,8 +631,15 @@ pub fn shard_rows_batched<T: Copy>(
 /// leaves the others waiting.
 pub trait HirTpExt {
     /// Sum `x` across the group (shape preserved) — finishes a row-parallel
-    /// projection.
+    /// projection. Megatron's `g`: the backward pass is the identity, so a
+    /// replicated loss's gradient is not multiplied by the group size.
     fn tp_all_reduce(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId;
+    /// Megatron's `f`: the identity forward, a sum of the gradient across the
+    /// group backward. Put it on a replicated activation where it enters a
+    /// column-parallel projection (or on a replicated param applied to
+    /// sharded values), so each rank's partial gradient is completed. Only
+    /// training graphs need it.
+    fn tp_enter(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId;
     /// Elementwise max across the group (shape preserved) — the shared
     /// softmax shift when ranks attend over different keys.
     fn tp_all_reduce_max(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId;
@@ -383,6 +650,28 @@ pub trait HirTpExt {
     /// Concatenate each rank's `x` along `axis` (any axis): all-gather on a
     /// moved-to-front view. Gathers column-parallel outputs into full width.
     fn tp_all_gather_axis(&mut self, x: HirNodeId, axis: usize, tp: &TpGroup) -> HirNodeId;
+}
+
+/// [`HirTpExt::tp_enter`] on a lowered [`rlx_ir::Graph`], for rewrites that
+/// run after lowering (adapter injection). `x` itself for
+/// [`TpGroup::single`]. Appended at the end, so give it a node that later
+/// nodes consume — a param or input appended by the same rewrite.
+pub fn graph_tp_enter(g: &mut rlx_ir::Graph, x: rlx_ir::NodeId, tp: &TpGroup) -> rlx_ir::NodeId {
+    if tp.is_single() {
+        return x;
+    }
+    register();
+    let shape = g.node(x).shape.clone();
+    g.append_node(
+        Op::Custom {
+            name: crate::COPY_TO_PARALLEL.to_string(),
+            num_inputs: 1,
+            attrs: tp.group_id.to_le_bytes().to_vec(),
+        },
+        vec![x],
+        shape,
+        None,
+    )
 }
 
 fn custom(g: &mut HirMut, name: &str, attrs: Vec<u8>, x: HirNodeId, shape: Shape) -> HirNodeId {
@@ -422,7 +711,22 @@ impl HirTpExt for HirMut<'_> {
         let shape = self.shape(x).clone();
         let mut attrs = tp.group_id.to_le_bytes().to_vec();
         attrs.push(0); // ReduceKind::Sum
-        custom(self, ALL_REDUCE, attrs, x, shape)
+        custom(self, crate::REDUCE_FROM_PARALLEL, attrs, x, shape)
+    }
+
+    fn tp_enter(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId {
+        if tp.is_single() {
+            return x;
+        }
+        register();
+        let shape = self.shape(x).clone();
+        custom(
+            self,
+            crate::COPY_TO_PARALLEL,
+            tp.group_id.to_le_bytes().to_vec(),
+            x,
+            shape,
+        )
     }
 
     fn tp_all_reduce_max(&mut self, x: HirNodeId, tp: &TpGroup) -> HirNodeId {
@@ -507,22 +811,45 @@ where
                 .name(format!("tp-rank-{}", t.rank()))
                 .stack_size(64 << 20)
                 .spawn(move || {
-                    let tp = TpGroup::with_transport(t);
-                    let out = body(tp);
+                    let rank = t.rank();
+                    let tp = TpGroup::with_transport(t.clone());
+                    // a rank that panics fails the group, so the others stop
+                    // waiting for it in a collective
+                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(tp)));
                     tp.release();
-                    out
+                    match out {
+                        Ok(v) => v,
+                        Err(e) => {
+                            t.abort(format!("rank {rank} panicked: {}", panic_message(&e)));
+                            std::panic::resume_unwind(e)
+                        }
+                    }
                 })
                 .expect("spawn rank thread")
         })
         .collect();
-    handles
+    let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+    // report the first failure (the cause), not the ranks it brought down
+    let first = joined.iter().position(|r| r.is_err());
+    joined
         .into_iter()
         .enumerate()
-        .map(|(r, h)| {
-            h.join()
-                .unwrap_or_else(|e| std::panic::resume_unwind(Box::new(format!("rank {r}: {e:?}"))))
+        .map(|(r, res)| match res {
+            Ok(v) => v,
+            Err(e) => {
+                let r0 = first.unwrap_or(r);
+                std::panic::resume_unwind(Box::new(format!("rank {r0}: {}", panic_message(&e))))
+            }
         })
         .collect()
+}
+
+/// The text of a panic payload.
+fn panic_message(e: &Box<dyn std::any::Any + Send>) -> String {
+    e.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "(non-string panic)".into())
 }
 
 #[cfg(test)]

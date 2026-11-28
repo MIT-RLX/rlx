@@ -84,10 +84,36 @@ pub fn legalize_int_storage(graph: Graph) -> Graph {
             let Some(&idx) = inputs.get(1) else {
                 return Ok(None);
             };
-            if !is_int(g.node(idx).shape.dtype()) {
+            let idx_dt = g.node(idx).shape.dtype();
+            if !is_int(idx_dt) {
                 return Ok(None);
             }
-            let idx = cast(g, idx, DType::F32);
+            // A constant index table is converted once, here, not cast on
+            // every run.
+            let idx = match &g.node(idx).op {
+                Op::Constant { data } if data.len() % 4 == 0 => {
+                    let f32_bytes: Vec<u8> = data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|&b| {
+                            let v = if idx_dt == DType::I32 {
+                                i32::from_le_bytes(b) as f32
+                            } else {
+                                u32::from_le_bytes(b) as f32
+                            };
+                            v.to_le_bytes()
+                        })
+                        .collect();
+                    let dims = g.node(idx).shape.dims().to_vec();
+                    g.add_node(
+                        Op::Constant { data: f32_bytes },
+                        vec![],
+                        Shape::from_dims(&dims, DType::F32),
+                    )
+                }
+                _ => cast(g, idx, DType::F32),
+            };
             let mut ins = inputs.to_vec();
             ins[1] = idx;
             return Ok(Some(g.add_node(node.op.clone(), ins, node.shape.clone())));

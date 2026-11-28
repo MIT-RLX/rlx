@@ -1518,4 +1518,18 @@ public final class Model {
         }
         return try takeJSON(out0)
     }
+
+    /// The answer to JSON `params` (any JSON), for a package whose program
+    /// answers `solve`.
+    public func solve(_ params: Any, options: [String: Any]? = nil) throws -> Any {
+        let paramsJ = try jsonText(params)
+        let optionsJ = try jsonText(options)
+        var out0: UnsafeMutablePointer<CChar>? = nil
+        try withOptionalCString(paramsJ) { paramsP in
+            try withOptionalCString(optionsJ) { optionsP in
+                try check(rlx_model_solve(handle, paramsP, optionsP, &out0))
+            }
+        }
+        return try takeJSON(out0)
+    }
 }

@@ -270,6 +270,22 @@ impl PyModel {
             .into_any())
     }
 
+    /// The answer to `params` (any JSON value: dict, list, number, …), for
+    /// a package whose program answers `solve`.
+    #[pyo3(signature = (params, options = None, **kw))]
+    fn solve(
+        &mut self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyAny>>,
+        kw: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyObject> {
+        let params = to_json(params)?;
+        let o = self::options(options, kw)?;
+        let answer = self.inner.solve(&params, &o).map_err(to_py)?;
+        Ok(from_json(py, &answer))
+    }
+
     fn __repr__(&self) -> String {
         let info = self.inner.info();
         let s = |k: &str| {

@@ -24,19 +24,19 @@ use crate::kernels::{
     attention_warp_split_kernel, axial_rope2d_kernel, batch_elementwise_region_kernel,
     batch_norm_inference_bwd_beta_kernel, batch_norm_inference_bwd_gamma_kernel,
     batch_norm_inference_bwd_input_kernel, batch_norm_inference_kernel, binary_kernel,
-    compare_kernel, concat_kernel, conv_transpose2d_kernel, conv_transpose3d_kernel, conv1d_kernel,
-    conv2d_kernel, conv3d_kernel, copy_kernel, cumsum_backward_kernel, cumsum_kernel,
-    dequant_matmul_kernel, dequant_matmul_mlx_kernel, dequantize_i8_kernel, dispatch_grid_1d,
-    dispatch_grid_prologue_nchw, elementwise_region_kernel, expand_kernel,
+    compare_kernel, concat_group_kernel, conv_transpose2d_kernel, conv_transpose3d_kernel,
+    conv1d_kernel, conv2d_kernel, conv3d_kernel, copy_kernel, cumsum_backward_kernel,
+    cumsum_kernel, dequant_matmul_kernel, dequant_matmul_mlx_kernel, dequantize_i8_kernel,
+    dispatch_grid_1d, dispatch_grid_prologue_nchw, elementwise_region_kernel, expand_kernel,
     fake_quantize_backward_kernel, fake_quantize_ema_kernel, fake_quantize_fixed_kernel,
     fake_quantize_lsq_bwd_scale_kernel, fake_quantize_lsq_bwd_x_kernel,
     fake_quantize_perbatch_kernel, fft_butterfly_stage_kernel, fma_kernel, fused_attn_kernel,
     fused_binary_unary_kernel, fused_residual_ln_kernel, fused_residual_rms_norm_kernel,
     fused_swiglu_kernel, gated_delta_net_kernel, gated_residual_backward_kernel,
-    gated_residual_kernel, gather_axis_kernel, gather_backward_kernel, gather_kernel,
-    group_norm_bwd_beta_kernel, group_norm_bwd_gamma_kernel, group_norm_bwd_input_kernel,
-    group_norm_kernel, grouped_matmul_kernel, gru_kernel, im2col_kernel,
-    layer_norm_bwd_gamma_kernel, layer_norm_bwd_input_kernel, layer_norm2d_kernel,
+    gated_residual_kernel, gather_axis_kernel, gather_backward_kernel, gather_binary_kernel,
+    gather_kernel, group_norm_bwd_beta_kernel, group_norm_bwd_gamma_kernel,
+    group_norm_bwd_input_kernel, group_norm_kernel, grouped_matmul_kernel, gru_kernel,
+    im2col_kernel, layer_norm_bwd_gamma_kernel, layer_norm_bwd_input_kernel, layer_norm2d_kernel,
     layernorm_kernel, mamba2_kernel, matmul_epilogue_kernel, matmul_kernel, matmul_wmma_kernel,
     maxpool2d_backward_kernel, narrow_kernel, pool1d_kernel, pool2d_kernel, pool3d_kernel,
     quantize_i8_kernel, reduce_kernel, resize_nearest_2x_kernel, rms_norm_backward_kernel,
@@ -126,19 +126,72 @@ pub(crate) fn schedule_target(ctx: &Arc<CudaContext>) -> rlx_ir::kernel_schedule
 /// disk-cache slot unchanged — for every kernel that does not need this.
 #[cfg_attr(not(feature = "schedule-codegen"), allow(dead_code))]
 pub(crate) fn device_nvrtc_arch(ctx: &Arc<CudaContext>) -> Option<&'static str> {
-    Some(match device_cc(ctx) {
-        (8, 0) => "compute_80",
-        (8, 6) => "compute_86",
-        (8, 7) => "compute_87",
-        (8, 9) => "compute_89",
-        (9, _) => "compute_90",
-        (10, _) => "compute_100",
-        (12, _) => "compute_120",
-        // Anything else: no pinned arch rather than a guessed one. The caller
-        // treats that as "this schedule cannot be built here" for schedules
-        // that need a capability, which is the safe direction.
-        _ => return None,
-    })
+    let (maj, min) = device_cc(ctx);
+    if maj <= 0 {
+        return None;
+    }
+    pick_nvrtc_arch(
+        maj as u32 * 10 + min as u32,
+        nvrtc_supported_archs().as_deref(),
+    )
+}
+
+/// The `compute_XY` names rlx can hand NVRTC, newest family first.
+const NVRTC_ARCHS: &[(u32, &str)] = &[
+    (121, "compute_121"),
+    (120, "compute_120"),
+    (110, "compute_110"),
+    (103, "compute_103"),
+    (101, "compute_101"),
+    (100, "compute_100"),
+    (90, "compute_90"),
+    (89, "compute_89"),
+    (87, "compute_87"),
+    (86, "compute_86"),
+    (80, "compute_80"),
+];
+
+/// The highest target that NVRTC supports (`supported`, as `XY` numbers; the
+/// table above when unknown) and the device, of capability `cc` (`XY`), can
+/// run: PTX for an older capability of the same or a lower family JIT-compiles
+/// on newer silicon, so a B300 (sm_103) or a Thor (sm_110) gets a target even
+/// from an NVRTC that predates it, and an NVRTC that lacks `compute_100` is
+/// never asked for it. `None` below Ampere (the portable path).
+pub(crate) fn pick_nvrtc_arch(cc: u32, supported: Option<&[u32]>) -> Option<&'static str> {
+    NVRTC_ARCHS
+        .iter()
+        .filter(|(a, _)| *a <= cc)
+        // same major family, or an older one (PTX is forward-compatible)
+        .filter(|(a, _)| supported.is_none_or(|s| s.contains(a)))
+        .map(|(_, n)| *n)
+        .next()
+}
+
+/// The virtual architectures the loaded NVRTC accepts (`nvrtcGetSupportedArchs`),
+/// `None` when NVRTC cannot be asked.
+fn nvrtc_supported_archs() -> Option<Vec<u32>> {
+    use std::sync::OnceLock;
+    static ARCHS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    ARCHS
+        .get_or_init(|| {
+            std::panic::catch_unwind(|| unsafe {
+                use cudarc::nvrtc::sys;
+                let mut n: std::ffi::c_int = 0;
+                if sys::nvrtcGetNumSupportedArchs(&mut n) != sys::nvrtcResult::NVRTC_SUCCESS
+                    || n <= 0
+                {
+                    return None;
+                }
+                let mut v = vec![0 as std::ffi::c_int; n as usize];
+                if sys::nvrtcGetSupportedArchs(v.as_mut_ptr()) != sys::nvrtcResult::NVRTC_SUCCESS {
+                    return None;
+                }
+                Some(v.into_iter().map(|a| a as u32).collect())
+            })
+            .ok()
+            .flatten()
+        })
+        .clone()
 }
 
 /// NVRTC target for TMA/wgmma kernels: `Some("compute_90a")` on Hopper when
@@ -2301,6 +2354,10 @@ pub(crate) fn try_mixed_precision_gemm(
     b_off_f32: u32,
     c_off_f32: u32,
 ) -> bool {
+    // The GEMM below is one matrix: it would leave the other batches unwritten.
+    if batch > 1 {
+        return false;
+    }
     let (half_off, half_dtype) = match arena.half_by_f32_off.get(&b_off_f32).copied() {
         Some(v) => v,
         None => return false,
@@ -2480,9 +2537,10 @@ pub(crate) fn prewarm_all_kernels(ctx: &Arc<CudaContext>) {
     let _ = ada_layer_norm_backward_kernel(ctx);
     let _ = gated_residual_backward_kernel(ctx);
     let _ = gather_kernel(ctx);
+    let _ = gather_binary_kernel(ctx);
     let _ = gather_axis_kernel(ctx);
     let _ = narrow_kernel(ctx);
-    let _ = concat_kernel(ctx);
+    let _ = concat_group_kernel(ctx);
     let _ = transpose_kernel(ctx);
     let _ = expand_kernel(ctx);
     let _ = attention_kernel(ctx);
@@ -2574,4 +2632,27 @@ pub(crate) fn compile_mode_from_env() -> CompileMode {
 
 pub(crate) fn exec_mode_from_env() -> ExecMode {
     crate::runtime_config().exec_mode
+}
+
+#[cfg(test)]
+mod nvrtc_arch_tests {
+    use super::pick_nvrtc_arch;
+
+    #[test]
+    fn picks_the_newest_target_both_sides_support() {
+        // the table alone (NVRTC not asked)
+        assert_eq!(pick_nvrtc_arch(90, None), Some("compute_90")); // H100 / H200
+        assert_eq!(pick_nvrtc_arch(100, None), Some("compute_100")); // B200
+        assert_eq!(pick_nvrtc_arch(103, None), Some("compute_103")); // B300
+        assert_eq!(pick_nvrtc_arch(86, None), Some("compute_86"));
+        assert_eq!(pick_nvrtc_arch(75, None), None); // below Ampere: portable
+        // an NVRTC 12.4 (no Blackwell targets) on a B200: Hopper PTX, JIT'd
+        let cuda124 = [50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90];
+        assert_eq!(pick_nvrtc_arch(100, Some(&cuda124)), Some("compute_90"));
+        // an NVRTC 12.8 on a Thor (sm_110, newer than it knows)
+        let cuda128 = [75, 80, 86, 87, 89, 90, 100, 101, 120];
+        assert_eq!(pick_nvrtc_arch(110, Some(&cuda128)), Some("compute_101"));
+        // DGX Spark (sm_121) with an NVRTC that has compute_120 only
+        assert_eq!(pick_nvrtc_arch(121, Some(&cuda128)), Some("compute_120"));
+    }
 }

@@ -179,6 +179,7 @@ final _rlx_model_chat = _lib.lookupFunction<Int32 Function(Pointer<Void>, Pointe
 final _rlx_model_transcribe = _lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Void>, Size, Uint32, Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, Pointer<Void>, int, int, Pointer<Void>, Pointer<Void>)>('rlx_model_transcribe');
 final _rlx_model_synthesize = _lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Pointer<Void>, Pointer<Void>)>('rlx_model_synthesize');
 final _rlx_model_embed = _lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Void>, Size, Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, Pointer<Void>, int, Pointer<Void>, Pointer<Void>)>('rlx_model_embed');
+final _rlx_model_solve = _lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Pointer<Void>)>('rlx_model_solve');
 final _rlx_graph_input = _lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Size, Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, int, Pointer<Void>, Pointer<Void>)>('rlx_graph_input');
 final _rlx_graph_param = _lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Size, Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, int, Pointer<Void>, Pointer<Void>)>('rlx_graph_param');
 final _rlx_graph_constant = _lib.lookupFunction<Int32 Function(Pointer<Void>, Double, Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, double, Pointer<Void>, Pointer<Void>)>('rlx_graph_constant');
@@ -3817,6 +3818,16 @@ final class Model extends _Handle {
     return using(($a) {
       final o0 = $a<Pointer<Void>>();
       _check(_rlx_model_embed(_h, _strs($a, texts), texts.length, _json($a, options), o0.cast()));
+      return _takeJson(o0);
+    });
+  }
+
+  /// The answer to JSON `params` (any JSON), for a package whose program
+  /// answers `solve`.
+  dynamic solve(Object params, {Object? options}) {
+    return using(($a) {
+      final o0 = $a<Pointer<Void>>();
+      _check(_rlx_model_solve(_h, _json($a, params), _json($a, options), o0.cast()));
       return _takeJson(o0);
     });
   }

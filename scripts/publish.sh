@@ -228,7 +228,7 @@ SKIPPED=(
 # dependencies at all; rlx-ir, rlx-mcu, rlx-spectral and rlxsl (dev) take it. Comments go here, not inside
 # the array: `validate_publish_order` parses it as quoted lines only.
 TIERS=(
-    "rlx-libm rlx-fastmath"
+    "rlx-libm rlx-fastmath rlx-agent"
     "rlx-linux-ref rlx-spectral"
     "rlx-ir rlxsl rlx-gguf rlx-torch-ckpt rlx-nemo rlx-gpu-dispatch rlx-gpu-kernels rlx-mlx-sys rlx-macros rlx-cortexm rlx-mcu rlx-optim rlx-hwprofile rlx-onnx-proto rlx-dduf rlx-hub rlx-fem rlx-rng rlx-program rlx-search rlx-numpy rlx-special rlx-pocketfft rlx-nnpack"
     "rlx-unfuse rlx-flow rlx-fusion rlx-driver rlx-mlx-io"
@@ -240,7 +240,7 @@ TIERS=(
     "rlx-collectives rlx-runtime"
     "rlx-tensor rlx-onnx-import rlx-torch-import rlx-bbo rlx-check rlx-distributed rlx-opscope rlx-peft"
     "rlx-sparse rlx-linalg rlx-umap rlx-vq rlx-text rlx-gguf-convert rlx-onnx-conformance rlx-geo rlx-bake rlx-signal"
-    "rlx-onnx"
+    "rlx-onnx rlx-wsp"
     "rlx-fdm rlx-lbm rlx-bench"
     "rlx-rl"
     "rlx"

@@ -1,0 +1,50 @@
+#version 450
+// `softmax_cross_entropy_backward.comp` for long rows: one 256-thread
+// workgroup per row — max and Σ exp(x − max) as trees, then the strided
+// write of (softmax − one_hot) · d_loss. Same push block.
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint outer;
+    uint inner;
+    uint logits_off;
+    uint labels_off;
+    uint d_loss_off;
+    uint out_off;
+} pc;
+
+shared float red[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint lbase = pc.logits_off + row * pc.inner;
+    uint obase = pc.out_off + row * pc.inner;
+    float m = -3.402823466e38;
+    for (uint i = t; i < pc.inner; i += 256u) { m = max(m, arena_load(lbase + i)); }
+    red[t] = m;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) { red[t] = max(red[t], red[t + h]); }
+        barrier();
+    }
+    m = red[0];
+    barrier();
+    float s = 0.0;
+    for (uint i = t; i < pc.inner; i += 256u) { s += exp(arena_load(lbase + i) - m); }
+    red[t] = s;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) { red[t] += red[t + h]; }
+        barrier();
+    }
+    float inv = 1.0 / red[0];
+    float scale = arena_load(pc.d_loss_off + row);
+    uint label = uint(arena_load(pc.labels_off + row));
+    if (label >= pc.inner) { label = pc.inner - 1u; }
+    for (uint k = t; k < pc.inner; k += 256u) {
+        float p = exp(arena_load(lbase + k) - m) * inv;
+        float oh = (k == label) ? 1.0 : 0.0;
+        arena_store(obase + k, (p - oh) * scale);
+    }
+}

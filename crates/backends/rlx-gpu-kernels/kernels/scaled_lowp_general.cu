@@ -494,3 +494,25 @@ extern "C" __global__ void scaled_grouped_matmul_decode(
     if (has_bias) acc += arena[bias_off_f32 + wrow];
     arena[out_off_f32 + row * n + col] = acc;
 }
+
+// OCP FP8 codes (E4M3FN / E5M2) → FNUZ codes (E4M3FNUZ / E5M2FNUZ) for matrix
+// cores that take FNUZ (CDNA3, MI300). The same bits mean half the value in
+// FNUZ (its exponent bias is one higher), so the scale is doubled alongside
+// (`dst_scale = 2 · src_scale`, written by thread 0). Codes FNUZ cannot hold
+// map: -0 → +0 (0x80 is FNUZ's NaN), OCP NaN / Inf → 0x80.
+extern "C" __global__ void fp8_ocp_to_fnuz(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    unsigned int n,
+    unsigned int e5m2,
+    const float* __restrict__ src_scale,
+    float* __restrict__ dst_scale)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == 0u) dst_scale[0] = 2.0f * src_scale[0];
+    if (i >= n) return;
+    unsigned char c = src[i];
+    unsigned char mag = c & 0x7Fu;
+    bool special = e5m2 ? (mag >= 0x7Cu) : (mag == 0x7Fu);
+    dst[i] = special ? (unsigned char)0x80u : (c == 0x80u ? (unsigned char)0u : c);
+}

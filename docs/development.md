@@ -118,6 +118,17 @@ cargo test -p rlx-runtime --features cpu,rocm --test rocm_op_parity
 
 Pinned host I/O: `RLX_ROCM_PINNED_IO=1` (default on in graph exec mode, mirrors CUDA).
 
+rocSOLVER is used only where it has kernels for the GPU (`rlx-rocm/src/rocsolver.rs`
+asks HIP); elsewhere dense solves and eigendecompositions run on the host. Ubuntu's
+7.1 has none for the Radeon 780M (gfx1103). `HSA_OVERRIDE_GFX_VERSION=11.0.0` makes
+it use the gfx1100 ones, with which the solver tests pass.
+
+Its rocBLAS does have gfx1103 GEMM kernels: 12,792 `sgemm` shapes matched the host
+on a 780M.
+
+`RLX_ROCM_EXEC=ms2` (opt-in multi-stream) gives the single-stream bits; GEMMs, convs
+and host steps stay in order on the default stream, so it may be slower.
+
 HIP-CPU headers: `rlx-cuda/docker/vendor/HIP-CPU` (cloned inside Docker; gitignored). Run `just test-hip-cpu-validate` — not on the macOS host.
 
 ## Dispatch probes

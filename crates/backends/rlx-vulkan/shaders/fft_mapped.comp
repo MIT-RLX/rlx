@@ -1,0 +1,78 @@
+#version 450
+// `fft.comp` (radix-2, one 256-thread workgroup per row, power-of-two n ≤
+// 1024) reading and writing through per-element offset maps
+// (`rlx_opt::fft_fold`): the Transposes before and after the FFT fold away.
+// Element e of the FFT's [outer, 2n] real-block view (row r: reals at
+// r·2n + k, imaginaries at r·2n + n + k) is read from src + in_map[e] and
+// written to dst + out_map[e]; a map offset of 0xFFFFFFFF is the identity.
+// The maps are u32 words in the activation arena. `scale` is the FftNorm
+// output scale times any scalar factor folded in from before the input.
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint src;
+    uint dst;
+    uint n;
+    uint log2n;
+    uint inverse;
+    float scale;
+    uint outer;
+    uint in_map;
+    uint out_map;
+} pc;
+
+const uint WG = 256u;
+const uint NONE = 0xFFFFFFFFu;
+shared float sre[1024];
+shared float sim[1024];
+
+uint at_in(uint e) { return pc.in_map == NONE ? e : act_u[pc.in_map + e]; }
+uint at_out(uint e) { return pc.out_map == NONE ? e : act_u[pc.out_map + e]; }
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.outer) { return; }
+    uint n = pc.n;
+    uint base = row * 2u * n;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Bit-reversed load: s[rev(k)] = (re[k], im[k]).
+    uint shift = 32u - pc.log2n;
+    for (uint k = tid; k < n; k += WG) {
+        uint rev = bitfieldReverse(k) >> shift;
+        sre[rev] = arena_load_f(pc.src + at_in(base + k));
+        sim[rev] = arena_load_f(pc.src + at_in(base + n + k));
+    }
+    barrier();
+
+    float sign = (pc.inverse != 0u) ? 1.0 : -1.0;
+    const float TAU = 6.28318530717958647692;
+    uint half_n = n >> 1u;
+    for (uint len = 2u; len <= n; len <<= 1u) {
+        uint h = len >> 1u;
+        float base_theta = sign * TAU / float(len);
+        for (uint b = tid; b < half_n; b += WG) {
+            uint grp = b / h;
+            uint j = b - grp * h;
+            uint lo = grp * len + j;
+            uint hi = lo + h;
+            float theta = base_theta * float(j);
+            float wre = cos(theta);
+            float wim = sin(theta);
+            float tre = wre * sre[hi] - wim * sim[hi];
+            float tim = wre * sim[hi] + wim * sre[hi];
+            float ure = sre[lo];
+            float uim = sim[lo];
+            sre[lo] = ure + tre;
+            sim[lo] = uim + tim;
+            sre[hi] = ure - tre;
+            sim[hi] = uim - tim;
+        }
+        barrier();
+    }
+
+    for (uint k = tid; k < n; k += WG) {
+        arena_store_f(pc.dst + at_out(base + k), sre[k] * pc.scale);
+        arena_store_f(pc.dst + at_out(base + n + k), sim[k] * pc.scale);
+    }
+}

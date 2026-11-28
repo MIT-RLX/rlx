@@ -104,6 +104,8 @@ pub(crate) trait Lanes: Copy {
     fn sign(self) -> Self;
     /// `2^n · self` by adding the integral `n` to the exponent field.
     fn add_exp(self, n: Self) -> Self;
+    /// `x < lo ? 0 : self` per lane (`_CMP_LT_OQ` + `andnot`: NaN keeps `self`).
+    fn zero_below(self, x: Self, lo: f32) -> Self;
 }
 
 impl Lanes for f32 {
@@ -170,6 +172,10 @@ impl Lanes for f32 {
     #[inline(always)]
     fn add_exp(self, n: Self) -> Self {
         f32::from_bits(self.to_bits().wrapping_add((n as i32 as u32) << 23))
+    }
+    #[inline(always)]
+    fn zero_below(self, x: Self, lo: f32) -> Self {
+        if x < lo { 0.0 } else { self }
     }
 }
 
@@ -386,6 +392,10 @@ pub(crate) mod simd {
         fn add_exp(self, n: Self) -> Self {
             X2(self.0.add_exp(n.0), self.1.add_exp(n.1))
         }
+        #[inline(always)]
+        fn zero_below(self, x: Self, lo: f32) -> Self {
+            X2(self.0.zero_below(x.0, lo), self.1.zero_below(x.1, lo))
+        }
     }
 
     impl super::Lanes for v128 {
@@ -454,6 +464,10 @@ pub(crate) mod simd {
         fn add_exp(self, n: Self) -> Self {
             i32x4_add(self, i32x4_shl(i32x4_trunc_sat_f32x4(n), 23))
         }
+        #[inline(always)]
+        fn zero_below(self, x: Self, lo: f32) -> Self {
+            v128_bitselect(f32x4_splat(0.0), self, f32x4_lt(x, f32x4_splat(lo)))
+        }
     }
 }
 
@@ -495,6 +509,7 @@ fn hmax8(v: &[f32; 8]) -> f32 {
 #[inline(always)]
 #[allow(clippy::excessive_precision)] // the kernel's literals, verbatim
 pub(crate) fn exp_lane<V: Lanes>(x: V) -> V {
+    let input = x;
     let x = x.max_ps(V::splat(-87.3)).min_ps(V::splat(88.7));
     let n = x.mul(V::splat(std::f32::consts::LOG2_E)).round_even();
     let r = n.fnmadd(
@@ -508,7 +523,7 @@ pub(crate) fn exp_lane<V: Lanes>(x: V) -> V {
     p = p.fmadd(r, V::splat(0.5));
     p = p.fmadd(r, V::splat(1.0));
     p = p.fmadd(r, V::splat(1.0));
-    p.add_exp(n)
+    p.add_exp(n).zero_below(input, -87.3)
 }
 
 /// The erf-GELU of `gelu_inplace_avx2` / `bias_gelu_avx2`.
@@ -879,6 +894,45 @@ mod tests {
                 super::vvtanhf(&mut b, &x, crate::vmath::acc_tanhf);
                 same("tanh", &a, &b);
             }
+        }
+    }
+
+    /// A masked softmax row (`-1e9` additive mask) must give exact zeros, not
+    /// subnormals: P·V on subnormal probabilities runs in x86 microcode.
+    #[test]
+    fn masked_softmax_rows_have_no_subnormals() {
+        let cols = 64;
+        let mut row: Vec<f32> = (0..cols).map(|c| (c as f32 * 0.37).sin() * 4.0).collect();
+        for x in &mut row[16..] {
+            *x -= 1e9;
+        }
+        let check = |what: &str, out: &[f32]| {
+            assert!(
+                out.iter().all(|x| !x.is_subnormal()),
+                "{what}: subnormal probability"
+            );
+            assert!(out[16..].iter().all(|&x| x == 0.0), "{what}: masked != 0");
+            let sum: f32 = out.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "{what}: sum {sum}");
+        };
+        let mut b = row.clone();
+        super::softmax_rows(&mut b, 1, cols);
+        check("mirror", &b);
+        let mut c = row.clone();
+        crate::kernels::softmax_rows_poly(&mut c, 1, cols);
+        check("poly", &c);
+        if avx2() {
+            let mut a = row.clone();
+            unsafe { crate::kernels::softmax_rows_avx2(&mut a, 1, cols) };
+            check("avx2", &a);
+            same("masked softmax", &a, &b);
+            // The clamp edge: e^-87.3 is still the normal floor, below it 0.
+            let x = [-87.3f32, -87.31, -1e9, -200.0, 0.0, 1.0, -87.0, -88.0];
+            let mut y = [0f32; 8];
+            unsafe { crate::vmath::vvexpf_avx2(&mut y, &x) };
+            assert!(y[0] > 0.0 && !y[0].is_subnormal(), "{y:?}");
+            assert_eq!(&y[1..4], &[0.0; 3], "{y:?}");
+            assert_eq!(y[7], 0.0);
         }
     }
 

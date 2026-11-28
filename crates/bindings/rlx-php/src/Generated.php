@@ -3785,4 +3785,15 @@ final class Model extends Handle
         S::check(S::ffi()->rlx_model_embed($this->h, S::strs($k, $texts), $texts === null ? 0 : count($texts), S::json($options), FFI::addr($o0)));
         return S::decode(S::takeString($o0));
     }
+
+    /**
+     * The answer to JSON `params` (any JSON), for a package whose program
+     * answers `solve`.
+     */
+    public function solve(mixed $params, mixed $options = null): mixed
+    {
+        $o0 = S::ffi()->new('char*');
+        S::check(S::ffi()->rlx_model_solve($this->h, S::json($params), S::json($options), FFI::addr($o0)));
+        return S::decode(S::takeString($o0));
+    }
 }

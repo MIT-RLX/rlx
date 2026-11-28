@@ -42,14 +42,14 @@ pub use rlx_optim::OptItem;
 /// An optimizer's checkpointable state (moments keyed `slot/param`).
 pub use rlx_optim::OptimizerState;
 use rlx_optim::{
-    Adafactor, Adam, AdamW, Lamb, Lion, Mars, Muon, MuonAdamW, NAdamW, Optimizer as OptimizerTrait,
-    QHAdamW, RAdam, Sgd, Soap, Sophia,
+    Adafactor, Adam, AdamW, Chain, Groups, Lamb, Lion, Mars, Muon, MuonAdamW, NAdamW,
+    Optimizer as OptimizerTrait, Piece, QHAdamW, RAdam, Sgd, Soap, Sophia,
 };
 /// Learning-rate schedules ([`TrainingOptions::schedule`]).
 pub use rlx_optim::{LrSchedule, ScheduleKind};
 use rlx_runtime::train::ResidentTrainer;
 /// The fused rules a device plan ([`Trainer::set_device_plan`]) is made of.
-pub use rlx_runtime::train::{AdamSpec, FusedRule, MuonSpec};
+pub use rlx_runtime::train::{AdamSpec, ChainSpec, FusedRule, MuonSpec};
 use rlx_runtime::{CompiledGraph, Device, PrecisionPolicy};
 use serde_json::{Value, json};
 
@@ -75,6 +75,8 @@ pub const KINDS: &[&str] = &[
     "sophia",
     "qhadamw",
     "adafactor",
+    "chain",
+    "groups",
 ];
 
 /// What an optimizer config resolved to.
@@ -93,6 +95,18 @@ pub struct OptimizerSpec {
 /// `weight_decay`, `momentum`, `nesterov`, `f32_math`, `gamma`, `rho`,
 /// `muon_scale`. `muon_adamw` is Muon on the 2-D matrices and AdamW on every
 /// other param, one `lr` for both (Muon's scaled by `muon_scale`, default 0.2).
+///
+/// `chain` is an optimizer of `pieces`, in order: names (`"muon"` is Muon's
+/// two) or objects `{"piece": name, …}` — `clip_norm` (`max`), `momentum`
+/// (`mu`, `nesterov`), `ema` (`beta`), `adam` (`beta1`, `beta2`, `eps`),
+/// `orthogonalize` (`steps`), `sign`, `decay` (`weight_decay`), `scale`
+/// (`factor`), `trust_cap` (`rho`).
+///
+/// `groups` gives parts of the model their own optimizers: `groups`, each
+/// `{"names": pattern(s) with `*`, "ndim": n, "optimizer": config}` (both
+/// conditions must hold when both are given), first match wins, and `default`
+/// for the rest. `set_lr` and schedules set the default's rate; the groups
+/// keep their rates relative to it.
 ///
 /// An unknown `kind` or option is an error: silently falling back would make a
 /// config typo look like a bad learning rate.
@@ -239,6 +253,37 @@ pub fn optimizer(kind: Option<&str>, opts: &Value) -> ApiResult<OptimizerSpec> {
             x.weight_decay = num("weight_decay", 0.0)?;
             Box::new(x)
         }
+        "chain" => {
+            let chain = Chain::new(lr).then_all(chain_pieces(&o)?);
+            Box::new(chain)
+        }
+        "groups" => {
+            if lr_given.is_some() {
+                return Err(ApiError::type_(
+                    "optimizer 'groups': the rates are the default's and the groups' own; \
+                     give `lr` there",
+                ));
+            }
+            let (default, groups) = group_configs(&o)?;
+            o.finish()?;
+            let base = default.lr;
+            let mut x = Groups::new(default.optimizer);
+            for g in groups {
+                let ratio = g.ratio(base)?;
+                let (names, ndim) = (g.names, g.ndim);
+                x = x.group_scaled(
+                    move |n, s| selects(&names, ndim, n, s),
+                    g.spec.optimizer,
+                    ratio,
+                );
+            }
+            return Ok(OptimizerSpec {
+                optimizer: Box::new(x),
+                kind,
+                lr: base,
+                options: opts.clone(),
+            });
+        }
         other => {
             return Err(ApiError::type_(format!(
                 "unknown optimizer '{other}' ({})",
@@ -252,6 +297,272 @@ pub fn optimizer(kind: Option<&str>, opts: &Value) -> ApiResult<OptimizerSpec> {
         kind,
         lr,
         options: opts.clone(),
+    })
+}
+
+/// The `pieces` of a `chain` config.
+fn chain_pieces(o: &Opts<'_>) -> ApiResult<Vec<Piece>> {
+    let list = match o.get("pieces") {
+        Some(Value::Array(a)) if !a.is_empty() => a,
+        _ => {
+            return Err(ApiError::type_(
+                "optimizer 'chain': `pieces` must be a non-empty list",
+            ));
+        }
+    };
+    let mut out = Vec::new();
+    for v in list {
+        let empty = Value::Null;
+        let (name, p) = match v {
+            Value::String(s) => (s.as_str(), Opts::new("chain piece", &empty)?),
+            _ => {
+                let p = Opts::new("chain piece", v)?;
+                let name = p.str("piece")?.ok_or_else(|| {
+                    ApiError::type_("chain piece: an object needs `piece`, its name")
+                })?;
+                (name, p)
+            }
+        };
+        let positive = |option: &str| -> ApiResult<f32> {
+            match p.f64(option)? {
+                Some(v) if v.is_finite() && v > 0.0 => Ok(v as f32),
+                Some(v) => Err(ApiError::range(format!(
+                    "chain piece '{name}': {option} must be positive, got {v}"
+                ))),
+                None => Err(ApiError::type_(format!(
+                    "chain piece '{name}' needs `{option}`"
+                ))),
+            }
+        };
+        let decay_rate = |option: &str, default: f32| -> ApiResult<f32> {
+            let v = p.f32(option, default)?;
+            if (0.0..1.0).contains(&v) {
+                Ok(v)
+            } else {
+                Err(ApiError::range(format!(
+                    "chain piece '{name}': {option} must be in [0, 1), got {v}"
+                )))
+            }
+        };
+        match crate::enums::key(name).as_str() {
+            "muon" => out.extend(Piece::MUON),
+            "clipnorm" => out.push(Piece::ClipNorm(positive("max")?)),
+            "momentum" => out.push(Piece::Momentum {
+                mu: decay_rate("mu", 0.9)?,
+                nesterov: p.bool("nesterov", false)?,
+            }),
+            "ema" => out.push(Piece::Ema(decay_rate("beta", 0.9)?)),
+            "adam" => {
+                let Piece::Adam { beta1, beta2, eps } = Piece::ADAM else {
+                    unreachable!("ADAM is Adam's piece")
+                };
+                out.push(Piece::Adam {
+                    beta1: decay_rate("beta1", beta1)?,
+                    beta2: decay_rate("beta2", beta2)?,
+                    eps: p.f32("eps", eps)?,
+                });
+            }
+            "orthogonalize" => out.push(Piece::Orthogonalize {
+                steps: p.usize("steps", 5)? as u32,
+            }),
+            "sign" => out.push(Piece::Sign),
+            "decay" => out.push(Piece::Decay(p.f32("weight_decay", 0.01)?)),
+            "scale" => out.push(Piece::Scale(positive("factor")?)),
+            "trustcap" => out.push(Piece::TrustCap(positive("rho")?)),
+            _ => {
+                return Err(ApiError::type_(format!(
+                    "unknown chain piece '{name}' (muon, clip_norm, momentum, ema, adam, \
+                     orthogonalize, sign, decay, scale, trust_cap)"
+                )));
+            }
+        }
+        p.finish()?;
+    }
+    Ok(out)
+}
+
+/// One entry of a `groups` config.
+struct GroupConfig {
+    /// Patterns, `*` matching any run of characters; empty matches any name.
+    names: Vec<String>,
+    ndim: Option<usize>,
+    spec: OptimizerSpec,
+}
+
+impl GroupConfig {
+    /// Its rate relative to the default's.
+    fn ratio(&self, base: f32) -> ApiResult<f32> {
+        if base > 0.0 {
+            Ok(self.spec.lr / base)
+        } else {
+            Err(ApiError::range(
+                "optimizer 'groups': the default's lr must be positive, the groups' are kept \
+                 relative to it",
+            ))
+        }
+    }
+}
+
+/// `default` and `groups` of a `groups` config.
+fn group_configs(o: &Opts<'_>) -> ApiResult<(OptimizerSpec, Vec<GroupConfig>)> {
+    let missing = |what: &str| ApiError::type_(format!("optimizer 'groups': {what}"));
+    let default = o
+        .get("default")
+        .ok_or_else(|| missing("needs `default`, the optimizer of the other params"))?;
+    let default = optimizer(None, default)?;
+    let list = match o.get("groups") {
+        Some(Value::Array(a)) if !a.is_empty() => a,
+        _ => return Err(missing("`groups` must be a non-empty list")),
+    };
+    let mut groups = Vec::new();
+    for v in list {
+        let g = Opts::new("optimizer group", v)?;
+        let names = match g.get("names") {
+            None => Vec::new(),
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) if !a.is_empty() => a
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => Ok(s.clone()),
+                    _ => Err(missing("`names` must be strings")),
+                })
+                .collect::<ApiResult<_>>()?,
+            Some(_) => return Err(missing("`names` must be a pattern or a list of them")),
+        };
+        let ndim = g.u64("ndim")?.map(|n| n as usize);
+        if names.is_empty() && ndim.is_none() {
+            return Err(missing("a group needs `names` or `ndim`"));
+        }
+        let spec = g
+            .get("optimizer")
+            .ok_or_else(|| missing("a group needs `optimizer`"))?;
+        let spec = optimizer(None, spec)?;
+        g.finish()?;
+        groups.push(GroupConfig { names, ndim, spec });
+    }
+    Ok((default, groups))
+}
+
+/// Whether a group takes `(name, shape)`.
+fn selects(names: &[String], ndim: Option<usize>, name: &str, shape: &[usize]) -> bool {
+    (names.is_empty() || names.iter().any(|p| matches_pattern(p, name)))
+        && ndim.is_none_or(|n| n == shape.len())
+}
+
+/// `pattern` against all of `name`; `*` matches any run of characters.
+fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = name.strip_prefix(parts.next().unwrap_or_default()) else {
+        return false;
+    };
+    let tail: Vec<&str> = parts.collect();
+    let Some((last, middle)) = tail.split_last() else {
+        return rest.is_empty();
+    };
+    for m in middle {
+        match rest.find(m) {
+            Some(i) => rest = &rest[i + m.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// A param's place in the optimizer `spec`: the prefix its state carries in
+/// the state dict, and the config that updates it (a `groups` config's own
+/// group; otherwise `spec` itself, `None`).
+fn member(spec: &OptimizerSpec, name: &str, shape: &[usize]) -> ApiResult<Member> {
+    if spec.kind != "groups" {
+        return Ok(Member {
+            prefix: String::new(),
+            spec: None,
+        });
+    }
+    let o = Opts::new("optimizer", &spec.options)?;
+    let (default, groups) = group_configs(&o)?;
+    let n = groups.len();
+    let (i, spec) = groups
+        .into_iter()
+        .enumerate()
+        .find(|(_, g)| selects(&g.names, g.ndim, name, shape))
+        .map_or((n, default), |(i, g)| (i, g.spec));
+    Ok(Member {
+        prefix: format!("g{i}."),
+        spec: Some(spec),
+    })
+}
+
+struct Member {
+    prefix: String,
+    spec: Option<OptimizerSpec>,
+}
+
+/// What decides what `spec`'s state means, for checkpoints: a chain's pieces
+/// in order and a groups config's selectors and members (not the rates and
+/// constants, which may change between runs). Other kinds are their name.
+fn structure(spec: &OptimizerSpec) -> ApiResult<String> {
+    let o = Opts::new("optimizer", &spec.options)?;
+    Ok(match spec.kind.as_str() {
+        "chain" => {
+            let pieces: Vec<&str> = chain_pieces(&o)?
+                .iter()
+                .map(|p| match p {
+                    Piece::ClipNorm(_) => "clip_norm",
+                    Piece::Momentum { .. } => "momentum",
+                    Piece::Ema(_) => "ema",
+                    Piece::Adam { .. } => "adam",
+                    Piece::Orthogonalize { .. } => "orthogonalize",
+                    Piece::Sign => "sign",
+                    Piece::Decay(_) => "decay",
+                    Piece::Scale(_) => "scale",
+                    Piece::TrustCap(_) => "trust_cap",
+                })
+                .collect();
+            format!("chain({})", pieces.join(", "))
+        }
+        "groups" => {
+            let (default, groups) = group_configs(&o)?;
+            let mut out = Vec::new();
+            for g in &groups {
+                let ndim = g.ndim.map_or(String::new(), |n| format!(" ndim {n}"));
+                out.push(format!("{:?}{ndim}: {}", g.names, structure(&g.spec)?));
+            }
+            out.push(format!("default: {}", structure(&default)?));
+            format!("groups({})", out.join("; "))
+        }
+        kind => kind.to_string(),
+    })
+}
+
+/// Where a param's two device state buffers go in the host optimizer's state
+/// dict (`None`: the buffer is unused).
+type StateSlots = (Option<String>, Option<String>);
+
+/// [`StateSlots`] of `(name, shape)` under `spec`.
+fn state_slots_of(spec: &OptimizerSpec, name: &str, shape: &[usize]) -> ApiResult<StateSlots> {
+    let member = member(spec, name, shape)?;
+    let own = member.spec.as_ref().unwrap_or(spec);
+    let slot = |s: &str| Some(format!("{}{s}", member.prefix));
+    Ok(match own.kind.as_str() {
+        "muon" => (slot("m"), None),
+        "muon_adamw" if MuonAdamW::is_matrix(shape) => (slot("muon_m"), None),
+        "chain" => {
+            let o = Opts::new("optimizer", &own.options)?;
+            let mut used = Vec::new();
+            for (i, p) in chain_pieces(&o)?.into_iter().enumerate() {
+                match p {
+                    Piece::Momentum { .. } | Piece::Ema(_) => used.push(slot(&format!("p{i}m"))),
+                    Piece::Adam { .. } => {
+                        used.push(slot(&format!("p{i}m")));
+                        used.push(slot(&format!("p{i}v")));
+                    }
+                    _ => {}
+                }
+            }
+            let mut used = used.into_iter().flatten();
+            (used.next(), used.next())
+        }
+        _ => (slot("m"), slot("v")),
     })
 }
 
@@ -549,6 +860,15 @@ pub struct Trainer {
     /// Recorded and checked in checkpoints — Adam moments loaded into Lion
     /// would be nonsense.
     optimizer_kind: String,
+    /// [`structure`] of the optimizer.
+    #[cfg_attr(not(feature = "gguf-io"), allow(dead_code))]
+    optimizer_structure: String,
+    /// Each param's [`StateSlots`], in `names` order (for the resident path).
+    #[cfg_attr(not(feature = "gguf-io"), allow(dead_code))]
+    slots: Vec<StateSlots>,
+    /// The resident path of a `groups` optimizer: each param's rate relative
+    /// to the trainer's, until a device plan takes over.
+    lr_ratios: Vec<f32>,
     /// Trainable parameters, in the order `grad` emits their gradients.
     names: Vec<String>,
     shapes: Vec<Vec<usize>>,
@@ -853,8 +1173,11 @@ impl Trainer {
         Ok(Self {
             compiled: Some(compiled),
             resident: None,
+            optimizer_structure: structure(&spec)?,
             optimizer: spec.optimizer,
             optimizer_kind: spec.kind,
+            slots: Vec::new(),
+            lr_ratios: Vec::new(),
             names: cfg.wrt,
             shapes,
             values,
@@ -921,8 +1244,25 @@ impl Trainer {
                  the fused path never brings them back. Drop one of the two.",
             ));
         }
-        let rule = fused_rule(&spec)
-            .map_err(|e| ApiError::new(e.kind, format!("Trainer(resident): {}", e.message)))?;
+        // A `groups` optimizer is a rule and a relative rate for each param.
+        let mut rules = Vec::new();
+        let mut lr_ratios = Vec::new();
+        let mut state_slots = Vec::new();
+        for (name, shape) in cfg.wrt.iter().zip(&shapes) {
+            let context =
+                |e: ApiError| ApiError::new(e.kind, format!("Trainer(resident): {}", e.message));
+            let m = member(&spec, name, shape)?;
+            let own = m.spec.as_ref().unwrap_or(&spec);
+            rules.push(fused_rule(own).map_err(context)?);
+            state_slots.push(state_slots_of(&spec, name, shape)?);
+            if m.spec.is_some() {
+                lr_ratios.push(own.lr / spec.lr);
+            }
+        }
+        let Some(&rule) = rules.first() else {
+            return Err(ApiError::type_("Trainer: `wrt` names no parameters"));
+        };
+        let grouped = kind == "groups";
         let slots: Vec<rlx_runtime::train::TrainableParam> = cfg
             .wrt
             .iter()
@@ -938,7 +1278,11 @@ impl Trainer {
             compile_opts = compile_opts.policy(p);
         }
         let trainer = catch("Trainer(resident)", || {
-            ResidentTrainer::with_rule(&forward, &slots, &seed, &rule, device, &compile_opts)
+            if grouped {
+                ResidentTrainer::with_rules(&forward, &slots, &seed, &rules, device, &compile_opts)
+            } else {
+                ResidentTrainer::with_rule(&forward, &slots, &seed, &rule, device, &compile_opts)
+            }
         })?
         .map_err(|e| ApiError::type_(format!("Trainer(resident): {e}")))?;
         let fixed = cfg
@@ -950,8 +1294,11 @@ impl Trainer {
         Ok(Self {
             compiled: None,
             resident: Some(trainer),
+            optimizer_structure: structure(&spec)?,
             optimizer: spec.optimizer,
             optimizer_kind: spec.kind,
+            slots: state_slots,
+            lr_ratios,
             names: cfg.wrt,
             shapes,
             values: Vec::new(),
@@ -980,7 +1327,7 @@ impl Trainer {
                 slots,
                 options: compile_opts,
             }),
-            device_rules: None,
+            device_rules: grouped.then_some(rules),
         })
     }
 
@@ -1039,7 +1386,7 @@ impl Trainer {
         if !evaluate_only && let Some(s) = &self.training.schedule {
             let lr = (self.base_lr as f64 * s.factor(trainer.steps())) as f32;
             self.lr = lr;
-            trainer.set_lr(lr);
+            set_resident_lr(trainer, &self.names, &self.lr_ratios, lr);
         }
         let (outputs, norms) = catch("Trainer step (resident)", || {
             if evaluate_only {
@@ -1097,6 +1444,7 @@ impl Trainer {
             let same = |a: &FusedRule, b: &FusedRule| match (a, b) {
                 (FusedRule::Adam(_), FusedRule::Adam(_)) => true,
                 (FusedRule::Muon(x), FusedRule::Muon(y)) => x.adamw.is_some() == y.adamw.is_some(),
+                (FusedRule::Chain(x), FusedRule::Chain(y)) => x.pieces().eq(y.pieces()),
                 _ => false,
             };
             let carry: Vec<bool> = (0..n)
@@ -1123,6 +1471,8 @@ impl Trainer {
             };
             self.rebuild_resident(&state)?;
         }
+        // The plan's rates from here on, not the groups'.
+        self.lr_ratios.clear();
         let t = self.resident.as_mut().expect("checked above");
         for (name, &lr) in self.names.iter().zip(lrs) {
             t.set_param_lr(name, lr);
@@ -1595,7 +1945,7 @@ impl Trainer {
         }
         self.lr = lr;
         match self.resident.as_mut() {
-            Some(t) => t.set_lr(lr),
+            Some(t) => set_resident_lr(t, &self.names, &self.lr_ratios, lr),
             None => self.optimizer.set_lr(lr),
         }
     }
@@ -1747,10 +2097,15 @@ impl RunStats {
 }
 
 /// The fused (device) form of the optimizer `spec`, for the resident path:
-/// `adam`, `adamw`, `muon` or `muon_adamw` with their options; an error for
-/// any other kind, and for `adam` with weight decay (classic Adam's L2 is not
+/// `adam`, `adamw`, `muon`, `muon_adamw` or `chain` with their options; an
+/// error for any other kind (`groups` is several rules, not one), and for `adam` with weight decay (classic Adam's L2 is not
 /// AdamW's decoupled decay).
 pub fn fused_rule(spec: &OptimizerSpec) -> ApiResult<FusedRule> {
+    if spec.kind == "groups" {
+        return Err(ApiError::type_(
+            "'groups' inside another optimizer's groups cannot be fused into the graph",
+        ));
+    }
     if !FUSED_KINDS.contains(&spec.kind.as_str()) {
         return Err(ApiError::type_(format!(
             "only {} are fused into the graph; '{}' runs on the host",
@@ -1760,6 +2115,25 @@ pub fn fused_rule(spec: &OptimizerSpec) -> ApiResult<FusedRule> {
     }
     let o = Opts::new("optimizer", &spec.options)?;
     let rule = match spec.kind.as_str() {
+        "chain" => {
+            let pieces = chain_pieces(&o)?;
+            if pieces.len() > rlx_runtime::train::MAX_PIECES {
+                return Err(ApiError::range(format!(
+                    "a fused chain has at most {} pieces, this one {}; it runs on the host",
+                    rlx_runtime::train::MAX_PIECES,
+                    pieces.len()
+                )));
+            }
+            let chain = ChainSpec::new(spec.lr).then_all(pieces);
+            if chain.buffers() > 2 {
+                return Err(ApiError::type_(format!(
+                    "a fused chain keeps two state buffers a param, this one needs {}; it runs \
+                     on the host",
+                    chain.buffers()
+                )));
+            }
+            Some(FusedRule::Chain(chain))
+        }
         "muon" => {
             let d = Muon::new(spec.lr);
             Some(FusedRule::Muon(MuonSpec {
@@ -1833,26 +2207,13 @@ pub fn fused_rule(spec: &OptimizerSpec) -> ApiResult<FusedRule> {
 }
 
 /// The optimizer kinds the resident path fuses into the graph.
-pub const FUSED_KINDS: [&str; 4] = ["adam", "adamw", "muon", "muon_adamw"];
+pub const FUSED_KINDS: [&str; 6] = ["adam", "adamw", "muon", "muon_adamw", "chain", "groups"];
 
-impl Trainer {
-    /// Where param `name`'s state goes in a checkpoint, as the host optimizer
-    /// of this kind names it: the first moment's (or momentum's) slot, and
-    /// whether a second moment `v/` exists.
-    #[cfg(feature = "gguf-io")]
-    fn state_slots(&self) -> HashMap<String, (&'static str, bool)> {
-        self.names
-            .iter()
-            .zip(&self.shapes)
-            .map(|(name, shape)| {
-                let slots = match self.optimizer_kind.as_str() {
-                    "muon" => ("m", false),
-                    "muon_adamw" if MuonAdamW::is_matrix(shape) => ("muon_m", false),
-                    _ => ("m", true),
-                };
-                (name.clone(), slots)
-            })
-            .collect()
+/// The resident rate: one for every param, or each its ratio of it.
+fn set_resident_lr(t: &mut ResidentTrainer, names: &[String], ratios: &[f32], lr: f32) {
+    t.set_lr(lr);
+    for (name, ratio) in names.iter().zip(ratios) {
+        t.set_param_lr(name, lr * ratio);
     }
 }
 
@@ -1943,16 +2304,24 @@ impl Trainer {
     pub fn save(&mut self, path: &str) -> ApiResult<usize> {
         use rlx_gguf::{GgmlType, GgufWriter, MetaValue};
 
-        let slots = self.state_slots();
+        // Where each param's device state goes, as the host optimizer names it.
+        let slots: HashMap<String, StateSlots> = self
+            .names
+            .iter()
+            .cloned()
+            .zip(self.slots.iter().cloned())
+            .collect();
         let (values, buffers, opt_step, steps) = if let Some(t) = self.resident.as_mut() {
             let params = t.params();
             let mut buffers = Vec::new();
             for (name, m, v) in t.moments() {
                 // The host optimizer's slots, so a checkpoint resumes on either path.
-                let (m_slot, v_used) = slots.get(&name).copied().unwrap_or(("m", true));
-                buffers.push((format!("{m_slot}/{name}"), m));
-                if v_used {
-                    buffers.push((format!("v/{name}"), v));
+                let (m_slot, v_slot) = slots.get(&name).cloned().unwrap_or_default();
+                if let Some(slot) = m_slot {
+                    buffers.push((format!("{slot}/{name}"), m));
+                }
+                if let Some(slot) = v_slot {
+                    buffers.push((format!("{slot}/{name}"), v));
                 }
             }
             let values: Vec<Vec<f32>> = self
@@ -1981,6 +2350,10 @@ impl Trainer {
         w.set_meta(
             "rlx.checkpoint.optimizer",
             MetaValue::String(self.optimizer_kind.clone()),
+        );
+        w.set_meta(
+            "rlx.checkpoint.optimizer_structure",
+            MetaValue::String(self.optimizer_structure.clone()),
         );
         w.set_meta("rlx.checkpoint.optimizer_step", MetaValue::U64(opt_step));
         w.set_meta(
@@ -2063,6 +2436,18 @@ impl Trainer {
                 self.optimizer_kind
             )));
         }
+        // Checkpoints from before it was recorded have none.
+        let saved = meta
+            .get("rlx.checkpoint.optimizer_structure")
+            .and_then(MetaValue::as_str)
+            .unwrap_or(&self.optimizer_structure);
+        if saved != self.optimizer_structure {
+            return Err(ApiError::type_(format!(
+                "load('{path}'): checkpoint was written by {saved} but this trainer uses {}. The \
+                 accumulators mean different things, so loading them would train quietly wrong.",
+                self.optimizer_structure
+            )));
+        }
         let step = meta
             .get("rlx.checkpoint.step")
             .and_then(MetaValue::as_u64)
@@ -2133,7 +2518,13 @@ impl Trainer {
             restored += 1;
         }
 
-        let slots = self.state_slots();
+        // Where each param's device state goes, as the host optimizer names it.
+        let slots: HashMap<String, StateSlots> = self
+            .names
+            .iter()
+            .cloned()
+            .zip(self.slots.iter().cloned())
+            .collect();
         let optimizer_restored = if let Some(t) = self.resident.as_mut() {
             // Group `m/<name>` + `v/<name>` back into per-parameter triples.
             let moments: Vec<(String, Vec<f32>, Vec<f32>)> = self
@@ -2146,17 +2537,20 @@ impl Trainer {
                             .find(|(key, _)| *key == k)
                             .map(|(_, v)| v.clone())
                     };
-                    let (m_slot, v_used) = slots.get(name).copied().unwrap_or(("m", true));
-                    let m = find(format!("{m_slot}/{name}"))?;
-                    let v = if v_used {
-                        find(format!("v/{name}"))?
-                    } else {
-                        vec![0.0; m.len()]
+                    let zeros = vec![0.0; restored_params.get(name)?.len()];
+                    let buffer = |slot: &Option<String>| match slot {
+                        Some(slot) => find(format!("{slot}/{name}")),
+                        None => Some(zeros.clone()),
                     };
+                    let (m_slot, v_slot) = slots.get(name)?;
+                    let (m, v) = (buffer(m_slot)?, buffer(v_slot)?);
                     Some((name.clone(), m, v))
                 })
                 .collect();
             t.set_params(&restored_params);
+            for name in &self.names {
+                t.set_param_steps(name, step);
+            }
             !moments.is_empty() && t.restore_moments(&moments, step)
         } else if opt_buffers.is_empty() {
             false

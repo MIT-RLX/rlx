@@ -215,6 +215,28 @@ fn lookup_group(id: u64) -> Option<Arc<ProcessGroup>> {
     groups().read().unwrap().get(&id).cloned()
 }
 
+fn wires() -> &'static RwLock<HashMap<u64, rlx_ir::DType>> {
+    static W: OnceLock<RwLock<HashMap<u64, rlx_ir::DType>>> = OnceLock::new();
+    W.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Send group `id`'s all-reduces as `dtype` (`BF16` or `F16`: half the bytes
+/// of f32; each hop accumulates in f64 and rounds back to `dtype`, as NCCL's
+/// bf16 all-reduce does). `F32` restores the default. Gathers stay f32.
+/// Every rank of the group must set the same.
+pub fn set_group_wire(id: u64, dtype: rlx_ir::DType) {
+    let mut w = wires().write().unwrap();
+    if dtype == rlx_ir::DType::F32 {
+        w.remove(&id);
+    } else {
+        w.insert(id, dtype);
+    }
+}
+
+fn group_wire(id: u64) -> Option<rlx_ir::DType> {
+    wires().read().unwrap().get(&id).copied()
+}
+
 // ── attrs codec: [group_id: u64 LE][world_size: u32 LE] ───────────
 //
 // all-gather / reduce-scatter change the axis-0 extent by `world_size`, so
@@ -353,6 +375,29 @@ fn all_reduce_into(
     // `Deterministic` sync-training graph reduces gradients identically on every
     // node count, independent of the runtime env — and when absent it follows the
     // global [`rlx_driver::env_reduce_mode`] default (the pre-mode behavior).
+    if let Some(dt @ (rlx_ir::DType::BF16 | rlx_ir::DType::F16)) = group_wire(id) {
+        let mut bytes: Vec<u8> = if dt == rlx_ir::DType::BF16 {
+            inp.iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect()
+        } else {
+            inp.iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                .collect()
+        };
+        group
+            .all_reduce_typed(&mut bytes, dt, kind)
+            .map_err(|e| e.to_string())?;
+        for (o, b) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            let bits = u16::from_le_bytes(*b);
+            *o = if dt == rlx_ir::DType::BF16 {
+                half::bf16::from_bits(bits).to_f32()
+            } else {
+                half::f16::from_bits(bits).to_f32()
+            };
+        }
+        return Ok(());
+    }
     let mut buf = inp.to_vec();
     match decode_mode(attrs, 9) {
         Some(mode) => group.all_reduce_mode(&mut buf, kind, mode),

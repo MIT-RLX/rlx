@@ -27,6 +27,7 @@
 | [troubleshooting.md](troubleshooting.md) | **Start here when something is wrong** — run/compile errors by message, wrong numbers on one device (`cargo rlx debug`), NaN/Inf, slowness, backend-only test failures |
 | [development.md](development.md) | Dev workflow: `just` recipes, pyrlx, tests, dispatch probes, `Op::Scan` unroll / host contract |
 | [adr/](adr/README.md) | **Architecture decision records** — why the prelude is empty, why optimizations are opt-in, what belongs in core vs downstream, why models live out of tree, known failures as data |
+| [rlx-circuit](../crates/tooling/rlx-circuit/README.md) | **Exact integer arithmetic beside a language model** — what it answers, accuracy and cost per device, how the circuit is built, where the base model computes a sum |
 | [rlx-stablehlo](../crates/io/rlx-stablehlo/README.md) | **StableHLO / IREE export** — graph → StableHLO MLIR via the shared rlx-tpu lowering; NCHW kept via `dimension_numbers`; IREE round-trip parity test |
 | [fpga-export.md](fpga-export.md) | **FPGA / SystemVerilog export**: `ExportTarget`, `FpgaExportConfig`, target-agnostic RTL, `HwTarget` matrix |
 | [bitnet-fpga.md](bitnet-fpga.md) | **Ternary (BitNet b1.58) → FPGA**: absmean PTQ, QAT graph rewrite, `ExportQuantMode::Ternary`, openXC7 bitstream + UART run |

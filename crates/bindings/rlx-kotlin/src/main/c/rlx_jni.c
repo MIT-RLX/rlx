@@ -1758,6 +1758,18 @@ JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1model_1embed(JNIEnv* env, jcl
     return r;
 }
 
+JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1model_1solve(JNIEnv* env, jclass cls, jlong a0, jstring a1, jstring a2, jlongArray a3) {
+    const char* c1 = a1 ? (*env)->GetStringUTFChars(env, a1, NULL) : NULL;
+    const char* c2 = a2 ? (*env)->GetStringUTFChars(env, a2, NULL) : NULL;
+    char* o3 = NULL;
+    jint r = (jint)rlx_model_solve((RlxModel*)(intptr_t)a0, c1, c2, &o3);
+    if (a3) { jlong v = (jlong)(intptr_t)o3; (*env)->SetLongArrayRegion(env, a3, 0, 1, &v); }
+    if (a2) (*env)->ReleaseStringUTFChars(env, a2, c2);
+    if (a1) (*env)->ReleaseStringUTFChars(env, a1, c1);
+    (void)cls;
+    return r;
+}
+
 JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1graph_1input(JNIEnv* env, jclass cls, jlong a0, jstring a1, jlongArray a2, jlong a3, jstring a4, jintArray a5) {
     const char* c1 = a1 ? (*env)->GetStringUTFChars(env, a1, NULL) : NULL;
     size_t* c2 = rlx_jni_sizes(env, a2);

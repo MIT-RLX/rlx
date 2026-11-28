@@ -182,6 +182,7 @@ defmodule Rlx.Native do
   def rlx_model_transcribe(_a0, _a1, _a2, _a3, _a4), do: :erlang.nif_error(:not_loaded)
   def rlx_model_synthesize(_a0, _a1, _a2), do: :erlang.nif_error(:not_loaded)
   def rlx_model_embed(_a0, _a1, _a2, _a3), do: :erlang.nif_error(:not_loaded)
+  def rlx_model_solve(_a0, _a1, _a2), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_input(_a0, _a1, _a2, _a3, _a4), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_param(_a0, _a1, _a2, _a3, _a4), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_constant(_a0, _a1, _a2), do: :erlang.nif_error(:not_loaded)
@@ -3203,5 +3204,14 @@ defmodule Rlx.Model do
   def embed(this, texts, opts \\ []) do
     o = S.opts(opts, [options: nil])
     S.decode(S.unwrap(Rlx.Native.rlx_model_embed(this, texts, length(texts), S.json_or_nil(o.options))))
+  end
+
+  @doc """
+  The answer to JSON `params` (any JSON), for a package whose program
+  answers `solve`.
+  """
+  def solve(this, params, opts \\ []) do
+    o = S.opts(opts, [options: nil])
+    S.decode(S.unwrap(Rlx.Native.rlx_model_solve(this, S.json(params), S.json_or_nil(o.options))))
   end
 end

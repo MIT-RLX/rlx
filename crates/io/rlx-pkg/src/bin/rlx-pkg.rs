@@ -15,6 +15,15 @@
 //! rlx-pkg import-pt <model.pt|pth|bin> -o <out.rlxp> [--no-graph] [--no-auto-tier]
 //! rlx-pkg convert <in> -o <out> [--container flat|zip|dir]
 //! rlx-pkg build <in.rlxp> -o <out.rlxp> --target metal [--target cpu]… [--weights f16|bf16|f32] [--no-gqa]
+//! rlx-pkg sections list|verify|compact <path>
+//! rlx-pkg sections add <path> <name> <file> [--kind blob|state|index|array] [--codec C] [--align N] …
+//! rlx-pkg sections get <path> <name> -o <file>
+//! rlx-pkg sections rm <path> <name>…
+//! rlx-pkg sections history|tags <path> · tag <path> <name> [-m MSG] · untag <path> <name>
+//! rlx-pkg sections rollback <path> <generation|tag> · lineage <path> <name>
+//! rlx-pkg release create <path> <semver> [-m NOTES] [--key-file HEX] · list <path>
+//! rlx-pkg release verify <path> <semver> [--public-key HEX]
+//! rlx-pkg format
 //! ```
 //!
 //! ONNX → RLXP (optional executable graph) lives on `rlx-bake --features onnx`.
@@ -28,6 +37,10 @@ use rlx_pkg::{
 use rlx_pkg::{
     DdufImportOptions, GgufImportOptions, MaterializeMode, MlxImportOptions, NemoImportOptions,
     PtImportOptions,
+};
+use rlx_pkg::{
+    SectionCodec, SectionFile, SectionWrite, append_sections, compact_sections, create_release,
+    rollback_sections, section_target, tag_sections, untag_sections, verify_release,
 };
 use std::collections::HashSet;
 use std::env;
@@ -47,6 +60,21 @@ fn usage(argv0: &str) -> String {
   {argv0} import-pt <model.pt|pth|bin> -o <out.rlxp> [--no-graph] [--no-auto-tier] [--container flat|zip|dir]
   {argv0} convert <in> -o <out> [--container flat|zip|dir]
   {argv0} build <in.rlxp> -o <out.rlxp> --target metal|cpu [--target …] [--weights f16|bf16|f32] [--no-gqa]
+  {argv0} sections list|verify|compact <path>
+  {argv0} sections add <path> <name> <file> [--kind blob|state|index|array] [--dtype D --shape N,M]
+        [--codec none|zstd|lz4|zstd-blocks|lz4-blocks] [--align BYTES] [--group G] [--media-type T]
+  {argv0} sections get <path> <name> -o <file>
+  {argv0} sections rm <path> <name>...
+  {argv0} sections history|tags <path>
+  {argv0} sections tag <path> <name> [-m MESSAGE] | untag <path> <name>
+  {argv0} sections rollback <path> <generation|tag>
+  {argv0} sections lineage <path> <name>
+  {argv0} release create <path> <semver> [-m NOTES] [--key-file <32-byte hex key file>]
+  {argv0} release list <path>
+  {argv0} release verify <path> <semver> [--public-key HEX]...   (any one trusted key)
+  {argv0} release keygen -o <key file>    (prints its public key; `sign` feature)
+  {argv0} release public-key --key-file <key file>
+  {argv0} format        (format revisions and features this rlx-pkg knows)
 
 ONNX → RLXP (optional graph): rlx-bake --features onnx -- import-onnx …
 "
@@ -85,6 +113,9 @@ fn run() -> Result<()> {
         "import-pt" => cmd_import_pt(&args)?,
         "convert" => cmd_convert(&args)?,
         "build" => cmd_build(&args)?,
+        "sections" => cmd_sections(&args)?,
+        "release" => cmd_release(&args)?,
+        "format" => cmd_format(),
         "-h" | "--help" | "help" => print!("{}", usage(&argv0)),
         other => bail!("unknown command {other}\n{}", usage(&argv0)),
     }
@@ -101,7 +132,26 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
         m.format, m.format_version, m.compat_version
     );
     println!("producer: {}", m.producer.as_deref().unwrap_or("-"));
+    match &m.written_by {
+        Some(w) => println!(
+            "written by: rlx-pkg {} (format revision {})",
+            w.rlx_pkg, w.revision
+        ),
+        None => println!("written by: - (before format revision 3)"),
+    }
     println!("features: {}", m.features.join(", "));
+    if !m.requires.is_empty() {
+        println!("requires: {}", m.requires.join(", "));
+    }
+    if let Some(s) = pack.sections()? {
+        println!(
+            "sections: {} live, generation {}, {} tag(s), {} release(s)",
+            s.live()?.len(),
+            s.generation(),
+            s.tags()?.len(),
+            s.releases()?.len()
+        );
+    }
     println!("graph: {} ({})", m.graph.path, m.graph.encoding);
     if let Some(idx) = pack.weights_index() {
         println!("tensors: {}", idx.tensors.len());
@@ -288,7 +338,377 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         "ok: tensors {}/{} (unchecked {}) sidecars {}",
         report.tensors_ok, report.tensors_checked, report.tensors_unchecked, report.sidecars_ok
     );
+    if let Some(s) = pack.sections()? {
+        println!("ok: sections {} checked", s.verify()?);
+    }
     Ok(())
+}
+
+fn parse_codec(s: &str) -> Result<SectionCodec> {
+    Ok(match s {
+        "none" => SectionCodec::None,
+        "zstd" => SectionCodec::Zstd,
+        "lz4" => SectionCodec::Lz4,
+        "zstd-blocks" => SectionCodec::ZstdBlocks,
+        "lz4-blocks" => SectionCodec::Lz4Blocks,
+        other => bail!("unknown codec {other}"),
+    })
+}
+
+/// A package's sections: list, add, get, remove, compact, verify.
+fn cmd_sections(args: &[String]) -> Result<()> {
+    let mut args = args.to_vec();
+    let last = |v: Vec<String>| v.into_iter().next_back();
+    let kind = last(take_flag_values(&mut args, "--kind"));
+    let dtype = last(take_flag_values(&mut args, "--dtype"));
+    let shape = last(take_flag_values(&mut args, "--shape"));
+    let codec = last(take_flag_values(&mut args, "--codec"));
+    let align = last(take_flag_values(&mut args, "--align"));
+    let group = last(take_flag_values(&mut args, "--group"));
+    let media = last(take_flag_values(&mut args, "--media-type"));
+    let out = last(take_flag_values(&mut args, "-o"));
+    let message = last(take_flag_values(&mut args, "-m")).unwrap_or_default();
+    let (Some(sub), Some(path)) = (args.first(), args.get(1)) else {
+        bail!("sections list|verify|compact|add|get|rm <path> …");
+    };
+    let path = PathBuf::from(path);
+    let open = || -> Result<SectionFile> { SectionFile::open(section_target(&path)) };
+    match sub.as_str() {
+        "list" => {
+            let file = open()?;
+            let Some(s) = file.sections()? else {
+                println!("no sections");
+                return Ok(());
+            };
+            println!("generation {}", s.generation());
+            for sec in s.live()? {
+                let what = match (&sec.info.dtype, &sec.info.shape) {
+                    (Some(d), Some(sh)) => format!(" {d}{sh:?}"),
+                    _ => sec
+                        .info
+                        .media_type
+                        .as_ref()
+                        .map(|m| format!(" {m}"))
+                        .unwrap_or_default(),
+                };
+                println!(
+                    "{:<40} {:?}{what} {:?} {} → {} B{}{}",
+                    sec.name,
+                    sec.kind,
+                    sec.codec,
+                    sec.raw_length,
+                    sec.length,
+                    sec.group.map(|g| format!(" [{g}]")).unwrap_or_default(),
+                    sec.info.uri.map(|u| format!(" @ {u}")).unwrap_or_default(),
+                );
+            }
+        }
+        "verify" => {
+            let file = open()?;
+            let n = match file.sections()? {
+                Some(s) => s.verify()?,
+                None => 0,
+            };
+            println!("ok: sections {n} checked");
+        }
+        "compact" => {
+            let r = compact_sections(&path)?;
+            println!(
+                "compacted: {} live, {} → {} bytes",
+                r.live, r.bytes_before, r.bytes_after
+            );
+        }
+        "add" => {
+            let (Some(name), Some(file)) = (args.get(2), args.get(3)) else {
+                bail!("sections add <path> <name> <file>");
+            };
+            let data = std::fs::read(file).with_context(|| format!("reading {file}"))?;
+            let media = media.as_deref().unwrap_or("application/octet-stream");
+            let mut w = match kind.as_deref().unwrap_or("blob") {
+                "blob" => SectionWrite::blob(name, media, data),
+                "state" => SectionWrite::state(name, data),
+                "index" => SectionWrite::index(name, media, data),
+                "array" => {
+                    let dtype = dtype.as_deref().context("--kind array needs --dtype")?;
+                    let shape = shape
+                        .as_deref()
+                        .context("--kind array needs --shape")?
+                        .split(',')
+                        .map(|d| d.trim().parse::<usize>().context("--shape N,M,…"))
+                        .collect::<Result<Vec<_>>>()?;
+                    SectionWrite::array(name, dtype, shape, data)?
+                }
+                other => bail!("unknown section kind {other}"),
+            };
+            if let Some(c) = codec {
+                w = w.codec(parse_codec(&c)?);
+            }
+            if let Some(a) = align {
+                w = w.align(a.parse().context("--align BYTES")?);
+            }
+            if let Some(g) = group {
+                w = w.group(g);
+            }
+            let r = append_sections(&path, &[w])?;
+            println!(
+                "added {name}: generation {}, {} bytes",
+                r.generation, r.bytes_written
+            );
+        }
+        "get" => {
+            let name = args
+                .get(2)
+                .context("sections get <path> <name> -o <file>")?;
+            let out = out.context("sections get … -o <file>")?;
+            let file = open()?;
+            let s = file.sections()?.context("no sections")?;
+            std::fs::write(&out, s.read(name)?).with_context(|| format!("writing {out}"))?;
+        }
+        "rm" => {
+            let names = &args[2..];
+            if names.is_empty() {
+                bail!("sections rm <path> <name>...");
+            }
+            let w: Vec<SectionWrite> = names.iter().map(SectionWrite::tombstone).collect();
+            let r = append_sections(&path, &w)?;
+            println!("removed {}: generation {}", names.len(), r.generation);
+        }
+        "history" => {
+            let file = open()?;
+            let Some(s) = file.sections()? else {
+                println!("no sections");
+                return Ok(());
+            };
+            for g in s.history()? {
+                let by = g
+                    .format
+                    .as_ref()
+                    .map(|f| format!(" (rlx-pkg {})", f.written_by.rlx_pkg))
+                    .unwrap_or_default();
+                let marks: Vec<String> = g
+                    .tags
+                    .iter()
+                    .map(|t| format!("tag {t}"))
+                    .chain(g.releases.iter().map(|r| format!("release {r}")))
+                    .collect();
+                println!(
+                    "{:>5}  {:>10} B{by}{}  {}",
+                    g.generation,
+                    g.bytes,
+                    if marks.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", marks.join(", "))
+                    },
+                    g.written.join(" ")
+                );
+            }
+        }
+        "tags" => {
+            let file = open()?;
+            for t in file
+                .sections()?
+                .map(|s| s.tags())
+                .transpose()?
+                .unwrap_or_default()
+            {
+                println!(
+                    "{:<24} generation {:<6} {}",
+                    t.name, t.generation, t.message
+                );
+            }
+        }
+        "tag" => {
+            let name = args
+                .get(2)
+                .context("sections tag <path> <name> [-m MESSAGE]")?;
+            let t = tag_sections(&path, name, &message)?;
+            println!("tagged generation {} as {}", t.generation, t.name);
+        }
+        "untag" => {
+            let name = args.get(2).context("sections untag <path> <name>")?;
+            untag_sections(&path, name)?;
+            println!("untagged {name}");
+        }
+        "rollback" => {
+            let to = args
+                .get(2)
+                .context("sections rollback <path> <generation|tag>")?;
+            let generation = match to.parse::<u64>() {
+                Ok(g) => g,
+                Err(_) => {
+                    let file = open()?;
+                    let s = file.sections()?.context("no sections")?;
+                    s.tags()?
+                        .into_iter()
+                        .find(|t| &t.name == to)
+                        .with_context(|| format!("no tag `{to}`"))?
+                        .generation
+                }
+            };
+            let r = rollback_sections(&path, generation)?;
+            println!(
+                "rolled back to generation {generation}: now generation {}",
+                r.generation
+            );
+        }
+        "lineage" => {
+            let name = args.get(2).context("sections lineage <path> <name>")?;
+            let file = open()?;
+            let s = file.sections()?.context("no sections")?;
+            for r in s.lineage(name)? {
+                println!(
+                    "version {:<4} generation {:<6} {:?} {} B{}",
+                    r.version,
+                    r.generation,
+                    r.kind,
+                    r.raw_length,
+                    r.checksum
+                        .map(|c| format!(" xxh3 {c:016x}"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        other => bail!("unknown sections command {other}"),
+    }
+    Ok(())
+}
+
+/// Releases: create, list, verify; signing keys.
+fn cmd_release(args: &[String]) -> Result<()> {
+    let mut args = args.to_vec();
+    let notes = take_flag_values(&mut args, "-m").pop().unwrap_or_default();
+    let key_file = take_flag_values(&mut args, "--key-file").pop();
+    let trusted = take_flag_values(&mut args, "--public-key");
+    let out = take_flag_values(&mut args, "-o").pop();
+    let read_key = |f: String| -> Result<[u8; 32]> {
+        let text = std::fs::read_to_string(&f).with_context(|| format!("reading {f}"))?;
+        let t = text.trim();
+        anyhow::ensure!(t.len() == 64, "{f}: a signing key is 64 hex digits");
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&t[2 * i..2 * i + 2], 16).context("not hex")?;
+        }
+        Ok(k)
+    };
+    match args.first().map(String::as_str) {
+        Some("keygen") => return release_keygen(out),
+        Some("public-key") => {
+            let f = key_file.context("release public-key --key-file <key file>")?;
+            println!("{}", public_key_of(&read_key(f)?)?);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let (Some(sub), Some(path)) = (args.first(), args.get(1)) else {
+        bail!(
+            "release create|list|verify <path> … | keygen -o <file> | public-key --key-file <file>"
+        );
+    };
+    match sub.as_str() {
+        "create" => {
+            let version = args.get(2).context("release create <path> <semver>")?;
+            let key = key_file.map(read_key).transpose()?;
+            let r = create_release(path, version, &notes, key.as_ref())?;
+            println!(
+                "released {} at generation {}: digest {}{}",
+                r.version,
+                r.generation,
+                r.digest,
+                r.signature
+                    .map(|s| format!(", signed by {}", s.public_key))
+                    .unwrap_or_default()
+            );
+        }
+        "list" => {
+            let file = SectionFile::open(section_target(std::path::Path::new(path)))?;
+            for r in file
+                .sections()?
+                .map(|s| s.releases())
+                .transpose()?
+                .unwrap_or_default()
+            {
+                println!(
+                    "{:<16} generation {:<6} {}{}  {}",
+                    r.version,
+                    r.generation,
+                    &r.digest[..16],
+                    if r.signature.is_some() { " signed" } else { "" },
+                    r.notes
+                );
+            }
+        }
+        "verify" => {
+            let version = args.get(2).context("release verify <path> <semver>")?;
+            let keys: Vec<&str> = trusted.iter().map(String::as_str).collect();
+            let r = verify_release(path, version, &keys)?;
+            println!(
+                "ok: release {} ({} sections){}",
+                r.version,
+                r.contents.sections.len(),
+                if r.signature.is_some() {
+                    ", signature verified"
+                } else {
+                    ""
+                }
+            );
+        }
+        other => bail!("unknown release command {other}"),
+    }
+    Ok(())
+}
+
+/// A new signing key in `out` (created, owner-only), its public key printed.
+#[cfg(feature = "keygen")]
+fn release_keygen(out: Option<String>) -> Result<()> {
+    use std::io::Write;
+    let out = out.context("release keygen -o <key file>")?;
+    let key = rlx_pkg::releases::generate_signing_key()?;
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let mut f = std::fs::OpenOptions::new();
+    f.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
+    f.open(&out)
+        .with_context(|| format!("creating {out} (it must not exist)"))?
+        .write_all(format!("{hex}\n").as_bytes())?;
+    println!("{}", rlx_pkg::releases::public_key_of(&key));
+    Ok(())
+}
+
+#[cfg(not(feature = "keygen"))]
+fn release_keygen(_out: Option<String>) -> Result<()> {
+    bail!("making signing keys needs rlx-pkg built with the `keygen` feature")
+}
+
+#[cfg(feature = "sign")]
+fn public_key_of(key: &[u8; 32]) -> Result<String> {
+    Ok(rlx_pkg::releases::public_key_of(key))
+}
+
+#[cfg(not(feature = "sign"))]
+fn public_key_of(_key: &[u8; 32]) -> Result<String> {
+    bail!("signing keys need rlx-pkg built with the `sign` feature")
+}
+
+/// The format revisions and features this rlx-pkg knows.
+fn cmd_format() {
+    println!(
+        "rlx-pkg {} reads and writes .rlxp format revision {}",
+        env!("CARGO_PKG_VERSION"),
+        rlx_pkg::FORMAT_REVISION
+    );
+    for r in rlx_pkg::format::REVISIONS {
+        println!("  revision {}: {}", r.revision, r.summary);
+    }
+    println!("features (r = a reader must know it):");
+    for f in rlx_pkg::format::FEATURES {
+        let need = match f.need {
+            rlx_pkg::format::Need::Required => "r",
+            rlx_pkg::format::Need::Optional => " ",
+        };
+        println!("  {need} {:<18} rev {}  {}", f.name, f.revision, f.summary);
+    }
 }
 
 /// Each portable function also built for every `--target`, the device's

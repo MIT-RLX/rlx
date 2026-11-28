@@ -1,0 +1,69 @@
+#version 450
+// `softmax_cross_entropy.comp` for long rows (a vocabulary): one 256-thread
+// workgroup per row — a max tree, then trees over Σ exp(x − max) and (soft
+// targets) Σ target·x. Same push block and label modes.
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint outer;
+    uint inner;
+    uint logits_off;
+    uint targets_off;
+    uint out_off;
+    uint integer_labels;
+} pc;
+
+shared float red[256];
+
+float block_max(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) { red[t] = max(red[t], red[t + h]); }
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+float block_sum(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) { red[t] += red[t + h]; }
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint lbase = pc.logits_off + row * pc.inner;
+    float m = -3.402823466e38;
+    for (uint i = t; i < pc.inner; i += 256u) { m = max(m, arena_load(lbase + i)); }
+    m = block_max(m);
+    float s = 0.0;
+    float dot = 0.0;
+    uint tbase = pc.targets_off + row * pc.inner;
+    for (uint i = t; i < pc.inner; i += 256u) {
+        float v = arena_load(lbase + i);
+        s += exp(v - m);
+        if (pc.integer_labels == 0u) { dot += arena_load(tbase + i) * v; }
+    }
+    s = block_sum(s);
+    if (pc.integer_labels == 0u) { dot = block_sum(dot); }
+    if (t == 0u) {
+        if (pc.integer_labels != 0u) {
+            uint label = uint(arena_load(pc.targets_off + row));
+            if (label >= pc.inner) { label = pc.inner - 1u; }
+            dot = arena_load(lbase + label);
+        }
+        arena_store(pc.out_off + row, (m + log(s)) - dot);
+    }
+}

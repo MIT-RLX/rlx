@@ -22,6 +22,7 @@
 pub mod backend;
 pub mod buffer;
 pub mod device;
+mod gather_fold;
 pub mod host;
 pub mod host_stage;
 pub mod kernels;

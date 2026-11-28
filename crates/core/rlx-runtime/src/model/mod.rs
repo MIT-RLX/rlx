@@ -43,6 +43,7 @@ pub mod distributed;
 mod entries;
 pub mod image_resize;
 pub mod json_prefix;
+pub mod json_schema;
 pub mod plugin;
 #[cfg(feature = "program")]
 mod program;
@@ -242,6 +243,12 @@ pub trait Model: Send {
             .collect()
     }
 
+    /// The log-probability of each token of `continuation` written after
+    /// `prompt`, for a language model that carries a tokenizer.
+    fn text_logprob(&mut self, _prompt: &str, _continuation: &str) -> Result<Vec<f32>> {
+        bail!("{} scores no text", describe(&self.info()))
+    }
+
     /// The text after `prompt` with `media` (images, …) where the prompt
     /// holds their placeholders (`options.messages` as for
     /// [`Model::generate_text`]), for a model that takes media.
@@ -280,6 +287,13 @@ pub trait Model: Send {
     /// for a `"text-ranking"` model.
     fn score(&mut self, query: &str, passages: &[&str], options: &Value) -> Result<Vec<f32>> {
         tasks::score_via_run(self, query, passages, options)
+    }
+
+    /// The answer to JSON `params`, as JSON: a package's own logic (a
+    /// program answering `"solve"`) run on parameters, not on text or
+    /// tensors.
+    fn solve(&mut self, _params: &Value, _options: &Value) -> Result<Value> {
+        bail!("{} does not solve", describe(&self.info()))
     }
 }
 
@@ -656,6 +670,36 @@ struct LmModel {
     runner: Box<dyn LmRunner>,
     codec: Option<Box<dyn TextCodec>>,
     info: ModelInfo,
+    /// Each token's text, decoded once: constrained decoding reads the
+    /// likeliest few hundred every step.
+    pieces: std::collections::HashMap<u32, String>,
+    /// What speculation has cost and earned here, across calls.
+    spec: SpecStats,
+}
+
+/// Running costs of speculative constrained decoding: a checked run of
+/// drafts, a single step, and drafts accepted a run.
+#[derive(Debug, Clone, Copy, Default)]
+struct SpecStats {
+    run_ms: Option<f64>,
+    step_ms: Option<f64>,
+    accepted: Option<f64>,
+    runs: u32,
+}
+
+impl SpecStats {
+    fn mix(old: Option<f64>, x: f64) -> Option<f64> {
+        Some(old.map_or(x, |o| 0.8 * o + 0.2 * x))
+    }
+
+    /// Whether a checked run is expected to beat stepping: (accepted + 1)
+    /// steps' worth for one run. The first few runs are tried to measure.
+    fn pays(&self) -> bool {
+        match (self.run_ms, self.step_ms, self.accepted) {
+            (Some(run), Some(step), Some(acc)) if self.runs >= 3 => (acc + 1.0) * step > run,
+            _ => true,
+        }
+    }
 }
 
 /// `runner` as a [`Model`] of task `"text-generation"`.
@@ -700,6 +744,8 @@ pub fn lm_model(
         runner,
         codec,
         info,
+        pieces: std::collections::HashMap::new(),
+        spec: SpecStats::default(),
     })
 }
 
@@ -729,18 +775,36 @@ fn ids_tensor(name: &str, ids: &[u32]) -> Tensor {
 }
 
 /// `response_format: "json"` (or `{"type": "json_object"}`): the reply is
-/// one JSON value.
+/// one JSON value; `{"type": "json_schema", "json_schema": {"schema": S}}`
+/// (or `"schema": S` directly): one value schema `S` admits.
 fn wants_json(options: &Value) -> bool {
     match option(options, "response_format") {
         Some(Value::String(s)) => s == "json" || s == "json_object",
         Some(Value::Object(o)) => {
             matches!(
                 o.get("type").and_then(Value::as_str),
-                Some("json" | "json_object")
+                Some("json" | "json_object" | "json_schema")
             )
         }
         _ => false,
     }
+}
+
+/// The schema [`wants_json`] output keeps to ([`json_schema::JsonSchema::any`]
+/// for plain JSON).
+fn json_constraint(options: &Value) -> Result<json_schema::JsonSchema> {
+    let Some(Value::Object(o)) = option(options, "response_format") else {
+        return Ok(json_schema::JsonSchema::any());
+    };
+    if o.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return Ok(json_schema::JsonSchema::any());
+    }
+    let schema = o
+        .get("json_schema")
+        .and_then(|j| j.get("schema"))
+        .or_else(|| o.get("schema"))
+        .ok_or_else(|| anyhow!("`response_format` json_schema names no `schema`"))?;
+    json_schema::JsonSchema::compile(schema)
 }
 
 /// `options.max_tokens` (or the model's `max_new_tokens`), 16 by default.
@@ -749,6 +813,16 @@ fn max_tokens(options: &Value) -> usize {
         .or_else(|| option(options, "max_new_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(16) as usize
+}
+
+/// A token constrained decoding may pick next: the prefix after it, its
+/// text, and its probability (relative to the likeliest token), credited
+/// with refused tokens that begin with it.
+struct Allowed {
+    id: u32,
+    state: json_schema::SchemaPrefix,
+    piece: String,
+    mass: f32,
 }
 
 impl LmModel {
@@ -778,11 +852,16 @@ impl LmModel {
         Value::Object(merged)
     }
 
-    /// Generation kept to one JSON value: each step, of the likeliest
-    /// tokens, only those whose text continues a JSON prefix may be picked
-    /// (the likeliest of them greedy, else sampled among them), and a stop
-    /// id only once the value is whole. Ends at that stop, or when the
-    /// value is over.
+    /// Generation kept to one JSON value (one the schema admits, when
+    /// `response_format` gives one): each step, of the likeliest tokens,
+    /// only those whose text continues an admitted prefix may be picked (the
+    /// likeliest of them greedy, else sampled among them), and a stop id
+    /// only once the value is whole. A token refused part way lends its
+    /// probability to the longest admitted token its valid prefix starts
+    /// with, once that prefix makes at least two characters of the value
+    /// (`options.partial_token_credit: false` turns that off). When
+    /// none of the likeliest fits, the rest of the vocabulary is tried. Ends
+    /// at that stop, or when the value is over.
     fn generate_json(
         &mut self,
         prompt: &[u32],
@@ -790,70 +869,314 @@ impl LmModel {
         stops: &[u32],
         options: &Value,
     ) -> Result<Vec<u32>> {
-        const CANDIDATES: usize = 256;
-        let codec = self
-            .codec
-            .as_ref()
-            .ok_or_else(|| anyhow!("JSON output needs the model's tokenizer"))?;
+        if self.codec.is_none() {
+            bail!("JSON output needs the model's tokenizer");
+        }
         let opts = sample_opts(options);
         let chain = opts.clone().into_chain();
         let seed = options.get("seed").and_then(Value::as_u64).unwrap_or(0);
         let mut rng = rlx_ir::Philox4x32::new(seed);
         let mut sampler = crate::samplers::SamplerState::default();
-        let mut json = json_prefix::JsonPrefix::new();
+        let credit = options
+            .get("partial_token_credit")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        // Greedy decoding checks drafted tokens in one run (prompt lookup:
+        // the examples' JSON and the query's values recur): the same tokens
+        // as one at a time, in fewer runs where a run of several costs less
+        // than stepping them.
+        // `"auto"` (default): drafts while a checked run is measured to beat
+        // stepping; a number: up to that many drafts every step; `false`/0:
+        // none.
+        let (drafts_max, always) = match options.get("speculate") {
+            Some(Value::Bool(false)) => (0, false),
+            None | Some(Value::Null) => (15, false),
+            Some(Value::String(s)) if s == "auto" => (15, false),
+            Some(v) => (v.as_u64().unwrap_or(15) as usize, true),
+        };
+        let speculate = opts.is_greedy() && drafts_max > 0;
+        let mut json = json_constraint(options)?.prefix();
         let mut context = prompt.to_vec();
         let mut produced = Vec::new();
+        let mut logits = self.runner.predict_logits(&context)?;
         while produced.len() < max_tokens && !json.done() {
-            let mut logits = self.runner.predict_logits(&context)?;
-            let mut order: Vec<u32> = (0..logits.len() as u32).collect();
-            let take = CANDIDATES.min(order.len());
-            order.select_nth_unstable_by(take - 1, |&a, &b| {
-                logits[b as usize].total_cmp(&logits[a as usize])
-            });
-            order.truncate(take);
-            order.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
-            let mut allowed: Vec<(u32, json_prefix::JsonPrefix)> = Vec::new();
-            for &id in &order {
-                if stops.contains(&id) {
-                    if json.complete() {
-                        allowed.push((id, json.clone()));
-                    }
-                    continue;
-                }
-                let piece = codec.decode(&[id])?;
-                let mut next = json.clone();
-                if !piece.is_empty() && next.feed_str(&piece) {
-                    allowed.push((id, next));
-                }
-            }
-            let Some(first) = allowed.first().map(|(id, _)| *id) else {
-                bail!("no token among the likeliest {take} continues the JSON value");
-            };
             let pick = if opts.is_greedy() {
-                first
+                self.choose(&logits, &json, stops, credit)?
             } else {
-                // Sample among the allowed only.
-                let keep: std::collections::HashSet<u32> =
-                    allowed.iter().map(|(id, _)| *id).collect();
-                for (i, l) in logits.iter_mut().enumerate() {
-                    if !keep.contains(&(i as u32)) {
-                        *l = f32::NEG_INFINITY;
-                    }
+                let allowed = self.allowed(&logits, &json, stops, credit)?;
+                // Sample among the allowed only, by their credited mass.
+                let lmax = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut masked = vec![f32::NEG_INFINITY; logits.len()];
+                for a in &allowed {
+                    masked[a.id as usize] = a.mass.ln() + lmax;
                 }
-                chain.sample(&mut logits, &context, &mut sampler, &mut rng)
+                let id = chain.sample(&mut masked, &context, &mut sampler, &mut rng);
+                allowed.into_iter().find(|a| a.id == id)
             };
-            if stops.contains(&pick) {
+            let Some(pick) = pick else {
+                bail!("no token continues the JSON value");
+            };
+            if stops.contains(&pick.id) {
                 break;
             }
-            json = allowed
-                .into_iter()
-                .find(|(id, _)| *id == pick)
-                .map(|(_, s)| s)
-                .expect("picked among the allowed");
-            produced.push(pick);
-            context.push(pick);
+            json = pick.state;
+            produced.push(pick.id);
+            context.push(pick.id);
+            if json.done() || produced.len() >= max_tokens {
+                break;
+            }
+            let drafts = if speculate && (always || self.spec.pays()) {
+                self.drafts(&context, &json, drafts_max.min(max_tokens - produced.len()))?
+            } else {
+                Vec::new()
+            };
+            if drafts.is_empty() {
+                let t = rlx_ir::Tick::now();
+                logits = self.runner.predict_logits(&context)?;
+                self.spec.step_ms =
+                    SpecStats::mix(self.spec.step_ms, rlx_ir::Tick::now().elapsed_ms(t));
+                continue;
+            }
+            // `pick` and the drafts in one run: each row the logits after it.
+            let mut new = vec![pick.id];
+            new.extend_from_slice(&drafts);
+            let t = rlx_ir::Tick::now();
+            let rows = self
+                .runner
+                .extend_logits(&context[..context.len() - 1], &new)?;
+            self.spec.run_ms = SpecStats::mix(self.spec.run_ms, rlx_ir::Tick::now().elapsed_ms(t));
+            self.spec.runs += 1;
+            let mut accepted = 0usize;
+            logits = rows[0].clone();
+            for (i, &d) in drafts.iter().enumerate() {
+                // A draft stands where it is the choice the logits before
+                // it make; at the first that is not, decoding goes on from
+                // those logits.
+                let Some(c) = self.choose(&rows[i], &json, stops, credit)? else {
+                    break;
+                };
+                if c.id != d || stops.contains(&c.id) {
+                    break;
+                }
+                json = c.state;
+                produced.push(d);
+                context.push(d);
+                accepted += 1;
+                logits = rows[i + 1].clone();
+                if json.done() || produced.len() >= max_tokens {
+                    break;
+                }
+            }
+            self.spec.accepted = SpecStats::mix(self.spec.accepted, accepted as f64);
         }
         Ok(produced)
+    }
+
+    /// Each token's text, from the cache.
+    fn piece(&mut self, id: u32) -> Result<&str> {
+        if !self.pieces.contains_key(&id) {
+            let text = self.codec.as_ref().expect("checked").decode(&[id])?;
+            self.pieces.insert(id, text);
+        }
+        Ok(&self.pieces[&id])
+    }
+
+    /// The tokens constrained decoding may take after `json`, of the
+    /// likeliest (the rest of the vocabulary when none of those fits), each
+    /// with its probability, credited (`credit`) with refused tokens that
+    /// begin with it: a token refused part way lends its mass to the longest
+    /// admitted token its valid prefix starts with, once that prefix makes
+    /// at least two characters of the value.
+    fn allowed(
+        &mut self,
+        logits: &[f32],
+        json: &json_schema::SchemaPrefix,
+        stops: &[u32],
+        credit: bool,
+    ) -> Result<Vec<Allowed>> {
+        const CANDIDATES: usize = 256;
+        let mut order: Vec<u32> = (0..logits.len() as u32).collect();
+        let take = CANDIDATES.min(order.len());
+        let by_logit = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
+        order.select_nth_unstable_by(take - 1, by_logit);
+        order[..take].sort_by(by_logit);
+        let lmax = logits[order[0] as usize];
+        let mut partials: Vec<(String, f32)> = Vec::new();
+        let mut allowed =
+            self.allowed_of(&order[..take], logits, lmax, json, stops, &mut partials)?;
+        if allowed.is_empty() {
+            order[take..].sort_by(by_logit);
+            partials.clear();
+            allowed = self.allowed_of(&order[take..], logits, lmax, json, stops, &mut partials)?;
+        }
+        if credit {
+            // One shared character is no evidence (`smallest` is not
+            // `std`); two of the value are (`mi` of `miles`).
+            const MIN_CHARS: usize = 2;
+            let written = json.value_chars();
+            for (prefix, mass) in &partials {
+                if written + prefix.chars().count() < MIN_CHARS {
+                    continue;
+                }
+                let best = allowed
+                    .iter_mut()
+                    .filter(|a| !a.piece.is_empty() && prefix.starts_with(&a.piece))
+                    .max_by_key(|a| a.piece.len());
+                if let Some(a) = best {
+                    a.mass += mass;
+                    continue;
+                }
+                // No candidate begins it (the prefix's own token is too
+                // unlikely to be among them, as `i` after `"m` when the
+                // model means `iles`): the token the tokenizer writes the
+                // prefix with joins them, carrying the credit.
+                let codec = self.codec.as_ref().expect("checked");
+                let Some(&id) = codec.encode(prefix)?.first() else {
+                    continue;
+                };
+                let piece = self.piece(id)?.to_string();
+                let mut state = json.clone();
+                if piece.is_empty() || !prefix.starts_with(&piece) || !state.feed_str(&piece) {
+                    continue;
+                }
+                allowed.push(Allowed {
+                    id,
+                    state,
+                    piece,
+                    mass: *mass,
+                });
+            }
+        }
+        Ok(allowed)
+    }
+
+    /// Of `ids`, those whose text continues `json` whole (each with its
+    /// state after it); those refused part way go to `partials` as their
+    /// valid prefix and mass.
+    fn allowed_of(
+        &mut self,
+        ids: &[u32],
+        logits: &[f32],
+        lmax: f32,
+        json: &json_schema::SchemaPrefix,
+        stops: &[u32],
+        partials: &mut Vec<(String, f32)>,
+    ) -> Result<Vec<Allowed>> {
+        let mut allowed = Vec::new();
+        // Whether `json` takes a first character, tried once each: most of a
+        // vocabulary is refused there, and a token refused at its first
+        // character is neither admitted nor a partial (its valid prefix is
+        // empty), so it needs no copy of the state.
+        let mut first_fits: std::collections::HashMap<char, bool> =
+            std::collections::HashMap::new();
+        for &id in ids {
+            let mass = (logits[id as usize] - lmax).exp();
+            if stops.contains(&id) {
+                if json.complete() {
+                    allowed.push(Allowed {
+                        id,
+                        state: json.clone(),
+                        piece: String::new(),
+                        mass,
+                    });
+                }
+                continue;
+            }
+            let piece = self.piece(id)?;
+            let Some(first) = piece.chars().next() else {
+                continue;
+            };
+            let fits = *first_fits
+                .entry(first)
+                .or_insert_with(|| json.clone().feed(first));
+            if !fits {
+                continue;
+            }
+            // One copy, fed until a character does not fit: a refused
+            // token's state is not kept, only how far it got.
+            let mut next = json.clone();
+            let mut valid = 0;
+            for c in piece.chars() {
+                if !next.feed(c) {
+                    break;
+                }
+                valid += c.len_utf8();
+            }
+            if valid == piece.len() {
+                let piece = piece.to_string();
+                allowed.push(Allowed {
+                    id,
+                    state: next,
+                    piece,
+                    mass,
+                });
+            } else if valid > 0 {
+                partials.push((piece[..valid].to_string(), mass));
+            }
+        }
+        Ok(allowed)
+    }
+
+    /// The greedy choice after `logits`: the allowed token of most
+    /// (credited) mass, the likelier on a tie.
+    fn choose(
+        &mut self,
+        logits: &[f32],
+        json: &json_schema::SchemaPrefix,
+        stops: &[u32],
+        credit: bool,
+    ) -> Result<Option<Allowed>> {
+        let allowed = self.allowed(logits, json, stops, credit)?;
+        let mut best: Option<Allowed> = None;
+        for a in allowed {
+            if best.as_ref().is_none_or(|b| a.mass > b.mass) {
+                best = Some(a);
+            }
+        }
+        Ok(best)
+    }
+
+    /// Up to `n` tokens to check after `context`: what followed the
+    /// context's last few tokens where they last occurred before (its own
+    /// earlier text — the prompt's examples, the query), cut at the first
+    /// the schema refuses.
+    fn drafts(
+        &mut self,
+        context: &[u32],
+        json: &json_schema::SchemaPrefix,
+        n: usize,
+    ) -> Result<Vec<u32>> {
+        let mut found: Vec<u32> = Vec::new();
+        'grams: for g in (1..=3usize).rev() {
+            if context.len() <= g {
+                continue;
+            }
+            let tail = &context[context.len() - g..];
+            for start in (0..context.len() - g).rev() {
+                if &context[start..start + g] == tail {
+                    let from = start + g;
+                    let end = (from + n).min(context.len() - g);
+                    if from < end {
+                        found = context[from..end].to_vec();
+                        break 'grams;
+                    }
+                }
+            }
+        }
+        let mut state = json.clone();
+        let mut keep = 0;
+        for &id in &found {
+            let piece = self.piece(id)?.to_string();
+            if piece.is_empty() || !state.feed_str(&piece) {
+                break;
+            }
+            keep += 1;
+            if state.done() {
+                break;
+            }
+        }
+        found.truncate(keep);
+        Ok(found)
     }
 
     /// `options.stop_ids` and the tokenizer's.
@@ -987,6 +1310,25 @@ impl Model for LmModel {
         Some(self.runner.as_mut())
     }
 
+    fn text_logprob(&mut self, prompt: &str, continuation: &str) -> Result<Vec<f32>> {
+        let Some(codec) = &self.codec else {
+            bail!("{} has no tokenizer to score text", describe(&self.info));
+        };
+        let (prompt, new) = (codec.encode(prompt)?, codec.encode_plain(continuation)?);
+        let Some((_, fed)) = new.split_last() else {
+            return Ok(Vec::new());
+        };
+        // Each token's row is the one after what precedes it.
+        let mut rows = vec![self.runner.predict_logits(&prompt)?];
+        if !fed.is_empty() {
+            rows.extend(self.runner.extend_logits(&prompt, fed)?);
+        }
+        rows.iter()
+            .zip(&new)
+            .map(|(row, &t)| crate::lm::log_softmax_at(row, t as usize))
+            .collect()
+    }
+
     fn generate_text(&mut self, prompt: &str, options: &Value) -> Result<String> {
         let options = &self.with_defaults(options);
         let Some(codec) = &self.codec else {
@@ -1070,8 +1412,10 @@ impl Model for LmModel {
 
     fn generate_batch(&mut self, prompts: &[&str], options: &Value) -> Result<Vec<String>> {
         let options = &self.with_defaults(options);
-        // Greedy, plain prompts: the runner's batch. Else one by one.
+        // Greedy, plain prompts: the runner's batch. Else (a JSON format
+        // too, whose decoding is constrained) one by one.
         let together = self.codec.is_some()
+            && !wants_json(options)
             && sample_opts(options).is_greedy()
             && option(options, "messages").is_none()
             && option(options, "num_beams")

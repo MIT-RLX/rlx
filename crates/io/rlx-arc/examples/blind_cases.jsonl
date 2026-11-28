@@ -1,0 +1,90 @@
+{"entry": "units.length", "query": "my garden hose is 23 m; feet?", "params": {"value": 23, "from": "m", "to": "ft"}}
+{"entry": "units.length", "query": "please give 71 inches in centimeters", "params": {"value": 71, "from": "in", "to": "cm"}}
+{"entry": "units.length", "query": "8.8 miles in yards", "params": {"value": 8.8, "from": "mi", "to": "yd"}}
+{"entry": "units.length", "query": "the tunnel goes 1900 meters, so how many kilometers", "params": {"value": 1900, "from": "m", "to": "km"}}
+{"entry": "units.length", "query": "a 6 ft door in mm", "params": {"value": 6, "from": "ft", "to": "mm"}}
+{"entry": "units.length", "query": "how many feet make up 44 yards", "params": {"value": 44, "from": "yd", "to": "ft"}}
+{"entry": "time.duration", "query": "the film is 128 minutes long, how many seconds", "params": {"amount": 128, "from": "minutes", "to": "seconds"}}
+{"entry": "time.duration", "query": "60 days is how many weeks", "params": {"amount": 60, "from": "days", "to": "weeks"}}
+{"entry": "time.duration", "query": "she slept 520 minutes, hours?", "params": {"amount": 520, "from": "minutes", "to": "hours"}}
+{"entry": "time.duration", "query": "7 weeks in minutes", "params": {"amount": 7, "from": "weeks", "to": "minutes"}}
+{"entry": "time.duration", "query": "how many days are 216 hours", "params": {"amount": 216, "from": "hours", "to": "days"}}
+{"entry": "time.duration", "query": "10.5 hours as seconds", "params": {"amount": 10.5, "from": "hours", "to": "seconds"}}
+{"entry": "stats.sample_size", "query": "our effect size is 0.57; for power 0.89 how many participants", "params": {"d": 0.57, "power": 0.89}}
+{"entry": "stats.sample_size", "query": "d of 0.36, alpha 0.025, power 0.79: participants?", "params": {"d": 0.36, "power": 0.79, "alpha": 0.025}}
+{"entry": "stats.sample_size", "query": "people needed to reach 97% power at effect 0.74", "params": {"d": 0.74, "power": 0.97}}
+{"entry": "stats.sample_size", "query": "what sample size gives 0.71 power to find d = 1.15", "params": {"d": 1.15, "power": 0.71}}
+{"entry": "stats.sample_size", "query": "plan for an effect of 0.19 with significance 0.07 and 85% power, how many subjects", "params": {"d": 0.19, "power": 0.85, "alpha": 0.07}}
+{"entry": "stats.sample_size", "query": "how big must the study be, effect size 0.43, power 0.73", "params": {"d": 0.43, "power": 0.73}}
+{"entry": "finance.compound", "query": "7100 dollars, 2.6% rate, 13 years, compounded monthly, final value?", "params": {"principal": 7100, "rate_percent": 2.6, "years": 13, "compounds_per_year": 12}}
+{"entry": "finance.compound", "query": "how much does 540 become at 8.1% after 6 years with yearly compounding", "params": {"principal": 540, "rate_percent": 8.1, "years": 6, "compounds_per_year": 1}}
+{"entry": "finance.compound", "query": "save 16000 for 11 years at 3.7% compounded twice a year", "params": {"principal": 16000, "rate_percent": 3.7, "years": 11, "compounds_per_year": 2}}
+{"entry": "finance.compound", "query": "compounded daily at 1.4 percent, 2900 over 8 years", "params": {"principal": 2900, "rate_percent": 1.4, "years": 8, "compounds_per_year": 365}}
+{"entry": "finance.compound", "query": "a 33000 bond at 5.1% compounded quarterly for 16 years", "params": {"principal": 33000, "rate_percent": 5.1, "years": 16, "compounds_per_year": 4}}
+{"entry": "finance.compound", "query": "what is 1250 worth after 23 years at 6.3% compounded monthly", "params": {"principal": 1250, "rate_percent": 6.3, "years": 23, "compounds_per_year": 12}}
+{"entry": "algebra.quadratic", "query": "solve x^2 - 17x + 60 = 0", "params": {"a": 1, "b": -17, "c": 60}}
+{"entry": "algebra.quadratic", "query": "roots for 5x^2 + 13x - 6 = 0", "params": {"a": 5, "b": 13, "c": -6}}
+{"entry": "algebra.quadratic", "query": "which x gives 25x^2 - 64 = 0", "params": {"a": 25, "b": 0, "c": -64}}
+{"entry": "algebra.quadratic", "query": "-3x^2 + 10x + 8 = 0 find the solutions", "params": {"a": -3, "b": 10, "c": 8}}
+{"entry": "algebra.quadratic", "query": "zeros of x^2 + 9x", "params": {"a": 1, "b": 9, "c": 0}}
+{"entry": "algebra.quadratic", "query": "can you work out 14x^2 - 3x - 2 = 0", "params": {"a": 14, "b": -3, "c": -2}}
+{"entry": "geometry.right_triangle", "query": "right triangle with legs 32 and 24, length of the hypotenuse", "params": {"find": "hypotenuse", "leg_a": 32, "leg_b": 24}}
+{"entry": "geometry.right_triangle", "query": "a phone screen 7 cm by 15 cm, diagonal length?", "params": {"find": "hypotenuse", "leg_a": 7, "leg_b": 15}}
+{"entry": "geometry.right_triangle", "query": "a 5.3 m ramp covers 4.5 m along the ground, how high does it rise", "params": {"find": "leg", "leg_a": 4.5, "hypotenuse": 5.3}}
+{"entry": "geometry.right_triangle", "query": "area of the right triangle with legs 21 and 6", "params": {"find": "area", "leg_a": 21, "leg_b": 6}}
+{"entry": "geometry.right_triangle", "query": "one leg 28, hypotenuse 53: other leg", "params": {"find": "leg", "leg_a": 28, "hypotenuse": 53}}
+{"entry": "geometry.right_triangle", "query": "angle opposite the leg of 14 when the hypotenuse is 31 in a right triangle", "params": {"find": "angle_a", "leg_a": 14, "hypotenuse": 31}}
+{"entry": "combinatorics.count", "query": "in how many orders can 16 students give talks", "params": {"op": "arrange", "n": 16}}
+{"entry": "combinatorics.count", "query": "committee of 5 out of 23 people, how many possible", "params": {"op": "choose", "n": 23, "k": 5}}
+{"entry": "combinatorics.count", "query": "how many ways to pick a president, vice president and clerk from 19", "params": {"op": "permute", "n": 19, "k": 3}}
+{"entry": "combinatorics.count", "query": "how many hands of 4 from 44 cards", "params": {"op": "choose", "n": 44, "k": 4}}
+{"entry": "combinatorics.count", "query": "ways to order 17 books on a shelf", "params": {"op": "arrange", "n": 17}}
+{"entry": "combinatorics.count", "query": "first and second place among 28 entries, how many outcomes", "params": {"op": "permute", "n": 28, "k": 2}}
+{"entry": "stats.describe", "query": "what is the mean of 64, 38, 71, 55", "params": {"stats": ["mean"], "values": [64, 38, 71, 55]}}
+{"entry": "stats.describe", "query": "find the max of 2.7, 9.4, 6.6", "params": {"stats": ["max"], "values": [2.7, 9.4, 6.6]}}
+{"entry": "stats.describe", "query": "variance of 14, 22, 17, 29", "params": {"stats": ["variance"], "values": [14, 22, 17, 29]}}
+{"entry": "stats.describe", "query": "my scores were 81, 74, 93, 68, what was the average score", "params": {"stats": ["mean"], "values": [81, 74, 93, 68]}}
+{"entry": "stats.describe", "query": "mode of 3, 11, 3, 8, 6", "params": {"stats": ["mode"], "values": [3, 11, 3, 8, 6]}}
+{"entry": "stats.describe", "query": "smallest of 53, 47, 91, 60", "params": {"stats": ["min"], "values": [53, 47, 91, 60]}}
+{"entry": "percent.change", "query": "price went up from 35 to 42, percent?", "params": {"old": 35, "new": 42}}
+{"entry": "percent.change", "query": "a drop from 760 to 646 is what percent", "params": {"old": 760, "new": 646}}
+{"entry": "percent.change", "query": "rent was 1320 and is now 1452, percentage change", "params": {"old": 1320, "new": 1452}}
+{"entry": "percent.change", "query": "percent increase from 1.8 to 2.7", "params": {"old": 1.8, "new": 2.7}}
+{"entry": "percent.change", "query": "my weight fell from 78 to 72.5, by what percent", "params": {"old": 78, "new": 72.5}}
+{"entry": "percent.change", "query": "orders rose from 210 to 273, what percent growth", "params": {"old": 210, "new": 273}}
+{"entry": "percent.of", "query": "what is 33% of 540", "params": {"percent": 33, "of": 540}}
+{"entry": "percent.of", "query": "a 21 percent tip on 58 dollars", "params": {"percent": 21, "of": 58}}
+{"entry": "percent.of", "query": "38% of 950 students walk to school, how many is that", "params": {"percent": 38, "of": 950}}
+{"entry": "percent.of", "query": "find 5.5 percent of 3600", "params": {"percent": 5.5, "of": 3600}}
+{"entry": "percent.of", "query": "the store takes 15% off a 260 coat, how much is taken off", "params": {"percent": 15, "of": 260}}
+{"entry": "percent.of", "query": "7% of 12400", "params": {"percent": 7, "of": 12400}}
+{"entry": null, "query": "how many keys are on a piano", "params": null}
+{"entry": null, "query": "write a poem with 14 lines", "params": null}
+{"entry": null, "query": "what are the 7 wonders of the world", "params": null}
+{"entry": null, "query": "convert to a vegan diet", "params": null}
+{"entry": null, "query": "what is the average lifespan of a cat", "params": null}
+{"entry": null, "query": "who was the 16th president", "params": null}
+{"entry": null, "query": "how many feet of snow fell in Denver", "params": null}
+{"entry": null, "query": "is 8 hours of sleep enough", "params": null}
+{"entry": null, "query": "choose a paint color", "params": null}
+{"entry": null, "query": "pick a movie for tonight", "params": null}
+{"entry": null, "query": "what percent chance of rain today", "params": null}
+{"entry": null, "query": "explain quantum mechanics in simple terms", "params": null}
+{"entry": null, "query": "how fast is the speed of light", "params": null}
+{"entry": null, "query": "remind me in 10 minutes", "params": null}
+{"entry": null, "query": "how do I solve a rubik's cube", "params": null}
+{"entry": null, "query": "what does the root of the word telephone mean", "params": null}
+{"entry": null, "query": "name 3 rivers in Africa", "params": null}
+{"entry": null, "query": "the area around Central Park", "params": null}
+{"entry": null, "query": "how tall is Mount Everest", "params": null}
+{"entry": null, "query": "what is a right angle", "params": null}
+{"entry": null, "query": "how much is a ticket to Paris", "params": null}
+{"entry": null, "query": "the year 1066 in history", "params": null}
+{"entry": null, "query": "why is the sky blue", "params": null}
+{"entry": null, "query": "order a pizza for 4 people", "params": null}
+{"entry": null, "query": "what time does the bank open", "params": null}
+{"entry": null, "query": "is 37 a prime number", "params": null}
+{"entry": null, "query": "how many grams of sugar are in honey", "params": null}
+{"entry": null, "query": "what interest do kids have in dinosaurs", "params": null}
+{"entry": null, "query": "play 2 songs by the Beatles", "params": null}
+{"entry": null, "query": "how many weeks pregnant is full term", "params": null}

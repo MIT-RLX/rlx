@@ -696,6 +696,76 @@ struct GraphLm {
     last_logits: Option<Vec<f32>>,
     /// The `Feed::Context` tensors of the current request.
     context: HashMap<String, Vec<f32>>,
+    /// Whether a context sharing a prefix with the cache keeps that prefix
+    /// (open option `prefix_cache`).
+    prefix_cache: PrefixCache,
+    /// What a decode step and a prefill have taken here, for
+    /// [`PrefixCache::Auto`]: ms per step, ms per prompt row.
+    step_ms: Cost,
+    prefill_ms_per_row: Cost,
+    /// Feed several tokens a run through the package's `check` (open
+    /// option `check_extend`, on by default): once a prompt is in, the
+    /// caches live in the check's executable, up to `tokens` new rows a
+    /// run, and rewinding is moving the position back.
+    check_extend: bool,
+    /// The caches are in the check's executable now.
+    check_live: bool,
+    /// What a check run has taken here, ms, and handing the caches back
+    /// to the step.
+    pass_ms: Cost,
+    handoff_ms: Cost,
+}
+
+/// A running estimate of a cost, in ms. The first sample (the one that
+/// compiled) and samples past 4× the estimate (a recompile at another
+/// size) are passed over: they are not what the next run will take.
+#[derive(Debug, Clone, Copy, Default)]
+struct Cost {
+    samples: u32,
+    estimate: Option<f64>,
+}
+
+impl Cost {
+    fn add(&mut self, ms: f64) {
+        self.samples += 1;
+        if self.samples == 1 {
+            return;
+        }
+        self.estimate = match self.estimate {
+            Some(e) if ms > 4.0 * e => Some(e),
+            Some(e) => Some(0.8 * e + 0.2 * ms),
+            None => Some(ms),
+        };
+    }
+}
+
+/// Open option `prefix_cache`: on a context that departs from the cache
+/// after some shared tokens, keep those (rewind the caches to them and
+/// step the rest) or start over with a prefill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixCache {
+    /// Keep the prefix when stepping the rest is expected to cost less than
+    /// the prefill, by what each has taken so far.
+    Auto,
+    On,
+    Off,
+}
+
+impl PrefixCache {
+    fn parse(v: Option<&Value>) -> Result<Self> {
+        Ok(match v {
+            None | Some(Value::Null) => Self::Auto,
+            Some(Value::Bool(true)) => Self::On,
+            Some(Value::Bool(false)) => Self::Off,
+            Some(Value::String(s)) => match s.as_str() {
+                "auto" => Self::Auto,
+                "on" => Self::On,
+                "off" => Self::Off,
+                o => bail!("prefix_cache '{o}': auto, on or off"),
+            },
+            Some(o) => bail!("prefix_cache {o}: auto, on or off"),
+        })
+    }
 }
 
 /// The binding of `bucket`'s symbols its context inputs give: each one's
@@ -1016,6 +1086,16 @@ fn graph_lm(request: &ModelRequest, pkg: &mut Opened, entry: &Value) -> Result<G
         tokens: Vec::new(),
         last_logits: None,
         context: HashMap::new(),
+        prefix_cache: PrefixCache::parse(request.option("prefix_cache"))?,
+        step_ms: Cost::default(),
+        prefill_ms_per_row: Cost::default(),
+        check_extend: request
+            .option("check_extend")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        check_live: false,
+        pass_ms: Cost::default(),
+        handoff_ms: Cost::default(),
     };
     Ok(runner)
 }
@@ -1806,6 +1886,7 @@ impl GraphLm {
     /// symbolic step at `growth` times the longest cache (at least `past`,
     /// at most `max_context`). Nothing without a symbolic step, or past its reach.
     fn grow_to(&mut self, past: usize) -> Result<()> {
+        self.leave_check()?;
         let Some(max_context) = self.grow.as_ref().and_then(|g| g.max_context) else {
             return Ok(());
         };
@@ -2102,6 +2183,7 @@ impl GraphLm {
     /// compiled (kept from the last batch when it fits) and its caches
     /// taken where it keeps them.
     fn ensure_batched(&mut self, b: usize, last_past: usize) -> Result<()> {
+        self.leave_check()?;
         // `prefill: "release"` keeps one executable's weights at a time: the
         // single-sequence step goes while a batch runs.
         if self.prefill.as_ref().is_some_and(|p| p.release) {
@@ -2628,6 +2710,221 @@ impl GraphLm {
         self.rope_offset = 0;
         self.last_logits = None;
         self.cache_fresh = false;
+        self.check_live = false;
+    }
+
+    /// Whether the check can carry this context: a check, rows that are
+    /// rows (no recurrent state), positions that are rows.
+    fn check_usable(&self) -> bool {
+        self.check_extend
+            && self.check.is_some()
+            && self.rope_offset == 0
+            && !self.states.is_empty()
+            && self.states.iter().all(|s| s.kind == StateKind::Rows)
+    }
+
+    /// Whether feeding `n` tokens through the check (its runs, then the
+    /// caches back to the step) is expected to cost less than stepping
+    /// them, by what each has taken here. Until both are measured: from 8
+    /// tokens (a run measured at about four steps).
+    fn burst_pays(&self, n: usize) -> bool {
+        if n < 2 || !self.check_usable() {
+            return false;
+        }
+        let q = self.check.as_ref().map_or(1, |c| c.tokens.max(1));
+        match (self.pass_ms.estimate, self.step_ms.estimate) {
+            (Some(pass), Some(step)) => {
+                let runs = n.div_ceil(q) as f64;
+                runs * pass + self.handoff_ms.estimate.unwrap_or(pass) < n as f64 * step
+            }
+            _ => n >= 8,
+        }
+    }
+
+    /// Move the caches into the check's executable, sized for at least
+    /// `rows` rows (the smallest size that holds them, compiled once). False
+    /// where the backend keeps no caches for it: the step goes on.
+    fn enter_check(&mut self, rows: usize) -> Result<bool> {
+        if !self.check_usable() {
+            return Ok(false);
+        }
+        let check = self.check.as_ref().expect("usable");
+        let Some(b) = check.buckets.iter().position(|bk| bk.upper + 1 >= rows) else {
+            return Ok(false);
+        };
+        let caches = self.caches()?;
+        let check = self.check.as_mut().expect("usable");
+        if check.compiled.as_ref().map(|(i, _)| *i) != Some(b) {
+            check.compiled = None;
+            let bucket = &check.buckets[b];
+            let weights = &mut self.weights;
+            let device = self.device;
+            let c = crate::with_param_sharing_scope(&self.scope, || {
+                let mut c = weights.compile(device, bucket.graph.clone());
+                weights.bind(&mut c, &bucket.params).map(|()| c)
+            })?;
+            check.compiled = Some((b, c));
+        }
+        let (b, exe) = check.compiled.as_mut().expect("compiled");
+        let bucket = &check.buckets[*b];
+        for (input, out, _) in &check.caches {
+            let Some(k) = self.states.iter().position(|st| &st.input == input) else {
+                return Ok(false);
+            };
+            let Some(numel) = bucket.inputs.iter().find(|i| &i.0 == input).map(|i| i.2) else {
+                return Ok(false);
+            };
+            let mut v = caches[k].clone();
+            v.resize(numel, 0.0);
+            if !exe.bind_gpu_handle(input, &v) || !exe.register_kv_row_feed(input, *out) {
+                check.compiled = None;
+                return Ok(false);
+            }
+        }
+        self.check_live = true;
+        Ok(true)
+    }
+
+    /// Back from the check's executable to the step's: the caches read out
+    /// and handed over at the next step.
+    fn leave_check(&mut self) -> Result<()> {
+        if !self.check_live {
+            return Ok(());
+        }
+        let past = self.tokens.len();
+        let check = self.check.as_ref().expect("live");
+        let (_, exe) = check.compiled.as_ref().expect("live");
+        let mut caches = Vec::with_capacity(self.states.len());
+        for st in &self.states {
+            let rows = exe
+                .read_gpu_handle(&st.input)
+                .with_context(|| format!("reading cache '{}' from the check", st.input))?;
+            caches.push(rows[..(past * st.width).min(rows.len())].to_vec());
+        }
+        self.check_live = false;
+        let tokens = self.tokens.clone();
+        self.resume(caches, &tokens);
+        Ok(())
+    }
+
+    /// Feed `toks` from the cache's end through the check, `tokens` a run:
+    /// each one's next-token logits. Enters the check first, and moves to a
+    /// longer size when the rows outgrow it.
+    fn extend_check(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let q = self.check.as_ref().map_or(1, |c| c.tokens.max(1));
+        let mut out = Vec::with_capacity(toks.len());
+        for chunk in toks.chunks(q) {
+            let p = self.tokens.len();
+            let upper = self
+                .check
+                .as_ref()
+                .and_then(|c| c.compiled.as_ref().map(|(b, _)| c.buckets[*b].upper))
+                .unwrap_or(0);
+            if !self.check_live || p + q > upper + 1 {
+                self.leave_check()?;
+                if !self.enter_check(p + q + 64)? {
+                    bail!("the check cannot carry {} rows", p + q);
+                }
+            }
+            let tick = rlx_ir::Tick::now();
+            let vocab = self.vocab;
+            let check = self.check.as_mut().expect("live");
+            let width = check.caches[0].2;
+            let (b, exe) = check.compiled.as_mut().expect("live");
+            let bucket = &check.buckets[*b];
+            let mut padded: Vec<f32> = chunk.iter().map(|&t| t as f32).collect();
+            padded.resize(q, 0.0);
+            let mut feeds: Vec<(&str, Vec<f32>)> = Vec::new();
+            for (name, _, _, feed) in &bucket.inputs {
+                match feed {
+                    Feed::Token => feeds.push((name, padded.clone())),
+                    Feed::Position => feeds.push((name, vec![p as f32])),
+                    Feed::State(_) => {}
+                    _ => bail!("the check takes no '{name}' from the host"),
+                }
+            }
+            let refs: Vec<(&str, &[f32])> = feeds.iter().map(|(n, v)| (*n, v.as_slice())).collect();
+            let logits = exe
+                .run_read_outputs(&refs, Some(&[check.logits_out]))
+                .pop()
+                .context("the check returned no logits")?;
+            for i in 0..chunk.len() {
+                if !exe.feed_kv_row(p + i, p + i, width) {
+                    bail!("the backend took the check's caches but cannot update them");
+                }
+            }
+            let per = logits.len() / q;
+            for i in 0..chunk.len() {
+                out.push(logits[(i + 1) * per - vocab.min(per)..(i + 1) * per].to_vec());
+            }
+            self.tokens.extend_from_slice(chunk);
+            self.pass_ms.add(rlx_ir::Tick::now().elapsed_ms(tick));
+        }
+        self.last_logits = out.last().cloned();
+        Ok(out)
+    }
+
+    /// The longest prompt a single-sequence prompt function takes.
+    fn longest_prefill(&self) -> Option<usize> {
+        self.prefill
+            .as_ref()?
+            .buckets
+            .iter()
+            .filter(|b| b.batch == 1)
+            .map(|b| b.seq)
+            .max()
+    }
+
+    /// Whether to keep the first `shared` cached tokens of a `total`-token
+    /// context (stepping the rest) instead of a prefill of it all.
+    fn keeps_prefix(&self, shared: usize, total: usize) -> bool {
+        // Caches of rows only (recurrent state cannot be rewound), positions
+        // that are rows, and a prefix worth keeping.
+        let rewindable = shared > 0
+            && self.rope_offset == 0
+            && self.states.iter().all(|s| s.kind != StateKind::Replace);
+        if !rewindable {
+            return false;
+        }
+        let mut rest = (total - shared) as f64;
+        // Through the check, the rest is a run per `tokens` of it.
+        let q = self.check.as_ref().map_or(1, |c| c.tokens.max(1));
+        let step = if self.check_usable() {
+            rest = (rest / q as f64).ceil();
+            self.pass_ms.estimate.or(self.step_ms.estimate)
+        } else {
+            self.step_ms.estimate
+        };
+        match self.prefix_cache {
+            PrefixCache::Off => false,
+            PrefixCache::On => true,
+            // With no prefill to step past, keeping always wins.
+            PrefixCache::Auto if self.prefill.is_none() => true,
+            PrefixCache::Auto => match (step, self.prefill_ms_per_row.estimate) {
+                (Some(step), Some(row)) => rest * step < total as f64 * row,
+                // Until both are measured: keep only when there is next to
+                // nothing to step.
+                _ => rest <= 1.0,
+            },
+        }
+    }
+
+    /// Cut the caches back to their first `keep` tokens: the next step goes
+    /// on from there (rows past it are written over, and masked till then).
+    fn rewind(&mut self, keep: usize) -> Result<()> {
+        if self.check_live {
+            // Rows past the position are written over, masked till then.
+            self.tokens.truncate(keep);
+            self.last_logits = None;
+            return Ok(());
+        }
+        let mut caches = self.caches()?;
+        for (c, st) in caches.iter_mut().zip(&self.states) {
+            c.truncate(keep * st.width);
+        }
+        let tokens = self.tokens[..keep].to_vec();
+        self.resume(caches, &tokens);
+        Ok(())
     }
 
     /// A package with no step: the prompt function over the whole of `ids`,
@@ -2655,6 +2952,24 @@ impl GraphLm {
     /// The caches as the last step left them: read back from the
     /// executable when they live there, else the host's.
     fn caches(&self) -> Result<Vec<Vec<f32>>> {
+        if self.check_live {
+            let past = self.tokens.len();
+            let (_, exe) = self
+                .check
+                .as_ref()
+                .and_then(|c| c.compiled.as_ref())
+                .expect("live");
+            return self
+                .states
+                .iter()
+                .map(|st| {
+                    let rows = exe
+                        .read_gpu_handle(&st.input)
+                        .with_context(|| format!("reading cache '{}'", st.input))?;
+                    Ok(rows[..(past * st.width).min(rows.len())].to_vec())
+                })
+                .collect();
+        }
         let exe = match &self.compiled {
             Some((_, exe)) if self.resident && !self.cache_fresh => exe,
             _ => return Ok(self.cache.clone()),
@@ -2775,6 +3090,9 @@ impl GraphLm {
 
     /// Feed `token` at position `past`; the next position's logits.
     fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        if self.check_live {
+            return Ok(self.extend_check(&[token])?.pop().expect("one token"));
+        }
         if self.buckets.is_empty() {
             let mut ids = std::mem::take(&mut self.tokens);
             ids.push(token);
@@ -3014,6 +3332,7 @@ impl crate::LmRunner for GraphLm {
         ids: &[u32],
         media: &[super::Tensor],
     ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.reset();
         // One executable's weights at a time: the step's go before the
         // media prompt's are made.
         if self.media.as_ref().is_some_and(|m| m.stages.release) {
@@ -3355,6 +3674,7 @@ impl crate::LmRunner for GraphLm {
     }
 
     fn serve_open(&mut self, slots: usize) -> Result<()> {
+        self.leave_check()?;
         if !self.grow.as_ref().is_some_and(|g| g.batch.is_some()) {
             bail!(
                 "{}: its step has no batch symbol to serve requests with",
@@ -3476,6 +3796,7 @@ impl crate::LmRunner for GraphLm {
         n_new: usize,
         stop: &[u32],
     ) -> Result<Vec<Vec<u32>>> {
+        self.leave_check()?;
         let batched = self.batched_step && self.grow.as_ref().is_some_and(|g| g.batch.is_some());
         if prompts.len() < 2 || !batched || n_new == 0 || prompts.iter().any(Vec::is_empty) {
             return prompts
@@ -3504,6 +3825,7 @@ impl crate::LmRunner for GraphLm {
         stop: &[u32],
         length_penalty: f32,
     ) -> Result<Vec<u32>> {
+        self.leave_check()?;
         let batched = self.batched_step && self.grow.as_ref().is_some_and(|g| g.batch.is_some());
         if !batched || beams < 2 || n_new == 0 || prompt.is_empty() {
             let first = crate::LmRunner::predict_logits(self, prompt)?;
@@ -3539,7 +3861,9 @@ impl crate::LmRunner for GraphLm {
     }
 
     /// Next-token logits after `ids`. A continuation of what the cache holds
-    /// feeds only the new tokens; anything else starts over.
+    /// feeds only the new tokens. A context that departs from it after some
+    /// shared tokens keeps those when the prefix cache says so (the caches
+    /// rewound to them); anything else starts over.
     fn predict_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
         if ids.is_empty() {
             bail!("predict_logits needs at least one token");
@@ -3550,24 +3874,103 @@ impl crate::LmRunner for GraphLm {
         let cached = self.tokens.len();
         let continues = ids.len() >= cached && ids[..cached] == self.tokens[..];
         if !continues || (ids.len() == cached && self.last_logits.is_none()) {
-            self.reset();
+            // Keep at most all but the last token: its logits are what is
+            // asked for.
+            let shared = ids
+                .iter()
+                .zip(&self.tokens)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(ids.len() - 1);
+            if self.keeps_prefix(shared, ids.len()) {
+                self.rewind(shared)?;
+            } else {
+                self.reset();
+            }
         }
         if ids.len() == self.tokens.len()
             && let Some(l) = &self.last_logits
         {
             return Ok(l.clone());
         }
-        if self.tokens.is_empty()
-            && ids.len() > 1
-            && let Some(logits) = self.prefill(ids)?
-        {
-            return Ok(logits);
+        if self.tokens.is_empty() && ids.len() > 1 {
+            let t = rlx_ir::Tick::now();
+            if let Some(logits) = self.prefill(ids)? {
+                let ms = rlx_ir::Tick::now().elapsed_ms(t);
+                self.prefill_ms_per_row.add(ms / ids.len() as f64);
+                return Ok(logits);
+            }
+            // Longer than every prompt function: the longest takes what it
+            // holds, and only the rest is stepped.
+            if let Some(longest) = self.longest_prefill()
+                && longest > 1
+                && longest < ids.len()
+            {
+                self.prefill(&ids[..longest])?;
+            }
+        }
+        let rest = &ids[self.tokens.len()..];
+        // A run of the check costs the same for one token as for all it
+        // takes: a burst goes through it when its runs cost less than
+        // stepping it, then the caches go back to the step for the rest.
+        if !self.tokens.is_empty() && self.burst_pays(rest.len()) {
+            if self.check_live || self.enter_check(ids.len() + 64)? {
+                let logits = self.extend_check(rest)?.pop().expect("tokens to feed");
+                let t = rlx_ir::Tick::now();
+                self.leave_check()?;
+                self.handoff_ms.add(rlx_ir::Tick::now().elapsed_ms(t));
+                return Ok(logits);
+            }
+        }
+        // One token at a time goes through the step.
+        if self.check_live {
+            let t = rlx_ir::Tick::now();
+            self.leave_check()?;
+            self.handoff_ms.add(rlx_ir::Tick::now().elapsed_ms(t));
         }
         let mut logits = Vec::new();
-        for &t in &ids[self.tokens.len()..] {
+        for &t in rest {
+            let tick = rlx_ir::Tick::now();
             logits = self.step(t)?;
+            self.step_ms.add(rlx_ir::Tick::now().elapsed_ms(tick));
         }
         Ok(logits)
+    }
+
+    /// `new`'s logits after `prefix`, each token's: through the check, the
+    /// cache cut back to what it shares with `prefix` and the rest fed a
+    /// run per `tokens` (a speculative decoder's drafts checked at once).
+    fn extend_logits(&mut self, prefix: &[u32], new: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let shared = prefix
+            .iter()
+            .zip(&self.tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if !self.check_usable() || shared == 0 || new.is_empty() {
+            let mut ctx = prefix.to_vec();
+            let mut out = Vec::with_capacity(new.len());
+            for &t in new {
+                ctx.push(t);
+                out.push(self.predict_logits(&ctx)?);
+            }
+            return Ok(out);
+        }
+        if shared < self.tokens.len() {
+            self.rewind(shared)?;
+        }
+        let mut feed = prefix[shared..].to_vec();
+        feed.extend_from_slice(new);
+        if !self.check_live && !self.enter_check(prefix.len() + new.len() + 64)? {
+            let mut ctx = prefix.to_vec();
+            let mut out = Vec::with_capacity(new.len());
+            for &t in new {
+                ctx.push(t);
+                out.push(self.predict_logits(&ctx)?);
+            }
+            return Ok(out);
+        }
+        let rows = self.extend_check(&feed)?;
+        Ok(rows[rows.len() - new.len()..].to_vec())
     }
 
     fn generate(

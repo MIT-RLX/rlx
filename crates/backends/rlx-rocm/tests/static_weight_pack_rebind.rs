@@ -232,3 +232,65 @@ fn the_skip_scales_with_graph_depth() {
         );
     }
 }
+
+/// The pack is born after a wider activation has died: if it takes part of that
+/// activation's bytes, run 2 writes the activation over a pack it then skips.
+/// `static_weight_pack_planning.rs` checks the slots; this checks the numbers.
+#[test]
+fn a_pack_born_after_a_dead_activation_survives_later_runs() {
+    if device_missing() {
+        return;
+    }
+    const W: usize = 4096;
+    let mut g = Graph::new("pack_over_dead_activation");
+    let x = g.input("x", Shape::new(&[1, W], DType::F32));
+    let down = g.param("down", Shape::new(&[W, 8], DType::F32));
+    let a = g.param("a", Shape::new(&[8, 16], DType::F32));
+    let b = g.param("b", Shape::new(&[8, 16], DType::F32));
+    let wide = g.relu(x);
+    let h = g.mm(wide, down);
+    let small = g.relu(h);
+    let pack = g.concat_(vec![a, b], 1);
+    let y = g.mm(small, pack);
+    g.set_outputs(vec![y]);
+
+    let mut exe = RocmExecutable::compile(g);
+    exe.set_param("down", &vec![1.0 / W as f32; W * 8]);
+    exe.set_param("a", &[1.0; 8 * 16]);
+    exe.set_param("b", &[2.0; 8 * 16]);
+    // `down` averages `x` into 8 lanes, so `y` is 8x for `a` and 16x for `b`.
+    for (run, v) in [1.0f32, 3.0, 5.0].into_iter().enumerate() {
+        let out = exe.run(&[("x", &[v; W])])[0].clone();
+        let want: Vec<f32> = [[8.0 * v; 16], [16.0 * v; 16]].concat();
+        assert_eq!(out, want, "run {run}");
+    }
+}
+
+/// An elementwise pair before the pack is merged into one step, which moves the
+/// pack's steps: skipping by their old positions leaves out the steps after it.
+#[test]
+fn a_fused_pair_before_a_pack_does_not_move_the_skip() {
+    if device_missing() {
+        return;
+    }
+    let mut g = Graph::new("pair_before_pack");
+    let x = g.input("x", Shape::new(&[1, 2], DType::F32));
+    let c = g.param("c", Shape::new(&[1, 2], DType::F32));
+    let w_a = g.param("w_a", Shape::new(&[2, 2], DType::F32));
+    let w_b = g.param("w_b", Shape::new(&[2, 2], DType::F32));
+    let sum = g.add(x, c);
+    let h = g.relu(sum);
+    let w = g.concat_(vec![w_a, w_b], 1);
+    let y = g.matmul(h, w, Shape::new(&[1, 4], DType::F32));
+    g.set_outputs(vec![y]);
+
+    let mut exe = RocmExecutable::compile(g);
+    exe.set_param("c", &[1.0, 1.0]);
+    exe.set_param("w_a", &IDENT);
+    exe.set_param("w_b", &IDENT);
+    for v in [1.0f32, 3.0, 5.0] {
+        let out = exe.run(&[("x", &[v, v + 1.0])])[0].clone();
+        let (a, b) = (v + 1.0, v + 2.0);
+        assert_eq!(out, vec![a, b, a, b], "x = [{v}, {}]", v + 1.0);
+    }
+}

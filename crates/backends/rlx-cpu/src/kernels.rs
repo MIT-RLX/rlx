@@ -41,6 +41,16 @@ pub unsafe fn neon_exp4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch6
 /// AVX2+FMA vectorised exp(x) for 8 floats. Same range reduction +
 /// 6th-order Taylor polynomial as `neon_exp4`. Max relative error
 /// stays in the ~2e-7 range. Runtime-dispatch via `is_x86_feature_detected`.
+///
+/// Below the −87.3 clamp the result is exactly `0`, not the clamp's ≈1.2e-38.
+/// That value is the bottom of the normal range, so anything that scales it
+/// down goes subnormal. A softmax over masked scores (`-1e9 − max`) used to
+/// normalize ≈1e-38 by `1/sum` into subnormal probabilities, and every
+/// product with them (P·V) then ran in microcode: attention over a 64-row
+/// bucket with 48 masked keys took 25 ms against 0.9 ms unmasked. `expf`
+/// itself underflows to subnormals and then 0 in that range, so flushing to 0
+/// changes no result by more than 1.2e-38 absolute. NaN still takes the old
+/// path (see [`crate::vmath::exp_poly`] for that known AVX2 difference).
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]
 // Cody–Waite ln2 split (`ln2_hi`/`ln2_lo`) and the Taylor coefficients below are
@@ -50,6 +60,7 @@ pub unsafe fn neon_exp4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch6
 #[allow(unsafe_op_in_unsafe_fn, clippy::excessive_precision)]
 pub unsafe fn avx2_exp8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
+    let underflow = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(-87.3));
     let x = _mm256_max_ps(x, _mm256_set1_ps(-87.3));
     let x = _mm256_min_ps(x, _mm256_set1_ps(88.7));
     let inv_ln2 = _mm256_set1_ps(std::f32::consts::LOG2_E);
@@ -72,7 +83,8 @@ pub unsafe fn avx2_exp8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m2
     // 2^n via integer-bias trick on the f32 exponent field.
     let ni = _mm256_cvtps_epi32(n);
     let shifted = _mm256_slli_epi32::<23>(ni);
-    _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), shifted))
+    let e = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), shifted));
+    _mm256_andnot_ps(underflow, e)
 }
 
 // ── Fused bias + GELU ───────────────────────────────────────────────────
@@ -948,8 +960,8 @@ pub(crate) unsafe fn softmax_rows_avx2(data: &mut [f32], rows: usize, cols: usiz
 
 /// [`softmax_rows_avx2`] on one masked row, visiting only the 8-wide chunks
 /// listed in `live` (ascending) plus the scalar tail. The chunks left out must
-/// hold only masked scores, whose exponentials (≈1e-38, the `avx2_exp8`
-/// floor) vanish against a sum ≥ 1, so the live entries come out as the full
+/// hold only masked scores, whose exponentials (exactly 0 below `avx2_exp8`'s
+/// −87.3 clamp) vanish against a sum ≥ 1, so the live entries come out as the full
 /// row's; the skipped entries are left unnormalized and must not be read.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]

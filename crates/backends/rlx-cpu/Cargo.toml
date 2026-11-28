@@ -30,6 +30,12 @@ default = ["blas"]
 # `fastmath` (NEON, <= 1.33 ulp over all f32) and the pure-Rust `libm` crate.
 parity = []
 blas = []
+# A spinning worker pool for small graphs (`spin_pool`): a run wakes it once
+# and its split steps (FFT rows, fused gathers, transposes) hand chunks to
+# workers that spin for the length of the run, a sub-microsecond hand-off
+# where rayon's park/wake costs several. Keeps those cores busy while a run
+# lasts. `RLX_CPU_SPIN_POOL=0` turns it off at run time.
+spin-pool = []
 blas-mkl = ["blas"]
 # Route sgemm_auto through the `gemm` crate (the same CPU BLAS candle
 # uses) for bit-exact numerical parity with candle. Trades AMX

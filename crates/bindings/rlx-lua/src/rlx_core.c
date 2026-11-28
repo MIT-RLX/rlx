@@ -1701,6 +1701,15 @@ static int l_rlx_model_embed(lua_State* L) {
     return 2;
 }
 
+static int l_rlx_model_solve(lua_State* L) {
+    char* o3 = NULL;
+    int32_t rc = rlx_model_solve((RlxModel*)rlx_lua_ptr(L, 1), luaL_optstring(L, 2, NULL), luaL_optstring(L, 3, NULL), &o3);
+    lua_pushinteger(L, rc);
+    if (rc != RLX_OK) return 1;
+    rlx_lua_push_string(L, o3);
+    return 2;
+}
+
 static int l_rlx_graph_input(lua_State* L) {
     size_t* c2 = (size_t*)rlx_lua_sizes(L, 3);
     uint32_t o5 = 0;
@@ -3999,6 +4008,7 @@ static const luaL_Reg RLX_CORE[] = {
     {"rlx_model_transcribe", l_rlx_model_transcribe},
     {"rlx_model_synthesize", l_rlx_model_synthesize},
     {"rlx_model_embed", l_rlx_model_embed},
+    {"rlx_model_solve", l_rlx_model_solve},
     {"rlx_graph_input", l_rlx_graph_input},
     {"rlx_graph_param", l_rlx_graph_param},
     {"rlx_graph_constant", l_rlx_graph_constant},

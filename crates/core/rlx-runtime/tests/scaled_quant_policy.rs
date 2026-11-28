@@ -110,9 +110,13 @@ fn cuda_per_tensor_fp8_scaled_matmul_runs_and_tracks_f32() {
         .remove(0);
 
     assert_eq!(out.len(), m * n);
+    let bad = out.iter().filter(|v| !v.is_finite()).count();
     assert!(
-        out.iter().all(|v| v.is_finite()),
-        "per-tensor fp8 non-finite"
+        bad == 0,
+        "per-tensor fp8: {bad} of {} outputs non-finite (first: {:?}, reference {:?})",
+        out.len(),
+        &out[..4],
+        &reference[..4]
     );
     let cos = cosine(&out, &reference);
     eprintln!("[cuda] per-tensor fp8 ScaledMatMul: cosine_vs_f32={cos:.4}");

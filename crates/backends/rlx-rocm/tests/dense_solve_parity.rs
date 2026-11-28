@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! CPU-vs-ROCm parity for native DenseSolve / BatchedDenseSolve (hipSOLVER /
-//! hipBLAS). Skips when no ROCm device / solver symbols — exercise on GPU CI.
+//! hipBLAS), or their host path. Skips when no ROCm device — exercise on GPU CI.
 
 use rlx_ir::{DType, Graph, Shape};
 use rlx_rocm::RocmExecutable;
@@ -24,8 +24,8 @@ fn cpu_run(g: Graph, inputs: &[(&str, &[f32])]) -> Vec<f32> {
 
 #[test]
 fn dense_solve_f32_matches_cpu() {
-    let available = rlx_rocm::is_available() && rlx_rocm::dense_solve_native::is_available();
-    if rlx_ir::env::skip_unless_device("rocm + hipSOLVER", true, available) {
+    // Without a usable hipSOLVER the op runs on the host: the same answer.
+    if rlx_ir::env::skip_unless_device("rocm", true, rlx_rocm::is_available()) {
         return;
     }
     let n = 2usize;

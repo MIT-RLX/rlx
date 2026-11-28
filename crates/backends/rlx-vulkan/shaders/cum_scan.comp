@@ -18,7 +18,8 @@ void main() {
     uint row = gl_GlobalInvocationID.x;
     if (row >= pc.rows) { return; }
     uint base = row * pc.cols;
-    float acc = (pc.is_max != 0u) ? (-3.402823466e+38) : 1.0;
+    // -inf, as the CPU and CUDA: an exclusive running max starts there.
+    float acc = (pc.is_max != 0u) ? uintBitsToFloat(0xff800000u) : 1.0;
     for (uint j = 0u; j < pc.cols; j++) {
         float v = arena_load(pc.in_off + base + j);
         if (pc.exclusive != 0u) {

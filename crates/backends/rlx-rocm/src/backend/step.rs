@@ -3370,6 +3370,16 @@ pub(crate) fn fuse_elementwise_chains(schedule: Vec<Step>) -> Vec<Step> {
     out
 }
 
+/// Where the schedule's `Concat` steps are. [`fuse_elementwise_chains`] keeps
+/// each of them, in order, but moves those after a pair it merges.
+pub(crate) fn concat_positions(schedule: &[Step]) -> Vec<usize> {
+    let concats = schedule.iter().enumerate();
+    concats
+        .filter(|(_, s)| matches!(s, Step::Concat { .. }))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 impl Step {
     /// True when every arena offset this step passes is an f32-element index
     /// (`byte / 4`) computed and used in 32-bit math that stays below 2^32
@@ -3434,6 +3444,29 @@ impl Step {
                 | Step::SoftmaxCrossEntropyWithLogits { .. }
                 | Step::Transpose { .. }
                 | Step::Unary { .. }
+        )
+    }
+
+    /// True when the step is kernel launches on the stream it is given, over
+    /// arena tensors that `step_offsets` lists in full: no handle, scratch,
+    /// host work or other stream. Audited per variant; the others are barriers
+    /// under `ExecMode::MultiStream`.
+    pub fn runs_on_any_stream(&self) -> bool {
+        matches!(
+            self,
+            Step::Binary { .. }
+                | Step::BinaryBroadcast { .. }
+                | Step::Compare { .. }
+                | Step::Concat { .. }
+                | Step::Expand { .. }
+                | Step::FusedBinaryUnary { .. }
+                | Step::Gather { .. }
+                | Step::Narrow { .. }
+                | Step::Reduce { .. }
+                | Step::Softmax { .. }
+                | Step::Transpose { .. }
+                | Step::Unary { .. }
+                | Step::Where { .. }
         )
     }
 

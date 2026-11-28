@@ -1,0 +1,65 @@
+#version 450
+// `layer_norm_backward_input.comp` for long rows: one 256-thread workgroup per
+// row, its threads striding the row, the mean, variance and the two
+// gradient sums reduced in shared memory. Same push block and semantics.
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint outer;
+    uint inner;
+    uint x_off;
+    uint gamma_off;
+    uint dy_off;
+    uint out_off;
+    float eps;
+} pc;
+
+shared float red[256];
+
+float block_sum(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) { red[t] += red[t + h]; }
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint h = pc.inner;
+    uint x_base = pc.x_off + row * h;
+    uint dy_base = pc.dy_off + row * h;
+    uint out_base = pc.out_off + row * h;
+    float n_inv = 1.0 / float(h);
+
+    float s = 0.0;
+    for (uint i = t; i < h; i += 256u) { s += arena_load(x_base + i); }
+    float mean = block_sum(s) * n_inv;
+    float v = 0.0;
+    for (uint i = t; i < h; i += 256u) {
+        float d = arena_load(x_base + i) - mean;
+        v += d * d;
+    }
+    float inv_std = inversesqrt(block_sum(v) * n_inv + pc.eps);
+    float s_sy = 0.0;
+    float s_sxh = 0.0;
+    for (uint i = t; i < h; i += 256u) {
+        float xh = (arena_load(x_base + i) - mean) * inv_std;
+        float sy = arena_load(dy_base + i) * arena_load(pc.gamma_off + i);
+        s_sy += sy;
+        s_sxh += sy * xh;
+    }
+    float m_sy = block_sum(s_sy) * n_inv;
+    float m_sxh = block_sum(s_sxh) * n_inv;
+    for (uint i = t; i < h; i += 256u) {
+        float xh = (arena_load(x_base + i) - mean) * inv_std;
+        float sy = arena_load(dy_base + i) * arena_load(pc.gamma_off + i);
+        arena_store(out_base + i, inv_std * (sy - m_sy - xh * m_sxh));
+    }
+}

@@ -96,3 +96,33 @@ fn a_registered_row_feed_accumulates_into_the_resident_handle() {
         eprintln!("  {name}: row feed accumulated correctly");
     }
 }
+
+/// A rewind, a growth or a snapshot reads the cache back: it must come from the
+/// device, where the fed rows are, and a rebind of it must go on from there.
+#[test]
+fn a_fed_handle_reads_back_what_the_device_holds() {
+    let _gpu = common::serialize_gpu();
+    for (name, dev) in devices() {
+        let mut c = Session::new(dev).compile(feed_graph());
+        c.set_param("one", &[1.0f32; CAP * ROW]);
+        c.finalize_params();
+        let mut want = vec![0.0f32; CAP * ROW];
+        want[..ROW].copy_from_slice(&[11.0, 12.0, 13.0, 14.0]);
+        if !c.bind_gpu_handle("past_k", &want) || !c.register_kv_row_feed("past_k", 0) {
+            eprintln!("  {name}: no resident KV row feed — skipping");
+            continue;
+        }
+        let _ = c.run(&[]);
+        if !c.feed_kv_row(0, 1, ROW) {
+            eprintln!("  {name}: no resident KV row feed — skipping");
+            continue;
+        }
+        want.copy_within(..ROW, ROW);
+        let read = c.read_gpu_handle("past_k").expect("a bound handle");
+        assert_eq!(read, want, "{name}: the fed handle");
+
+        assert!(c.bind_gpu_handle("past_k", &read), "{name}");
+        assert_eq!(c.run(&[])[0], want, "{name}: after a rebind");
+        eprintln!("  {name}: reads back and rebinds");
+    }
+}

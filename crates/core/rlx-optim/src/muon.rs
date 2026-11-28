@@ -182,6 +182,9 @@ pub struct MuonAdamW {
     pub adamw: AdamW,
     /// Muon's learning rate relative to AdamW's.
     pub muon_scale: f32,
+    /// Whether `(name, shape)` goes to Muon; `None` is [`Self::is_matrix`].
+    /// Matrices only, either way.
+    route: Option<fn(&str, &[usize]) -> bool>,
 }
 
 impl MuonAdamW {
@@ -192,7 +195,38 @@ impl MuonAdamW {
             muon: Muon::new(lr * muon_scale),
             adamw: AdamW::new(lr).with_weight_decay(0.0),
             muon_scale,
+            route: None,
         }
+    }
+
+    /// Muon's learning rate relative to AdamW's, keeping both groups'
+    /// effective weight decay.
+    ///
+    /// # Panics
+    /// If `scale` is not positive and finite.
+    pub fn with_muon_scale(mut self, scale: f32) -> Self {
+        assert!(
+            scale.is_finite() && scale > 0.0,
+            "muon_scale must be positive, got {scale}"
+        );
+        self.muon_scale = scale;
+        self.muon.lr = self.adamw.lr * scale;
+        let decay = self.adamw.weight_decay;
+        self.with_weight_decay(decay)
+    }
+
+    /// Restrict Muon to the matrices `route` accepts, e.g. to keep embeddings
+    /// and output heads on AdamW. Parameters [`Self::is_matrix`] rejects stay
+    /// on AdamW whatever `route` says. Not part of the state dict: rebuild
+    /// with the same route to resume.
+    pub fn with_route(mut self, route: fn(&str, &[usize]) -> bool) -> Self {
+        self.route = Some(route);
+        self
+    }
+
+    /// Whether this optimizer sends `(name, shape)` to Muon.
+    pub fn uses_muon(&self, name: &str, shape: &[usize]) -> bool {
+        Self::is_matrix(shape) && self.route.is_none_or(|r| r(name, shape))
     }
 
     /// Decoupled weight decay `λ` for both groups.
@@ -216,7 +250,7 @@ impl Optimizer for MuonAdamW {
     }
 
     fn step(&mut self, name: &str, shape: &[usize], param: &mut [f32], grad: &[f32]) {
-        if Self::is_matrix(shape) {
+        if self.uses_muon(name, shape) {
             self.muon.step(name, shape, param, grad);
         } else {
             self.adamw.step(name, shape, param, grad);
@@ -225,8 +259,9 @@ impl Optimizer for MuonAdamW {
 
     fn step_batch(&mut self, items: &mut [OptItem<'_>]) {
         // The groups share no parameters and no state: run them side by side.
-        let (mut mats, mut rest): (Vec<_>, Vec<_>) =
-            items.iter_mut().partition(|it| Self::is_matrix(it.shape));
+        let (mut mats, mut rest): (Vec<_>, Vec<_>) = items
+            .iter_mut()
+            .partition(|it| self.uses_muon(it.name, it.shape));
         let (muon, adamw) = (&mut self.muon, &mut self.adamw);
         std::thread::scope(|s| {
             s.spawn(|| {

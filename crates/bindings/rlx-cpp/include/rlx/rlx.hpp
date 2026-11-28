@@ -336,6 +336,11 @@ struct ModelEmbedOpts {
     std::optional<std::string> options;
 };
 
+/// The optional parameters of `solve`, at their defaults.
+struct ModelSolveOpts {
+    std::optional<std::string> options;
+};
+
 /// The optional parameters of `input`, at their defaults.
 struct InputOpts {
     std::string dtype = "f32";
@@ -2048,6 +2053,10 @@ public:
 
     /// One vector per text ([[f32, …], …]), for an embedding model.
     std::string embed(const std::vector<std::string>& texts, const ModelEmbedOpts& opts = {});
+
+    /// The answer to JSON `params` (any JSON), for a package whose program
+    /// answers `solve`.
+    std::string solve(const std::string& params, const ModelSolveOpts& opts = {});
 
 };
 
@@ -4099,6 +4108,12 @@ inline std::string Model::embed(const std::vector<std::string>& texts, const Mod
     detail::CStrings c_texts(texts);
     char* o0{};
     detail::check(::rlx_model_embed(h_, c_texts.data(), c_texts.size(), opts.options ? opts.options->c_str() : nullptr, &o0));
+    return detail::take_string(o0);
+}
+
+inline std::string Model::solve(const std::string& params, const ModelSolveOpts& opts) {
+    char* o0{};
+    detail::check(::rlx_model_solve(h_, params.c_str(), opts.options ? opts.options->c_str() : nullptr, &o0));
     return detail::take_string(o0);
 }
 

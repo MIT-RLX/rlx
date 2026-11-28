@@ -102,3 +102,51 @@ fn every_static_weight_pack_owns_its_slot_exclusively() {
         );
     }
 }
+
+/// A wide activation dies, a small one takes the start of its bytes, and a pack
+/// is born while the rest are free.
+fn pack_after_a_dead_activation() -> Graph {
+    let mut g = Graph::new("pack_over_dead_activation");
+    let x = g.input("x", Shape::new(&[1, 4096], F));
+    let down = g.param("down", Shape::new(&[4096, 8], F));
+    let a = g.param("a", Shape::new(&[8, 16], F));
+    let b = g.param("b", Shape::new(&[8, 16], F));
+    let wide = g.relu(x);
+    let h = g.mm(wide, down);
+    let small = g.relu(h);
+    let pack = g.concat_(vec![a, b], 1);
+    let y = g.mm(small, pack);
+    g.set_outputs(vec![y]);
+    g
+}
+
+/// Equal offsets are not the only way to share a slot: a buffer that overlaps
+/// the pack from another offset, **and dies before the pack is built**, is
+/// written again on run 2 over a pack that is not. The lowering's own guard
+/// compares offsets, so this one is the planner's to prevent.
+#[test]
+fn a_static_pack_shares_no_bytes_with_an_earlier_buffer() {
+    let g = pack_after_a_dead_activation();
+    let plan = rlx_rocm::arena::plan_f32_uniform_with(&g, 16, true);
+    let pack = g
+        .nodes()
+        .iter()
+        .find(|n| matches!(n.op, rlx_ir::Op::Concat { .. }))
+        .expect("the pack");
+    let p = &plan.assignments[&pack.id];
+    for n in g.nodes().iter().filter(|n| n.id != pack.id) {
+        let Some(s) = plan.assignments.get(&n.id) else {
+            continue;
+        };
+        assert!(
+            s.offset + s.size <= p.offset || p.offset + p.size <= s.offset,
+            "the pack at {}..{} shares bytes with {} ({}) at {}..{}",
+            p.offset,
+            p.offset + p.size,
+            n.id,
+            n.op,
+            s.offset,
+            s.offset + s.size
+        );
+    }
+}

@@ -740,15 +740,22 @@ impl WgpuExecutable {
                 }
             }
         }
-        if self.gpu_handle_resident.contains(name) {
-            if let Some(&id) = self.input_offsets.get(name) {
-                if self.arena.has(id) {
-                    let dev = wgpu_device().expect("rlx-wgpu: device gone");
-                    return Some(self.arena.read_f32(&dev.device, &dev.queue, id));
-                }
-            }
+        if let Some(held) = self.read_resident_handle(name) {
+            return Some(held);
         }
         self.gpu_handles.get(name).cloned()
+    }
+
+    /// A resident handle's contents, from the device.
+    fn read_resident_handle(&self, name: &str) -> Option<Vec<f32>> {
+        if !self.gpu_handle_resident.contains(name) {
+            return None;
+        }
+        let &id = self.input_offsets.get(name)?;
+        self.arena.has(id).then(|| {
+            let dev = wgpu_device().expect("rlx-wgpu: device gone");
+            self.arena.read_f32(&dev.device, &dev.queue, id)
+        })
     }
 
     /// Clone into an independent executable (recompiles from the stored graph).
@@ -768,10 +775,17 @@ impl WgpuExecutable {
             exe.set_param_bytes(k, v);
         }
         for (k, v) in &self.gpu_handles {
-            exe.bind_gpu_handle(k, v);
+            // A fed handle's host mirror is empty: its rows are on the device.
+            match self.read_resident_handle(k) {
+                Some(held) => exe.bind_gpu_handle(k, &held),
+                None => exe.bind_gpu_handle(k, v),
+            };
         }
         for (k, &idx) in &self.gpu_handle_feeds {
             exe.set_gpu_handle_feed(k, idx);
+        }
+        for (k, &idx) in &self.kv_row_feeds {
+            exe.register_kv_row_feed(k, idx);
         }
         exe.set_active_extent(self.active_extent);
         exe.set_rng(self.rng());

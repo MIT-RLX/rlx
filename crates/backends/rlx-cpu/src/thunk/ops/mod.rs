@@ -11,6 +11,11 @@ mod double_single;
 pub(crate) use double_single::*;
 mod elementwise;
 pub use elementwise::*;
+mod gather_fused;
+pub use gather_fused::{FusedGather, FusedTable};
+pub(crate) use gather_fused::{
+    cpu_runs as gather_folds_run_on_cpu, exec_gather_fused, lower as lower_gather_fold,
+};
 pub(crate) mod helpers;
 pub(crate) use helpers::*;
 mod linalg;

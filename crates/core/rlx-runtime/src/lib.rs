@@ -187,6 +187,8 @@ pub fn with_strict_f32<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+mod large_alloc;
+pub use large_alloc::LargeUnmapAlloc;
 pub mod aot_cache;
 pub mod attn_mask;
 pub mod backend;
@@ -211,6 +213,7 @@ pub mod cost;
 mod cpu_low_precision;
 mod deferred;
 pub mod device_bench;
+pub mod device_collectives;
 pub mod device_ext;
 pub mod device_parse;
 pub mod device_policy;
@@ -297,6 +300,7 @@ pub mod phase;
 pub mod spec_decode;
 pub mod telemetry;
 pub mod validators;
+pub mod vector_index;
 
 // Always-available now that serde is a non-optional dep + #32
 // router consumes the OpenAI-shaped structs unconditionally.

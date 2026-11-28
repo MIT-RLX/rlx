@@ -98,6 +98,16 @@ inline void dq_get_scale_min_k4(device const uchar* q, uint j, thread uint& sc, 
     }
 }
 
+// tanh-approximate GeLU, at its limits (g, 0) where tanh is ±1 to f32: there
+// fast-math `tanh` overflows to NaN (a gate past ~15 is cubed), and clamping its
+// argument leaves `1 + tanh(-15)` not quite 0 for a gate of -300 to scale up.
+inline float dq_gelu_tanh(float g) {
+    const float a = 0.7978845608f * (g + 0.044715f * g * g * g);
+    if (a > 9.0f) return g;
+    if (a < -9.0f) return 0.0f;
+    return 0.5f * g * (1.0f + tanh(a));
+}
+
 // Read one byte from the LUT buffer.
 inline uchar lut_u8(device const uchar* lut, uint off) {
     return lut[off];
@@ -1096,6 +1106,7 @@ kernel void nvfp4_mv_routed_f32(
 
 kernel void q4_0_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -1107,7 +1118,7 @@ kernel void q4_0_mv_f32(
     const uint nblocks = k_dim / 32u;
     const uint BLK_BYTES = 18u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
     // GGML Q4_0 block layout (match `dequant_gguf` scheme 19 / quantize_q4_0):
     // qs[j] low nibble → elems 0..15, high nibble → elems 16..31.
@@ -1129,6 +1140,7 @@ kernel void q4_0_mv_f32(
 
 kernel void q4_1_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -1140,7 +1152,7 @@ kernel void q4_1_mv_f32(
     const uint nblocks = k_dim / 32u;
     const uint BLK_BYTES = 20u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
     float acc = 0.0f;
     uint x_idx = 0u;
@@ -1174,6 +1186,7 @@ constant uint Q40_NSG = 2u;
 
 kernel void q4_0_mv_f32_sg(
     device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -1187,7 +1200,7 @@ kernel void q4_0_mv_f32_sg(
     const uint first_row = (tgpig.x * Q40_NSG + sgitg) * Q40_NR0;
     if (first_row >= n_dim) return;
     device const float* x_base = (device const float*)((device char*)arena + x_off);
-    device const uchar* w_base = (device const uchar*)arena + w_off;
+    device const uchar* w_base = wbuf + w_off;
     device float*       dst    = (device float*)((device char*)arena + dst_off);
 
     const uint ix    = (uint)tiisg / 4u;   // 0..7 : block stride
@@ -1232,6 +1245,7 @@ kernel void q4_0_mv_f32_sg(
 
 kernel void q4_1_mv_f32_sg(
     device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -1245,7 +1259,7 @@ kernel void q4_1_mv_f32_sg(
     const uint first_row = (tgpig.x * Q40_NSG + sgitg) * Q40_NR0;
     if (first_row >= n_dim) return;
     device const float* x_base = (device const float*)((device char*)arena + x_off);
-    device const uchar* w_base = (device const uchar*)arena + w_off;
+    device const uchar* w_base = wbuf + w_off;
     device float*       dst    = (device float*)((device char*)arena + dst_off);
 
     const uint ix    = (uint)tiisg / 4u;
@@ -2304,6 +2318,7 @@ kernel void q1_0_mm_f32(
 // Grid: one thread per output column. `k_dim % 256 == 0`.
 kernel void q2k_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -2317,7 +2332,7 @@ kernel void q2k_mv_f32(
     const uint BLK_BYTES = 2u + 2u + DQ_QK_K / 16u + DQ_QK_K / 4u; // 84
 
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
 
     float acc = 0.0f;
@@ -2376,6 +2391,7 @@ kernel void q2k_mv_f32(
 // Grid: one thread per output column. `k_dim % 256 == 0` (caller guarantees).
 kernel void q5k_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -2389,7 +2405,7 @@ kernel void q5k_mv_f32(
     const uint BLK_BYTES = 2u + 2u + DQ_K_SCALE_SIZE + DQ_QK_K / 8u + DQ_QK_K / 2u; // 176
 
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
 
     float acc = 0.0f;
@@ -2512,6 +2528,7 @@ kernel void q5k_mv_routed_f32(
 // must be a multiple of 256 — caller guarantees this for Q4K tensors.
 kernel void q4k_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -2527,7 +2544,7 @@ kernel void q4k_mv_f32(
     // u64 offsets — task #50: ≥4 GB models have activation/scratch byte
     // offsets that exceed u32.
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
 
     float4 acc4 = float4(0.0f);
@@ -2591,26 +2608,12 @@ kernel void q4k_mv_f32(
 // ~60× slower than the memory-bandwidth ceiling. Math mirrors the scheme_id==5
 // block dequant above (ggml `dequantize_row_q3_K`), so it is bit-identical.
 // Decode-only (m==1), k % 256 == 0 (always true for GGUF Q3_K).
-kernel void q3k_mv_f32(
-    device float* arena         [[buffer(0)]],
-    constant ulong& x_off         [[buffer(1)]],
-    constant ulong& w_off         [[buffer(2)]],
-    constant ulong& dst_off       [[buffer(3)]],
-    constant uint& k_dim          [[buffer(4)]],
-    constant uint& n_dim          [[buffer(5)]],
-    uint gid                     [[thread_position_in_grid]]
-) {
-    if (gid >= n_dim) return;
-
-    const uint nblocks   = k_dim / DQ_QK_K;
+// One `q3k_mv_f32` output column; the routed MoE GEMV shares it.
+inline float q3k_row_dot(device const uchar* w0, device const float* x, uint nblocks) {
     // hmask[QK_K/8] | qs[QK_K/4] | scales[12] | d(f16) = 110
     const uint BLK_BYTES = DQ_QK_K / 8u + DQ_QK_K / 4u + DQ_K_SCALE_SIZE + 2u;
     const uint KMASK1 = 0x03030303u;
     const uint KMASK2 = 0x0f0f0f0fu;
-
-    device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + (ulong)gid * nblocks * BLK_BYTES;
-    device float*       dst = (device float*)((device char*)arena + dst_off);
 
     float4 acc4 = float4(0.0f);
     uint  x_base = 0u;
@@ -2673,7 +2676,27 @@ kernel void q3k_mv_f32(
         x_base += DQ_QK_K;
     }
 
-    dst[gid] = acc4.x + acc4.y + acc4.z + acc4.w;
+    return acc4.x + acc4.y + acc4.z + acc4.w;
+}
+
+kernel void q3k_mv_f32(
+    device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    uint gid                     [[thread_position_in_grid]]
+) {
+    if (gid >= n_dim) return;
+    const uint nblocks   = k_dim / DQ_QK_K;
+    // hmask[QK_K/8] | qs[QK_K/4] | scales[12] | d(f16) = 110
+    const uint BLK_BYTES = DQ_QK_K / 8u + DQ_QK_K / 4u + DQ_K_SCALE_SIZE + 2u;
+    device const float* x   = (device const float*)((device char*)arena + x_off);
+    device const uchar* w0  = wbuf + w_off + (ulong)gid * nblocks * BLK_BYTES;
+    device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = q3k_row_dot(w0, x, nblocks);
 }
 
 // ── Simdgroup-cooperative Q3_K GEMV ────────────────────────────────────────
@@ -2699,6 +2722,7 @@ constant uint Q3K_NR0 = 2u;
 
 kernel void q3k_mv_f32_sg(
     device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -2717,7 +2741,7 @@ kernel void q3k_mv_f32_sg(
     if (first_row >= n_dim) return;
 
     device const float* y_base = (device const float*)((device char*)arena + x_off);
-    device const uchar* w_base = (device const uchar*)arena + w_off;
+    device const uchar* w_base = wbuf + w_off;
     device float*       dst     = (device float*)((device char*)arena + dst_off);
 
     const uint g0    = (uint)tiisg * 8u;      // 0,8,...,248
@@ -2802,6 +2826,7 @@ constant uint Q5K_NR0 = 2u;
 
 kernel void q5k_mv_f32_sg(
     device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -2818,7 +2843,7 @@ kernel void q5k_mv_f32_sg(
     if (first_row >= n_dim) return;
 
     device const float* y_base = (device const float*)((device char*)arena + x_off);
-    device const uchar* w_base = (device const uchar*)arena + w_off;
+    device const uchar* w_base = wbuf + w_off;
     device float*       dst    = (device float*)((device char*)arena + dst_off);
 
     const uint g0   = (uint)tiisg * 8u;      // 0,8,...,248
@@ -2880,6 +2905,7 @@ kernel void q5k_mv_f32_sg(
 // (210 B / 256 elems) and dequantizes in-register. Math mirrors scheme_id==2.
 kernel void q6k_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -2896,7 +2922,7 @@ kernel void q6k_mv_f32(
     const uint BLK_BYTES = ql_len + qh_len + sc_len + 2u; // 210
 
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + (ulong)gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
 
     float acc    = 0.0f;
@@ -2941,29 +2967,10 @@ kernel void q6k_mv_f32(
 // `encode_q6k_mv_f32_sg` (ops.rs) MUST match `Q6K_NSG`.
 constant uint Q6K_NSG = 4u;
 
-kernel void q6k_mv_f32_sg(
-    device float* arena           [[buffer(0)]],
-    constant ulong& x_off         [[buffer(1)]],
-    constant ulong& w_off         [[buffer(2)]],
-    constant ulong& dst_off       [[buffer(3)]],
-    constant uint& k_dim          [[buffer(4)]],
-    constant uint& n_dim          [[buffer(5)]],
-    uint3 tgpig                   [[threadgroup_position_in_grid]],
-    ushort tiisg                  [[thread_index_in_simdgroup]],
-    ushort sgitg                  [[simdgroup_index_in_threadgroup]]
-) {
+// Lane `tiisg`'s share of one Q6_K row · y (`simd_sum` of the lanes is the dot).
+inline float q6k_row_dot_sg(device const uchar* xrow, device const float* y_base, uint nb, ushort tiisg) {
     const ushort kmask1 = 0x03, kmask2 = 0x0C, kmask3 = 0x30, kmask4 = 0xC0;
     const uint BLK_BYTES = 210u;
-    const uint nb = k_dim / DQ_QK_K;
-
-    const uint row_idx = tgpig.x * Q6K_NSG + sgitg;
-    if (row_idx >= n_dim) return;
-
-    device const float* y_base = (device const float*)((device char*)arena + x_off);
-    device const uchar* xrow   = (device const uchar*)arena + w_off
-                               + (ulong)row_idx * nb * BLK_BYTES;
-    device float*       dst     = (device float*)((device char*)arena + dst_off);
-
     const uint tid = (uint)tiisg / 2u;   // 0..15 : super-block partition
     const uint ix  = (uint)tiisg % 2u;   // 0..1  : block parity (even/odd)
     const uint ip  = tid / 8u;           // 0 or 1 : which 128-half
@@ -2996,8 +3003,58 @@ kernel void q6k_mv_f32_sg(
                       + sums[2] * float(sc[4]) + sums[3] * float(sc[6]));
     }
 
-    const float total = simd_sum(sumf);
+    return sumf;
+}
+
+kernel void q6k_mv_f32_sg(
+    device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    uint3 tgpig                   [[threadgroup_position_in_grid]],
+    ushort tiisg                  [[thread_index_in_simdgroup]],
+    ushort sgitg                  [[simdgroup_index_in_threadgroup]]
+) {
+    const uint nb = k_dim / DQ_QK_K;
+    const uint row_idx = tgpig.x * Q6K_NSG + sgitg;
+    if (row_idx >= n_dim) return;
+
+    device const float* y_base = (device const float*)((device char*)arena + x_off);
+    device const uchar* xrow   = wbuf + w_off + (ulong)row_idx * nb * 210u;
+    device float*       dst    = (device float*)((device char*)arena + dst_off);
+
+    const float total = simd_sum(q6k_row_dot_sg(xrow, y_base, nb, tiisg));
     if (tiisg == 0u) dst[row_idx] = total;
+}
+
+// `q6k_mv_f32_sg` plus the residual add of a decode MLP (`FusedMlpDownResidual`).
+kernel void q6k_mv_residual_f32_sg(
+    device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant ulong& res_off       [[buffer(4)]],
+    constant uint& k_dim          [[buffer(5)]],
+    constant uint& n_dim          [[buffer(6)]],
+    uint3 tgpig                   [[threadgroup_position_in_grid]],
+    ushort tiisg                  [[thread_index_in_simdgroup]],
+    ushort sgitg                  [[simdgroup_index_in_threadgroup]]
+) {
+    const uint nb = k_dim / DQ_QK_K;
+    const uint row_idx = tgpig.x * Q6K_NSG + sgitg;
+    if (row_idx >= n_dim) return;
+
+    device const float* y_base = (device const float*)((device char*)arena + x_off);
+    device const uchar* xrow   = wbuf + w_off + (ulong)row_idx * nb * 210u;
+    device float*       dst    = (device float*)((device char*)arena + dst_off);
+
+    const float total = simd_sum(q6k_row_dot_sg(xrow, y_base, nb, tiisg));
+    device const float* res    = (device const float*)((device char*)arena + res_off);
+    if (tiisg == 0u) dst[row_idx] = res[row_idx] + total;
 }
 
 // ── Simdgroup-cooperative Q4_K_M GEMV (8 outputs per simdgroup) ─────────
@@ -3024,6 +3081,7 @@ constant uint Q4K_QS_OFF     = 4u + 12u;
 
 kernel void q4k_mv_f32_sg(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -3052,7 +3110,7 @@ kernel void q4k_mv_f32_sg(
 
     device const float* x_base = (device const float*)((device char*)arena + x_off);
     device float*       dst    = (device float*)((device char*)arena + dst_off);
-    device const uchar* w_base = (device const uchar*)arena + w_off;
+    device const uchar* w_base = wbuf + w_off;
 
     float yl[16];
     float yh[16];
@@ -3194,6 +3252,7 @@ static inline float q4k_block_dot_sg(
 // MUST match (grid = ceil(n/NR0/NSG)*NSG*32, tg = NSG*32).
 kernel void q4k_mv_residual_f32_sg(
     device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -3217,7 +3276,7 @@ kernel void q4k_mv_residual_f32_sg(
     device const float* x_base = (device const float*)((device char*)arena + x_off);
     device float*       dst    = (device float*)((device char*)arena + dst_off);
     device const float* res    = (device const float*)((device char*)arena + res_off);
-    device const uchar* w_base = (device const uchar*)arena + w_off;
+    device const uchar* w_base = wbuf + w_off;
 
     float yl[16];
     float yh[16];
@@ -3259,6 +3318,7 @@ kernel void q4k_mv_residual_f32_sg(
 // peak). Dispatch in `encode_q4k_swiglu_mv_f32_sg` MUST match.
 kernel void q4k_swiglu_mv_f32_sg(
     device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& gate_off      [[buffer(2)]],
     constant ulong& up_off        [[buffer(3)]],
@@ -3281,8 +3341,8 @@ kernel void q4k_swiglu_mv_f32_sg(
 
     device const float* x_base = (device const float*)((device char*)arena + x_off);
     device float*       dst    = (device float*)((device char*)arena + dst_off);
-    device const uchar* g_base = (device const uchar*)arena + gate_off;
-    device const uchar* u_base = (device const uchar*)arena + up_off;
+    device const uchar* g_base = wbuf + gate_off;
+    device const uchar* u_base = wbuf + up_off;
 
     float yl[16];
     float yh[16];
@@ -3320,6 +3380,71 @@ kernel void q4k_swiglu_mv_f32_sg(
     }
 }
 
+// `q4k_swiglu_mv_f32_sg` with the tanh-approximate GeLU (Gemma's GeGLU).
+kernel void q4k_gelu_mv_f32_sg(
+    device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& gate_off      [[buffer(2)]],
+    constant ulong& up_off        [[buffer(3)]],
+    constant ulong& dst_off       [[buffer(4)]],
+    constant uint& k_dim          [[buffer(5)]],
+    constant uint& n_dim          [[buffer(6)]],
+    uint3 tgpig                  [[threadgroup_position_in_grid]],
+    ushort tiisg                 [[thread_index_in_simdgroup]],
+    ushort sgitg                 [[simdgroup_index_in_threadgroup]]
+) {
+    const short ix = (short)(tiisg / 8u);
+    const short it = (short)(tiisg % 8u);
+    const short iq = it / 4;
+    const short ir = it % 4;
+    const uint nb = k_dim / DQ_QK_K;
+
+    const uint NSG = 4u;
+    const uint first_row = (tgpig.x * NSG + sgitg) * Q4K_NR0;
+    if (first_row >= n_dim) return;
+
+    device const float* x_base = (device const float*)((device char*)arena + x_off);
+    device float*       dst    = (device float*)((device char*)arena + dst_off);
+    device const uchar* g_base = wbuf + gate_off;
+    device const uchar* u_base = wbuf + up_off;
+
+    float yl[16];
+    float yh[16];
+    float sumg[Q4K_NR0] = {0.f};
+    float sumu[Q4K_NR0] = {0.f};
+    device const float* y4 = x_base + ix * DQ_QK_K + 64u * iq + 8u * ir;
+
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        float4 sumy = float4(0.f);
+        for (short i = 0; i < 8; ++i) {
+            yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
+            yl[i+8] = y4[i+ 32]; sumy[1] += yl[i+8];
+            yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
+            yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
+        }
+        for (ushort row = 0; row < Q4K_NR0; ++row) {
+            const uint row_idx = first_row + row;
+            if (row_idx >= n_dim) break;
+            device const uchar* gblk = g_base + (row_idx * nb + ib) * Q4K_BLK_BYTES;
+            device const uchar* ublk = u_base + (row_idx * nb + ib) * Q4K_BLK_BYTES;
+            sumg[row] += q4k_block_dot_sg(gblk, yl, yh, sumy, iq, ir);
+            sumu[row] += q4k_block_dot_sg(ublk, yl, yh, sumy, iq, ir);
+        }
+        y4 += 4u * DQ_QK_K;
+    }
+
+    for (ushort row = 0; row < Q4K_NR0; ++row) {
+        const uint row_idx = first_row + row;
+        if (row_idx >= n_dim) break;
+        const float g = simd_sum(sumg[row]);
+        const float u = simd_sum(sumu[row]);
+        if (tiisg == 0u) {
+            dst[row_idx] = u * dq_gelu_tanh(g);
+        }
+    }
+}
+
 // ── Fused Q4_K / Q6_K GEMM (m > 1, prefill) ────────────────────────────────
 //
 // Computes C[m,n] = A[m,k] @ dequant(B)[n,k]^T directly from the packed GGUF
@@ -3336,6 +3461,7 @@ constant uint Q4K_MM_TM = 8u;
 
 kernel void q4k_mm_f32(
     device float* arena    [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off  [[buffer(1)]],
     constant ulong& w_off  [[buffer(2)]],
     constant ulong& dst_off[[buffer(3)]],
@@ -3351,7 +3477,7 @@ kernel void q4k_mm_f32(
     const uint nblocks   = k_dim / DQ_QK_K;
     const uint BLK_BYTES = 144u;        // 2+2+12+128
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off
+    device const uchar* w0  = wbuf + w_off
                             + (ulong)col * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
 
@@ -3440,6 +3566,7 @@ constant uint Q4K_MMX_TG = 64u;
 
 kernel void q4k_mm_f32_xs(
     device float* arena    [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off  [[buffer(1)]],
     constant ulong& w_off  [[buffer(2)]],
     constant ulong& dst_off[[buffer(3)]],
@@ -3463,7 +3590,7 @@ kernel void q4k_mm_f32_xs(
     // barriers below, so give it a valid (duplicate) weight row and drop it at
     // the store.
     const uint colc = min(col, n_dim - 1u);
-    device const uchar* w0 = (device const uchar*)arena + w_off
+    device const uchar* w0 = wbuf + w_off
                            + (ulong)colc * nblocks * BLK_BYTES;
 
     float4 acc[Q4K_MMX_TM];
@@ -3555,6 +3682,7 @@ constant uint Q5K_MMX_TG = 64u;
 
 kernel void q5k_mm_f32_xs(
     device float* arena    [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off  [[buffer(1)]],
     constant ulong& w_off  [[buffer(2)]],
     constant ulong& dst_off[[buffer(3)]],
@@ -3577,7 +3705,7 @@ kernel void q5k_mm_f32_xs(
     // Clamp rather than return: out-of-range columns still have to reach the
     // barriers below. Dropped at the store.
     const uint colc = min(col, n_dim - 1u);
-    device const uchar* w0 = (device const uchar*)arena + w_off
+    device const uchar* w0 = wbuf + w_off
                            + (ulong)colc * nblocks * BLK_BYTES;
 
     float4 acc[Q5K_MMX_TM];
@@ -3656,6 +3784,7 @@ constant uint Q6K_MM_TM = 8u;
 
 kernel void q6k_mm_f32(
     device float* arena    [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off  [[buffer(1)]],
     constant ulong& w_off  [[buffer(2)]],
     constant ulong& dst_off[[buffer(3)]],
@@ -3671,7 +3800,7 @@ kernel void q6k_mm_f32(
     const uint nblocks = k_dim / DQ_QK_K;
     const uint BLK     = 210u;          // 128 ql + 64 qh + 16 sc + 2 d(f16)
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off
+    device const uchar* w0  = wbuf + w_off
                             + (ulong)col * nblocks * BLK;
     device float*       dst = (device float*)((device char*)arena + dst_off);
 
@@ -3734,6 +3863,7 @@ constant uint Q6K_MMX_TG = 64u;
 
 kernel void q6k_mm_f32_xs(
     device float* arena    [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off  [[buffer(1)]],
     constant ulong& w_off  [[buffer(2)]],
     constant ulong& dst_off[[buffer(3)]],
@@ -3756,7 +3886,7 @@ kernel void q6k_mm_f32_xs(
     // Clamp rather than return: out-of-range columns must still reach the
     // barriers. Dropped at the store.
     const uint colc = min(col, n_dim - 1u);
-    device const uchar* w0 = (device const uchar*)arena + w_off
+    device const uchar* w0 = wbuf + w_off
                            + (ulong)colc * nblocks * BLK;
 
     float acc[Q6K_MMX_TM];
@@ -3816,21 +3946,9 @@ kernel void q6k_mm_f32_xs(
 
 // ── Fused IQ4_NL / IQ2_XXS GEMV (m == 1) ───────────────────────────────────
 
-kernel void iq4_nl_mv_f32(
-    device float* arena         [[buffer(0)]],
-    constant ulong& x_off         [[buffer(1)]],
-    constant ulong& w_off         [[buffer(2)]],
-    constant ulong& dst_off       [[buffer(3)]],
-    constant uint& k_dim          [[buffer(4)]],
-    constant uint& n_dim          [[buffer(5)]],
-    uint gid                     [[thread_position_in_grid]]
-) {
-    if (gid >= n_dim) return;
-    const uint nblocks = k_dim / DQ_QK4_NL;
+// One `iq4_nl_mv_f32` output column; the routed MoE GEMV shares it.
+inline float iq4_nl_row_dot(device const uchar* w0, device const float* x, uint nblocks) {
     const uint BLK_BYTES = 18u;
-    device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
-    device float*       dst = (device float*)((device char*)arena + dst_off);
     float acc = 0.0f;
     uint x_idx = 0u;
     for (uint b = 0u; b < nblocks; ++b) {
@@ -3846,25 +3964,31 @@ kernel void iq4_nl_mv_f32(
             acc += x[x_idx++] * (d * float(kvalues_iq4nl_lut[nib]));
         }
     }
-    dst[gid] = acc;
+    return acc;
 }
 
-kernel void iq2_xxs_mv_f32(
+kernel void iq4_nl_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
     constant uint& k_dim          [[buffer(4)]],
     constant uint& n_dim          [[buffer(5)]],
-    device const uchar* iq_lut   [[buffer(6)]],
     uint gid                     [[thread_position_in_grid]]
 ) {
     if (gid >= n_dim) return;
-    const uint nblocks = k_dim / DQ_QK_K;
-    const uint BLK_BYTES = 66u;
+    const uint nblocks = k_dim / DQ_QK4_NL;
+    const uint BLK_BYTES = 18u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = iq4_nl_row_dot(w0, x, nblocks);
+}
+
+// One `iq2_xxs_mv_f32` output column; the routed MoE GEMV shares it.
+inline float iq2_xxs_row_dot(device const uchar* w0, device const float* x, uint nblocks, device const uchar* iq_lut) {
+    const uint BLK_BYTES = 66u;
     float acc = 0.0f;
     uint x_idx = 0u;
     for (uint b = 0u; b < nblocks; ++b) {
@@ -3896,7 +4020,27 @@ kernel void iq2_xxs_mv_f32(
             }
         }
     }
-    dst[gid] = acc;
+    return acc;
+}
+
+kernel void iq2_xxs_mv_f32(
+    device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* iq_lut   [[buffer(6)]],
+    uint gid                     [[thread_position_in_grid]]
+) {
+    if (gid >= n_dim) return;
+    const uint nblocks = k_dim / DQ_QK_K;
+    const uint BLK_BYTES = 66u;
+    device const float* x   = (device const float*)((device char*)arena + x_off);
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
+    device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = iq2_xxs_row_dot(w0, x, nblocks, iq_lut);
 }
 
 // NOTE: the codebook weight-synthesis kernels — synth_matmul_codebook{,_h}
@@ -4006,22 +4150,9 @@ kernel void spline_activation_backward_coeff(
     }
 }
 
-kernel void iq2_xs_mv_f32(
-    device float* arena         [[buffer(0)]],
-    constant ulong& x_off         [[buffer(1)]],
-    constant ulong& w_off         [[buffer(2)]],
-    constant ulong& dst_off       [[buffer(3)]],
-    constant uint& k_dim          [[buffer(4)]],
-    constant uint& n_dim          [[buffer(5)]],
-    device const uchar* iq_lut   [[buffer(6)]],
-    uint gid                     [[thread_position_in_grid]]
-) {
-    if (gid >= n_dim) return;
-    const uint nblocks = k_dim / DQ_QK_K;
+// One `iq2_xs_mv_f32` output column; the routed MoE GEMV shares it.
+inline float iq2_xs_row_dot(device const uchar* w0, device const float* x, uint nblocks, device const uchar* iq_lut) {
     const uint BLK_BYTES = 74u;
-    device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
-    device float*       dst = (device float*)((device char*)arena + dst_off);
     float acc = 0.0f;
     uint x_idx = 0u;
     for (uint b = 0u; b < nblocks; ++b) {
@@ -4048,11 +4179,12 @@ kernel void iq2_xs_mv_f32(
             }
         }
     }
-    dst[gid] = acc;
+    return acc;
 }
 
-kernel void iq3_xxs_mv_f32(
+kernel void iq2_xs_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -4063,10 +4195,16 @@ kernel void iq3_xxs_mv_f32(
 ) {
     if (gid >= n_dim) return;
     const uint nblocks = k_dim / DQ_QK_K;
-    const uint BLK_BYTES = 98u;
+    const uint BLK_BYTES = 74u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = iq2_xs_row_dot(w0, x, nblocks, iq_lut);
+}
+
+// One `iq3_xxs_mv_f32` output column; the routed MoE GEMV shares it.
+inline float iq3_xxs_row_dot(device const uchar* w0, device const float* x, uint nblocks, device const uchar* iq_lut) {
+    const uint BLK_BYTES = 98u;
     float acc = 0.0f;
     uint x_idx = 0u;
     for (uint b = 0u; b < nblocks; ++b) {
@@ -4101,7 +4239,27 @@ kernel void iq3_xxs_mv_f32(
             qs_idx += 8u;
         }
     }
-    dst[gid] = acc;
+    return acc;
+}
+
+kernel void iq3_xxs_mv_f32(
+    device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* iq_lut   [[buffer(6)]],
+    uint gid                     [[thread_position_in_grid]]
+) {
+    if (gid >= n_dim) return;
+    const uint nblocks = k_dim / DQ_QK_K;
+    const uint BLK_BYTES = 98u;
+    device const float* x   = (device const float*)((device char*)arena + x_off);
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
+    device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = iq3_xxs_row_dot(w0, x, nblocks, iq_lut);
 }
 
 // ── Simdgroup-cooperative IQ3_XXS GEMV ──────────────────────────────────────
@@ -4113,6 +4271,7 @@ constant uint IQ3XXS_NSG = 4u;
 
 kernel void iq3_xxs_mv_f32_sg(
     device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -4129,7 +4288,7 @@ kernel void iq3_xxs_mv_f32_sg(
     if (row_idx >= n_dim) return;
 
     device const float* y_base = (device const float*)((device char*)arena + x_off);
-    device const uchar* xrow   = (device const uchar*)arena + w_off + (ulong)row_idx * nb * BLK_BYTES;
+    device const uchar* xrow   = wbuf + w_off + (ulong)row_idx * nb * BLK_BYTES;
     device float*       dst     = (device float*)((device char*)arena + dst_off);
 
     const uint ib32  = (uint)tiisg / 4u;   // 0..7 : 32-element sub-group
@@ -4170,22 +4329,9 @@ kernel void iq3_xxs_mv_f32_sg(
     if (tiisg == 0u) dst[row_idx] = total;
 }
 
-kernel void iq2_s_mv_f32(
-    device float* arena         [[buffer(0)]],
-    constant ulong& x_off         [[buffer(1)]],
-    constant ulong& w_off         [[buffer(2)]],
-    constant ulong& dst_off       [[buffer(3)]],
-    constant uint& k_dim          [[buffer(4)]],
-    constant uint& n_dim          [[buffer(5)]],
-    device const uchar* iq_lut   [[buffer(6)]],
-    uint gid                     [[thread_position_in_grid]]
-) {
-    if (gid >= n_dim) return;
-    const uint nblocks = k_dim / DQ_QK_K;
+// One `iq2_s_mv_f32` output column; the routed MoE GEMV shares it.
+inline float iq2_s_row_dot(device const uchar* w0, device const float* x, uint nblocks, device const uchar* iq_lut) {
     const uint BLK_BYTES = 82u;
-    device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
-    device float*       dst = (device float*)((device char*)arena + dst_off);
     float acc = 0.0f;
     uint x_idx = 0u;
     for (uint b = 0u; b < nblocks; ++b) {
@@ -4217,11 +4363,12 @@ kernel void iq2_s_mv_f32(
             signs_idx += 4u;
         }
     }
-    dst[gid] = acc;
+    return acc;
 }
 
-kernel void iq3_s_mv_f32(
+kernel void iq2_s_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -4232,10 +4379,16 @@ kernel void iq3_s_mv_f32(
 ) {
     if (gid >= n_dim) return;
     const uint nblocks = k_dim / DQ_QK_K;
-    const uint BLK_BYTES = 110u;
+    const uint BLK_BYTES = 82u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = iq2_s_row_dot(w0, x, nblocks, iq_lut);
+}
+
+// One `iq3_s_mv_f32` output column; the routed MoE GEMV shares it.
+inline float iq3_s_row_dot(device const uchar* w0, device const float* x, uint nblocks, device const uchar* iq_lut) {
+    const uint BLK_BYTES = 110u;
     float acc = 0.0f;
     uint x_idx = 0u;
     for (uint b = 0u; b < nblocks; ++b) {
@@ -4279,7 +4432,27 @@ kernel void iq3_s_mv_f32(
             qh_walk += 2u;
         }
     }
-    dst[gid] = acc;
+    return acc;
+}
+
+kernel void iq3_s_mv_f32(
+    device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* iq_lut   [[buffer(6)]],
+    uint gid                     [[thread_position_in_grid]]
+) {
+    if (gid >= n_dim) return;
+    const uint nblocks = k_dim / DQ_QK_K;
+    const uint BLK_BYTES = 110u;
+    device const float* x   = (device const float*)((device char*)arena + x_off);
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
+    device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = iq3_s_row_dot(w0, x, nblocks, iq_lut);
 }
 
 // ── Simdgroup-cooperative IQ3_S GEMV ────────────────────────────────────────
@@ -4291,6 +4464,7 @@ constant uint IQ3S_NSG = 4u;
 
 kernel void iq3_s_mv_f32_sg(
     device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -4307,7 +4481,7 @@ kernel void iq3_s_mv_f32_sg(
     if (row_idx >= n_dim) return;
 
     device const float* y_base = (device const float*)((device char*)arena + x_off);
-    device const uchar* xrow   = (device const uchar*)arena + w_off + (ulong)row_idx * nb * BLK_BYTES;
+    device const uchar* xrow   = wbuf + w_off + (ulong)row_idx * nb * BLK_BYTES;
     device float*       dst     = (device float*)((device char*)arena + dst_off);
 
     const uint ip  = (uint)tiisg / 8u;         // 0..3 (ib32 = ip*2)
@@ -4356,22 +4530,9 @@ kernel void iq3_s_mv_f32_sg(
     if (tiisg == 0u) dst[row_idx] = total;
 }
 
-kernel void iq1_s_mv_f32(
-    device float* arena         [[buffer(0)]],
-    constant ulong& x_off         [[buffer(1)]],
-    constant ulong& w_off         [[buffer(2)]],
-    constant ulong& dst_off       [[buffer(3)]],
-    constant uint& k_dim          [[buffer(4)]],
-    constant uint& n_dim          [[buffer(5)]],
-    device const uchar* iq_lut   [[buffer(6)]],
-    uint gid                     [[thread_position_in_grid]]
-) {
-    if (gid >= n_dim) return;
-    const uint nblocks = k_dim / DQ_QK_K;
+// One `iq1_s_mv_f32` output column; the routed MoE GEMV shares it.
+inline float iq1_s_row_dot(device const uchar* w0, device const float* x, uint nblocks, device const uchar* iq_lut) {
     const uint BLK_BYTES = 50u;
-    device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
-    device float*       dst = (device float*)((device char*)arena + dst_off);
     float acc = 0.0f;
     uint x_idx = 0u;
     for (uint b = 0u; b < nblocks; ++b) {
@@ -4396,11 +4557,12 @@ kernel void iq1_s_mv_f32(
             qs_idx += 4u;
         }
     }
-    dst[gid] = acc;
+    return acc;
 }
 
-kernel void iq1_m_mv_f32(
+kernel void iq1_s_mv_f32(
     device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off         [[buffer(1)]],
     constant ulong& w_off         [[buffer(2)]],
     constant ulong& dst_off       [[buffer(3)]],
@@ -4411,10 +4573,16 @@ kernel void iq1_m_mv_f32(
 ) {
     if (gid >= n_dim) return;
     const uint nblocks = k_dim / DQ_QK_K;
-    const uint BLK_BYTES = 56u;
+    const uint BLK_BYTES = 50u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
     device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = iq1_s_row_dot(w0, x, nblocks, iq_lut);
+}
+
+// One `iq1_m_mv_f32` output column; the routed MoE GEMV shares it.
+inline float iq1_m_row_dot(device const uchar* w0, device const float* x, uint nblocks, device const uchar* iq_lut) {
+    const uint BLK_BYTES = 56u;
     float acc = 0.0f;
     uint x_idx = 0u;
     for (uint b = 0u; b < nblocks; ++b) {
@@ -4464,7 +4632,27 @@ kernel void iq1_m_mv_f32(
             qh_walk += 2u;
         }
     }
-    dst[gid] = acc;
+    return acc;
+}
+
+kernel void iq1_m_mv_f32(
+    device float* arena         [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* iq_lut   [[buffer(6)]],
+    uint gid                     [[thread_position_in_grid]]
+) {
+    if (gid >= n_dim) return;
+    const uint nblocks = k_dim / DQ_QK_K;
+    const uint BLK_BYTES = 56u;
+    device const float* x   = (device const float*)((device char*)arena + x_off);
+    device const uchar* w0  = wbuf + w_off + gid * nblocks * BLK_BYTES;
+    device float*       dst = (device float*)((device char*)arena + dst_off);
+    dst[gid] = iq1_m_row_dot(w0, x, nblocks, iq_lut);
 }
 
 // ── Fused decode-layer MLP kernels (m == 1) ────────────────────────────────
@@ -4579,10 +4767,11 @@ inline float q5_0_gemv_row_f32(device const float* x, device const uchar* w0, ui
             uint xh1 = ((qh >> (j + 16u)) & 0x01u) << 4u;
             float w0v = d * float(int((bx & 0x0Fu) | xh0) - 16);
             float w1v = d * float(int((bx >> 4) | xh1) - 16);
-            acc += x[x_idx] * w0v;
-            acc += x[x_idx + 1u] * w1v;
-            x_idx += 2u;
+            // Low nibbles are elements 0..15 of the block, high ones 16..31.
+            acc += x[x_idx + j] * w0v;
+            acc += x[x_idx + j + 16u] * w1v;
         }
+        x_idx += 32u;
     }
     return acc;
 }
@@ -4594,6 +4783,7 @@ inline float q5_0_gemv_row_f32(device const float* x, device const uchar* w0, ui
 // (gate matmul, up matmul, silu, elementwise mul) with one.
 kernel void q4k_swiglu_mv_f32(
     device float* arena       [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off     [[buffer(1)]],
     constant ulong& gate_off  [[buffer(2)]],
     constant ulong& up_off    [[buffer(3)]],
@@ -4606,8 +4796,8 @@ kernel void q4k_swiglu_mv_f32(
     const uint nblocks = k_dim / DQ_QK_K;
     const uint BLK_BYTES = 144u;
     device const float* x  = (device const float*)((device char*)arena + x_off);
-    device const uchar* wg = (device const uchar*)arena + gate_off + (ulong)gid * nblocks * BLK_BYTES;
-    device const uchar* wu = (device const uchar*)arena + up_off   + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* wg = wbuf + gate_off + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* wu = wbuf + up_off   + (ulong)gid * nblocks * BLK_BYTES;
     device float* dst       = (device float*)((device char*)arena + dst_off);
     float gate = q4k_gemv_row_f32(x, wg, nblocks);
     float up   = q4k_gemv_row_f32(x, wu, nblocks);
@@ -4619,6 +4809,7 @@ kernel void q4k_swiglu_mv_f32(
 //   dst[i] = up[i] * gelu_approx(gate[i])
 kernel void q4k_gelu_mv_f32(
     device float* arena       [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off     [[buffer(1)]],
     constant ulong& gate_off  [[buffer(2)]],
     constant ulong& up_off    [[buffer(3)]],
@@ -4631,21 +4822,19 @@ kernel void q4k_gelu_mv_f32(
     const uint nblocks = k_dim / DQ_QK_K;
     const uint BLK_BYTES = 144u;
     device const float* x  = (device const float*)((device char*)arena + x_off);
-    device const uchar* wg = (device const uchar*)arena + gate_off + (ulong)gid * nblocks * BLK_BYTES;
-    device const uchar* wu = (device const uchar*)arena + up_off   + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* wg = wbuf + gate_off + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* wu = wbuf + up_off   + (ulong)gid * nblocks * BLK_BYTES;
     device float* dst       = (device float*)((device char*)arena + dst_off);
     float gate = q4k_gemv_row_f32(x, wg, nblocks);
     float up   = q4k_gemv_row_f32(x, wu, nblocks);
-    const float kAlpha = 0.044715f;
-    const float kSqrt2OverPi = 0.7978845608f;
-    float x3 = gate * gate * gate;
-    float gelu = 0.5f * gate * (1.0f + tanh(kSqrt2OverPi * (gate + kAlpha * x3)));
+    float gelu = dq_gelu_tanh(gate);
     dst[gid] = up * gelu;
 }
 
 // Fused gate+up Q5_0 GEMV with SwiGLU epilogue (Gemma 270M gate_up at hidden=640).
 kernel void q5_0_swiglu_mv_f32(
     device float* arena       [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off     [[buffer(1)]],
     constant ulong& gate_off  [[buffer(2)]],
     constant ulong& up_off    [[buffer(3)]],
@@ -4658,8 +4847,8 @@ kernel void q5_0_swiglu_mv_f32(
     const uint nblocks = (k_dim + 31u) / 32u;
     const uint BLK_BYTES = 22u;
     device const float* x  = (device const float*)((device char*)arena + x_off);
-    device const uchar* wg = (device const uchar*)arena + gate_off + (ulong)gid * nblocks * BLK_BYTES;
-    device const uchar* wu = (device const uchar*)arena + up_off   + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* wg = wbuf + gate_off + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* wu = wbuf + up_off   + (ulong)gid * nblocks * BLK_BYTES;
     device float* dst       = (device float*)((device char*)arena + dst_off);
     float gate = q5_0_gemv_row_f32(x, wg, nblocks);
     float up   = q5_0_gemv_row_f32(x, wu, nblocks);
@@ -4669,6 +4858,7 @@ kernel void q5_0_swiglu_mv_f32(
 // Fused gate+up Q5_0 GEMV with GELU-approx epilogue.
 kernel void q5_0_gelu_mv_f32(
     device float* arena       [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off     [[buffer(1)]],
     constant ulong& gate_off  [[buffer(2)]],
     constant ulong& up_off    [[buffer(3)]],
@@ -4681,15 +4871,12 @@ kernel void q5_0_gelu_mv_f32(
     const uint nblocks = (k_dim + 31u) / 32u;
     const uint BLK_BYTES = 22u;
     device const float* x  = (device const float*)((device char*)arena + x_off);
-    device const uchar* wg = (device const uchar*)arena + gate_off + (ulong)gid * nblocks * BLK_BYTES;
-    device const uchar* wu = (device const uchar*)arena + up_off   + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* wg = wbuf + gate_off + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* wu = wbuf + up_off   + (ulong)gid * nblocks * BLK_BYTES;
     device float* dst       = (device float*)((device char*)arena + dst_off);
     float gate = q5_0_gemv_row_f32(x, wg, nblocks);
     float up   = q5_0_gemv_row_f32(x, wu, nblocks);
-    const float kAlpha = 0.044715f;
-    const float kSqrt2OverPi = 0.7978845608f;
-    float x3 = gate * gate * gate;
-    float gelu = 0.5f * gate * (1.0f + tanh(kSqrt2OverPi * (gate + kAlpha * x3)));
+    float gelu = dq_gelu_tanh(gate);
     dst[gid] = up * gelu;
 }
 
@@ -4698,6 +4885,7 @@ kernel void q5_0_gelu_mv_f32(
 // Replaces the down matmul + residual-add elementwise with one dispatch.
 kernel void q4k_mv_residual_f32(
     device float* arena       [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off     [[buffer(1)]],
     constant ulong& w_off     [[buffer(2)]],
     constant ulong& dst_off   [[buffer(3)]],
@@ -4710,7 +4898,7 @@ kernel void q4k_mv_residual_f32(
     const uint nblocks = k_dim / DQ_QK_K;
     const uint BLK_BYTES = 144u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + (ulong)gid * nblocks * BLK_BYTES;
     device float* dst        = (device float*)((device char*)arena + dst_off);
     device const float* res = (device const float*)((device char*)arena + res_off);
     float acc = q4k_gemv_row_f32(x, w0, nblocks);
@@ -4721,6 +4909,7 @@ kernel void q4k_mv_residual_f32(
 // Fused down_proj + residual add (Q6_K, m == 1).
 kernel void q6k_mv_residual_f32(
     device float* arena       [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off     [[buffer(1)]],
     constant ulong& w_off     [[buffer(2)]],
     constant ulong& dst_off   [[buffer(3)]],
@@ -4733,7 +4922,7 @@ kernel void q6k_mv_residual_f32(
     const uint nblocks = k_dim / DQ_QK_K;
     const uint BLK = 210u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + (ulong)gid * nblocks * BLK;
+    device const uchar* w0  = wbuf + w_off + (ulong)gid * nblocks * BLK;
     device float* dst        = (device float*)((device char*)arena + dst_off);
     device const float* res = (device const float*)((device char*)arena + res_off);
     float acc = q6k_gemv_row_f32(x, w0, nblocks);
@@ -4743,6 +4932,7 @@ kernel void q6k_mv_residual_f32(
 // Fused down_proj + residual add (Q5_0, m == 1).
 kernel void q5_0_mv_residual_f32(
     device float* arena       [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
     constant ulong& x_off     [[buffer(1)]],
     constant ulong& w_off     [[buffer(2)]],
     constant ulong& dst_off   [[buffer(3)]],
@@ -4755,7 +4945,7 @@ kernel void q5_0_mv_residual_f32(
     const uint nblocks = (k_dim + 31u) / 32u;
     const uint BLK_BYTES = 22u;
     device const float* x   = (device const float*)((device char*)arena + x_off);
-    device const uchar* w0  = (device const uchar*)arena + w_off + (ulong)gid * nblocks * BLK_BYTES;
+    device const uchar* w0  = wbuf + w_off + (ulong)gid * nblocks * BLK_BYTES;
     device float* dst        = (device float*)((device char*)arena + dst_off);
     device const float* res = (device const float*)((device char*)arena + res_off);
     float acc = q5_0_gemv_row_f32(x, w0, nblocks);
@@ -5636,3 +5826,198 @@ kernel void q2_0_mv_residual_f32_sg(
         }
     }
 }
+
+// ── Simdgroup-cooperative IQ4_XS GEMV (m == 1) ─────────────────────────────
+// Same dequant as the `dequant_gguf` IQ4_XS branch (f16 d | u16 scales_h |
+// 4 scales_l | 128 qs per 256 elements). One row per simdgroup: lane `l` owns
+// sub-block `l / 4` and its qs bytes `4 (l % 4) ..+3` — elements j (low
+// nibble) and j + 16 (high) — so a block's 136 bytes are read by all 32 lanes
+// together; `simd_sum` reduces the row. Without it the m == 1 path dequantized
+// the whole matrix to f32 first (the 2304 × 201024 LM head of the low-bit
+// Inkling-2 GGUFs: ~29 ms a token, 8× its Q8_0 GEMV).
+constant uint IQ4XS_NSG = 4u;
+
+kernel void iq4_xs_mv_f32_sg(
+    device float* arena           [[buffer(0)]],
+    device const uchar* wbuf      [[buffer(20)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint sgid                     [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid * IQ4XS_NSG + sgid;
+    if (row >= n_dim) return;
+    const uint nblocks = k_dim / DQ_QK_K;
+    device const float* x = (device const float*)((device char*)arena + x_off);
+    device const uchar* w0 = wbuf + w_off + ulong(row) * nblocks * 136u;
+    const uint ib = lane / 4u, j0 = 4u * (lane % 4u);
+    float acc = 0.0f;
+    for (uint b = 0u; b < nblocks; ++b) {
+        device const uchar* blk = w0 + b * 136u;
+        float d = dq_read_f16(blk, 0u);
+        uint scales_h = uint(blk[2]) | (uint(blk[3]) << 8u);
+        uint lo = (uint(blk[4u + ib / 2u]) >> (4u * (ib % 2u))) & 0xFu;
+        uint hi = (scales_h >> (2u * ib)) & 0x3u;
+        float dl = d * float(int(lo | (hi << 4u)) - 32);
+        device const uchar* qs = blk + 8u + 16u * ib + j0;
+        device const float* xb = x + b * DQ_QK_K + 32u * ib + j0;
+        float4 wl = float4(float(kvalues_iq4nl_lut[qs[0] & 0x0Fu]), float(kvalues_iq4nl_lut[qs[1] & 0x0Fu]),
+                           float(kvalues_iq4nl_lut[qs[2] & 0x0Fu]), float(kvalues_iq4nl_lut[qs[3] & 0x0Fu]));
+        float4 wh = float4(float(kvalues_iq4nl_lut[qs[0] >> 4]), float(kvalues_iq4nl_lut[qs[1] >> 4]),
+                           float(kvalues_iq4nl_lut[qs[2] >> 4]), float(kvalues_iq4nl_lut[qs[3] >> 4]));
+        acc += dl * (dot(wl, *(device const float4*)xb) + dot(wh, *(device const float4*)(xb + 16u)));
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        device float* dst = (device float*)((device char*)arena + dst_off);
+        dst[row] = acc;
+    }
+}
+
+// BF16 GEMV (GGUF `BF16` [n, k] row-major, the upper half of each f32), m == 1.
+// One row per simdgroup; lane `l` reads 8 weights (16 bytes) at a time from
+// `8 l`, striding 256, so a row is read by all 32 lanes together. The weight
+// is bound at buffer 6 — the arena or the shared weight buffer. `k % 8 == 0`.
+// Before it a packed BF16 LM head had no Metal path at all (Inkling-2's
+// Q8_K_XL: 2304 × 201024, widened to 1.85 GB of f32 to stay on the GPU).
+constant uint BF16_MV_NSG = 4u;
+
+kernel void bf16_mv_f32_sg(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* wbuf      [[buffer(6)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint sgid                     [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid * BF16_MV_NSG + sgid;
+    if (row >= n_dim) return;
+    device const float4* x = (device const float4*)((device char*)arena + x_off);
+    device const uint4* w = (device const uint4*)(wbuf + w_off + ulong(row) * k_dim * 2u);
+    float acc = 0.0f;
+    for (uint i = lane; i < k_dim / 8u; i += 32u) {
+        uint4 p = w[i];
+        float4 lo = float4(as_type<float>(p.x << 16), as_type<float>(p.x & 0xFFFF0000u),
+                           as_type<float>(p.y << 16), as_type<float>(p.y & 0xFFFF0000u));
+        float4 hi = float4(as_type<float>(p.z << 16), as_type<float>(p.z & 0xFFFF0000u),
+                           as_type<float>(p.w << 16), as_type<float>(p.w & 0xFFFF0000u));
+        acc += dot(lo, x[2u * i]) + dot(hi, x[2u * i + 1u]);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        device float* dst = (device float*)((device char*)arena + dst_off);
+        dst[row] = acc;
+    }
+}
+
+// ── Routed MoE GEMVs for the K-quant / IQ / Q2_0 / MXFP4 expert banks ───────
+// Same contract as `q8_0_mv_routed_f32`: one dispatch over (column, row), row
+// `r` against expert `expert_idx[r]` read on the GPU, so no host sync. Each
+// column is the `*_row_dot` the single-matrix GEMV of that scheme uses.
+
+// One MXFP4 output column (ggml `block_mxfp4`: E8M0 scale + 16 nibbles, low
+// nibbles are elements 0..15, high ones 16..31), as the `dequant_gguf` branch.
+inline float mxfp4_row_dot(device const uchar* w0, device const float* x, uint nblocks) {
+    const float FP4[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    float acc = 0.0f;
+    for (uint b = 0u; b < nblocks; ++b) {
+        device const uchar* blk = w0 + b * 17u;
+        uchar e = blk[0];
+        float s = e == 0xFFu ? 0.0f : exp2(float(int(uint(e)) - 127));
+        device const float* xb = x + b * 32u;
+        float part = 0.0f;
+        for (uint j = 0u; j < 16u; ++j) {
+            uchar bx = blk[1u + j];
+            part += xb[j] * FP4[bx & 0x0Fu] + xb[j + 16u] * FP4[bx >> 4];
+        }
+        acc += s * part;
+    }
+    return acc;
+}
+
+// One ggml Q2_0 output column (f16 d | 16 two-bit bytes = 18 bytes / 64
+// elements, value `(q - 1) * d`), as the `dequant_gguf` branch for id 32.
+inline float q2_0_g64_row_dot(device const uchar* w0, device const float* x, uint nblocks) {
+    float acc = 0.0f;
+    for (uint b = 0u; b < nblocks; ++b) {
+        uint off = b * 18u;
+        float d = dq_read_f16(w0, off);
+        device const uchar* qs = w0 + off + 2u;
+        device const float* xb = x + b * 64u;
+        float part = 0.0f;
+        for (uint i = 0u; i < 16u; ++i) {
+            uint q = uint(qs[i]);
+            float4 v = float4(float(q & 3u), float((q >> 2) & 3u),
+                              float((q >> 4) & 3u), float(q >> 6)) - 1.0f;
+            part += dot(v, *(device const float4*)(xb + 4u * i));
+        }
+        acc += d * part;
+    }
+    return acc;
+}
+
+// One BF16 output column (GGUF `BF16`: the upper half of each f32), four
+// values a step; the routed bank kernel's `k_dim % 4 == 0`.
+inline float bf16_row_dot(device const uchar* w0, device const float* x, uint k) {
+    device const ushort* w = (device const ushort*)w0;
+    float4 acc = float4(0.0f);
+    for (uint i = 0u; i < k; i += 4u) {
+        float4 wv = float4(as_type<float>(uint(w[i]) << 16), as_type<float>(uint(w[i + 1u]) << 16),
+                           as_type<float>(uint(w[i + 2u]) << 16), as_type<float>(uint(w[i + 3u]) << 16));
+        acc += wv * *(device const float4*)(x + i);
+    }
+    return acc.x + acc.y + acc.z + acc.w;
+}
+
+// `ARGS` is the `ROW_DOT` call: `(w0, x, nblocks)`, plus `iq_lut` for codebooks.
+#define DQ_MV_ROUTED(NAME, ROW_DOT, QK, BLK, ARGS)                               \
+kernel void NAME(                                                                \
+    device float* arena           [[buffer(0)]],                                 \
+    constant ulong& x_off         [[buffer(1)]],                                 \
+    constant ulong& w_off         [[buffer(2)]],                                 \
+    constant ulong& dst_off       [[buffer(3)]],                                 \
+    constant uint& k_dim          [[buffer(4)]],                                 \
+    constant uint& n_dim          [[buffer(5)]],                                 \
+    device const uchar* wbuf      [[buffer(6)]],                                 \
+    constant ulong& idx_off       [[buffer(7)]],                                 \
+    constant ulong& slab_bytes    [[buffer(8)]],                                 \
+    constant uint& n_experts      [[buffer(9)]],                                 \
+    device const uchar* iq_lut    [[buffer(10)]],                                \
+    uint2 gid                     [[thread_position_in_grid]]                    \
+) {                                                                              \
+    const uint col = gid.x, row = gid.y;                                         \
+    if (col >= n_dim) return;                                                    \
+    device const float* idx = (device const float*)((device char*)arena + idx_off); \
+    device float* dst = (device float*)((device char*)arena + dst_off) + row * n_dim; \
+    const uint e = uint(idx[row]);                                               \
+    if (e >= n_experts) { dst[col] = 0.0f; return; }                             \
+    device const float* x = (device const float*)((device char*)arena + x_off) + row * k_dim; \
+    const uint nblocks = k_dim / (QK);                                           \
+    device const uchar* w0 = wbuf + w_off + ulong(e) * slab_bytes                \
+        + ulong(col) * nblocks * (BLK);                                          \
+    dst[col] = ROW_DOT ARGS;                                                     \
+}
+
+DQ_MV_ROUTED(q3k_mv_routed_f32, q3k_row_dot, DQ_QK_K, 110u, (w0, x, nblocks))
+DQ_MV_ROUTED(iq4_nl_mv_routed_f32, iq4_nl_row_dot, 32u, 18u, (w0, x, nblocks))
+DQ_MV_ROUTED(mxfp4_mv_routed_f32, mxfp4_row_dot, 32u, 17u, (w0, x, nblocks))
+DQ_MV_ROUTED(q2_0_g64_mv_routed_f32, q2_0_g64_row_dot, 64u, 18u, (w0, x, nblocks))
+DQ_MV_ROUTED(iq2_xxs_mv_routed_f32, iq2_xxs_row_dot, DQ_QK_K, 66u, (w0, x, nblocks, iq_lut))
+DQ_MV_ROUTED(iq2_xs_mv_routed_f32, iq2_xs_row_dot, DQ_QK_K, 74u, (w0, x, nblocks, iq_lut))
+DQ_MV_ROUTED(iq2_s_mv_routed_f32, iq2_s_row_dot, DQ_QK_K, 82u, (w0, x, nblocks, iq_lut))
+DQ_MV_ROUTED(iq3_xxs_mv_routed_f32, iq3_xxs_row_dot, DQ_QK_K, 98u, (w0, x, nblocks, iq_lut))
+DQ_MV_ROUTED(iq3_s_mv_routed_f32, iq3_s_row_dot, DQ_QK_K, 110u, (w0, x, nblocks, iq_lut))
+DQ_MV_ROUTED(iq1_s_mv_routed_f32, iq1_s_row_dot, DQ_QK_K, 50u, (w0, x, nblocks, iq_lut))
+DQ_MV_ROUTED(iq1_m_mv_routed_f32, iq1_m_row_dot, DQ_QK_K, 56u, (w0, x, nblocks, iq_lut))
+DQ_MV_ROUTED(bf16_mv_routed_f32, bf16_row_dot, 1u, 2u, (w0, x, nblocks))

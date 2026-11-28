@@ -146,7 +146,7 @@ let mut opt = AdamW::new(3e-4);
 let (loss, _) = f.train_step(&mut opt, &[("x", &xs)]);
 ```
 
-`Adam`, `Muon`, `AdamW`, `Lion`, `Sgd`, `Optimizer`, and `LrSchedule` are re-exported.
+`Adam`, `Muon`, `MuonAdamW`, `AdamW`, `Lion`, `Sgd`, `Optimizer`, and `LrSchedule` are re-exported.
 
 ### Several devices at once
 

@@ -50,6 +50,20 @@ pub trait LmRunner: Send {
     /// Run prefill on `prompt_ids` and return last-token logits.
     fn predict_logits(&mut self, prompt_ids: &[u32]) -> anyhow::Result<Vec<f32>>;
 
+    /// The logits after each of `new` following `prefix` (row `i`: after
+    /// `new[..=i]`): what a speculative decoder checks its drafts with. The
+    /// default asks [`Self::predict_logits`] token by token; a runner that
+    /// can feed several tokens a run overrides it.
+    fn extend_logits(&mut self, prefix: &[u32], new: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let mut ctx = prefix.to_vec();
+        let mut out = Vec::with_capacity(new.len());
+        for &t in new {
+            ctx.push(t);
+            out.push(self.predict_logits(&ctx)?);
+        }
+        Ok(out)
+    }
+
     /// Generate up to `n_new` tokens after `prompt_ids` using greedy
     /// (argmax) sampling. The default impl re-prefills on the full
     /// context each step — per-family runners should override with

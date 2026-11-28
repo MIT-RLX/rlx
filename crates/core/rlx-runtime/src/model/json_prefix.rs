@@ -5,6 +5,12 @@
 //! Whether text so far can begin one JSON value, a character at a time:
 //! what JSON-constrained decoding keeps a candidate token by.
 
+/// JSON's whitespace: space, tab, line feed, carriage return (not every
+/// Unicode space — a vertical tab would not parse).
+pub(crate) fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
 /// What the parser is in the middle of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -120,12 +126,12 @@ impl JsonPrefix {
         match self.mode {
             Mode::Value => self.value(c),
             Mode::ArrayStart => match c {
-                c if c.is_whitespace() => true,
+                c if is_space(c) => true,
                 ']' => self.close(),
                 c => self.value(c),
             },
             Mode::AfterValue => match c {
-                c if c.is_whitespace() => true,
+                c if is_space(c) => true,
                 ',' => {
                     self.mode = if self.stack.last() == Some(&true) {
                         Mode::Key { first: false }
@@ -139,7 +145,7 @@ impl JsonPrefix {
                 _ => false,
             },
             Mode::Key { first } => match c {
-                c if c.is_whitespace() => true,
+                c if is_space(c) => true,
                 '"' => {
                     self.mode = Mode::Str {
                         key: true,
@@ -152,7 +158,7 @@ impl JsonPrefix {
                 _ => false,
             },
             Mode::Colon => match c {
-                c if c.is_whitespace() => true,
+                c if is_space(c) => true,
                 ':' => {
                     self.mode = Mode::Value;
                     true
@@ -216,7 +222,7 @@ impl JsonPrefix {
                 }
                 true
             }
-            Mode::Done => c.is_whitespace(),
+            Mode::Done => is_space(c),
             Mode::Num(_) => unreachable!("handled above"),
         }
     }
@@ -224,7 +230,7 @@ impl JsonPrefix {
     /// The start of a value.
     fn value(&mut self, c: char) -> bool {
         match c {
-            c if c.is_whitespace() => true,
+            c if is_space(c) => true,
             '{' => {
                 self.stack.push(true);
                 self.mode = Mode::Key { first: true };
@@ -345,6 +351,8 @@ mod tests {
             r#"{"a": 1,}"#,
             "{} {}",
             "\"a\nb\"",
+            "[1,\u{b}2]",
+            "\u{a0}1",
         ] {
             assert!(!accepts(s), "{s}");
         }

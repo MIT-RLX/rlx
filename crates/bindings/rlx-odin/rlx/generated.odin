@@ -249,6 +249,7 @@ foreign lib {
 	rlx_model_transcribe :: proc(a0: rawptr, a1: rawptr, a2: uint, a3: u32, a4: cstring, a5: rawptr) -> i32 ---
 	rlx_model_synthesize :: proc(a0: rawptr, a1: cstring, a2: cstring, a3: rawptr, a4: rawptr) -> i32 ---
 	rlx_model_embed :: proc(a0: rawptr, a1: rawptr, a2: uint, a3: cstring, a4: rawptr) -> i32 ---
+	rlx_model_solve :: proc(a0: rawptr, a1: cstring, a2: cstring, a3: rawptr) -> i32 ---
 	rlx_graph_input :: proc(a0: rawptr, a1: cstring, a2: rawptr, a3: uint, a4: cstring, a5: rawptr) -> i32 ---
 	rlx_graph_param :: proc(a0: rawptr, a1: cstring, a2: rawptr, a3: uint, a4: cstring, a5: rawptr) -> i32 ---
 	rlx_graph_constant :: proc(a0: rawptr, a1: f64, a2: cstring, a3: rawptr) -> i32 ---
@@ -2397,6 +2398,20 @@ model_embed :: proc(self: Model, texts: []string, options: string = "") -> (json
 	defer delete(a_options)
 	o0: rawptr
 	if rc := rlx_model_embed(rawptr(self), raw_data(a_texts), uint(len(texts)), a_options, &o0); rc != 0 {
+		return {}, Error(rc)
+	}
+	return take_json(o0), .None
+}
+
+// The answer to JSON `params` (any JSON), for a package whose program
+// answers `solve`.
+model_solve :: proc(self: Model, params: string, options: string = "") -> (json.Value, Error) {
+	a_params := opt_cstring(params)
+	defer delete(a_params)
+	a_options := opt_cstring(options)
+	defer delete(a_options)
+	o0: rawptr
+	if rc := rlx_model_solve(rawptr(self), a_params, a_options, &o0); rc != 0 {
 		return {}, Error(rc)
 	}
 	return take_json(o0), .None

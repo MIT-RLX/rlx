@@ -14,26 +14,28 @@ use crate::host_staging::F32HostSlot;
 use crate::kernels::{
     activation_backward_kernel, ada_layer_norm_backward_kernel, ada_layer_norm_kernel,
     argmax_kernel, attention_bwd_kernel, attention_bwd_small_kernel, attention_kernel,
-    attention_row_kernel, attention_warp_kernel, attention_warp_split_kernel,
-    attention_wmma_d128_kernel, attention_wmma_kernel, axial_rope2d_kernel,
-    batch_elementwise_region_kernel, batch_norm_inference_bwd_beta_kernel,
-    batch_norm_inference_bwd_gamma_kernel, batch_norm_inference_bwd_input_kernel,
-    batch_norm_inference_kernel, binary_broadcast_kernel, binary_c64_kernel, binary_kernel,
-    compare_kernel, complex_cast_kernel, complex_norm_sq_backward_kernel, complex_norm_sq_kernel,
-    concat_kernel, conjugate_c64_kernel, conv_bias_act_epilogue_kernel, conv_transpose2d_kernel,
+    attention_mma_precise_d128_kernel, attention_mma_precise_kernel, attention_row_kernel,
+    attention_warp_kernel, attention_warp_split_kernel, attention_wmma_d128_kernel,
+    attention_wmma_kernel, axial_rope2d_kernel, batch_elementwise_region_kernel,
+    batch_norm_inference_bwd_beta_kernel, batch_norm_inference_bwd_gamma_kernel,
+    batch_norm_inference_bwd_input_kernel, batch_norm_inference_kernel, binary_broadcast_kernel,
+    binary_c64_kernel, binary_kernel, compare_kernel, complex_cast_kernel,
+    complex_norm_sq_backward_kernel, complex_norm_sq_kernel, concat_group_kernel,
+    conjugate_c64_kernel, conv_bias_act_epilogue_kernel, conv_transpose2d_kernel,
     conv_transpose3d_kernel, conv1d_kernel, conv2d_backward_input_kernel,
     conv2d_backward_weight_kernel, conv2d_kernel, conv3d_backward_input_kernel,
     conv3d_backward_weight_kernel, conv3d_kernel, copy_kernel, copy_sanitize_kernel,
-    cum_scan_kernel, cumsum_backward_kernel, cumsum_kernel, dequant_matmul_kernel,
-    dequant_matmul_mlx_gemm_kernel, dequant_matmul_mlx_gemv_kernel, dequant_matmul_mlx_kernel,
-    dequantize_i8_kernel, dispatch_grid_1d, dispatch_grid_prologue_nchw, elementwise_region_kernel,
-    expand_kernel, fake_quantize_backward_kernel, fake_quantize_ema_kernel,
-    fake_quantize_fixed_kernel, fake_quantize_lsq_bwd_scale_kernel, fake_quantize_lsq_bwd_x_kernel,
-    fake_quantize_perbatch_kernel, fft_butterfly_stage_kernel, fma_kernel, fused_attn_kernel,
-    fused_binary_unary_kernel, fused_residual_ln_kernel, fused_residual_rms_norm_kernel,
-    fused_swiglu_kernel, gated_delta_net_kernel, gated_residual_backward_kernel,
-    gated_residual_kernel, gather_axis_kernel, gather_backward_kernel, gather_elements_kernel,
-    gather_kernel, gather_nd_kernel, group_norm_apply_kernel, group_norm_bwd_beta_kernel,
+    cum_scan_kernel, cumscan_row_kernel, cumsum_backward_kernel, cumsum_kernel,
+    dequant_matmul_kernel, dequant_matmul_mlx_gemm_kernel, dequant_matmul_mlx_gemv_kernel,
+    dequant_matmul_mlx_kernel, dequantize_i8_kernel, dispatch_grid_1d, dispatch_grid_prologue_nchw,
+    elementwise_region_kernel, expand_kernel, fake_quantize_backward_kernel,
+    fake_quantize_ema_kernel, fake_quantize_fixed_kernel, fake_quantize_lsq_bwd_scale_kernel,
+    fake_quantize_lsq_bwd_x_kernel, fake_quantize_perbatch_kernel, fft_butterfly_stage_kernel,
+    fma_kernel, fused_attn_kernel, fused_binary_unary_kernel, fused_residual_ln_kernel,
+    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_kernel,
+    gated_residual_backward_kernel, gated_residual_kernel, gather_axis_kernel,
+    gather_backward_kernel, gather_binary_kernel, gather_elements_kernel, gather_kernel,
+    gather_nd_kernel, group_norm_apply_kernel, group_norm_bwd_beta_kernel,
     group_norm_bwd_gamma_kernel, group_norm_bwd_input_kernel, group_norm_kernel,
     group_norm_stats_kernel, grouped_matmul_kernel, im2col_kernel, interpolate3d_kernel,
     kimi_delta_chunk_kernel, kv_append_kernel, layer_norm_bwd_gamma_kernel,
@@ -43,8 +45,8 @@ use crate::kernels::{
     pool2d_kernel, pool3d_kernel, q_conv2d_kernel, q_matmul_kernel, quantize_i8_kernel,
     reduce_kernel, relu_backward_kernel, resize_nearest_2x_kernel, rms_norm_backward_kernel,
     rms_norm_bwd_zero_kernel, rope_backward_kernel, rope_kernel, round_to_format_kernel,
-    sample_kernel, scatter_add_acc_kernel, scatter_add_zero_kernel, scatter_elements_kernel,
-    scatter_nd_reduce_kernel, selective_scan_kernel, slice_kernel,
+    sample_kernel, sample_row_kernel, scatter_add_acc_kernel, scatter_add_zero_kernel,
+    scatter_elements_kernel, scatter_nd_reduce_kernel, selective_scan_kernel, slice_kernel,
     softmax_cross_entropy_backward_kernel, softmax_cross_entropy_kernel,
     softmax_cross_entropy_with_logits_kernel, softmax_kernel, topk_kernel, transpose_kernel,
     unary_kernel, where_kernel,
@@ -462,15 +464,9 @@ impl CudaExecutable {
                     .unwrap()
                     .launch()
                     .expect("rlx-cuda: graph replay failed");
-                if let Some(evt) = &self.replay_event {
-                    evt.record(&stream)
-                        .expect("rlx-cuda: replay event record failed");
-                    evt.synchronize()
-                        .expect("rlx-cuda: replay event sync failed");
-                } else {
-                    stream.synchronize().expect("rlx-cuda: stream sync failed");
-                }
-                run_tail_host_audio_ops(&self.schedule, &stream, self.arena.f32_buf_mut(), false);
+                // Host tail steps read the arena, so they sync first; otherwise
+                // stream order alone puts the DtoH after the graph.
+                run_tail_host_audio_ops(&self.schedule, &stream, self.arena.f32_buf_mut(), true);
                 let plan = self.readback_plan_buf.clone();
                 let read_all = plan.len() == self.graph.outputs.len();
                 // DtoH must run after every replay — inputs change each run and
@@ -481,6 +477,16 @@ impl CudaExecutable {
                 } else {
                     self.fill_output_staging_indices(&stream, &plan)
                         .expect("rlx-cuda: partial output dtoh failed after replay");
+                }
+                // The copy into page-locked staging is asynchronous: wait for it
+                // before anything reads the staging.
+                if let Some(evt) = &self.replay_event {
+                    evt.record(&stream)
+                        .expect("rlx-cuda: replay event record failed");
+                    evt.synchronize()
+                        .expect("rlx-cuda: replay event sync failed");
+                } else {
+                    stream.synchronize().expect("rlx-cuda: stream sync failed");
                 }
                 self.refresh_gpu_handles_from_staging(&plan);
                 // Restore event tracking disabled for this graph-mode run before
@@ -509,7 +515,9 @@ impl CudaExecutable {
         // MultiStream(n)`, each Step gets assigned to one of `n` pool
         // streams based on producer-consumer dependencies on arena
         // offsets. Independent ops (e.g. unfused Q/K/V matmuls)
-        // parallelise; producer-consumer chains stay on one stream.
+        // parallelise; producer-consumer chains stay on one stream. The order is
+        // cudarc's to keep, not this map's: a launch that writes the arena waits
+        // for the stream that last used it (event tracking, on in this mode).
         let multi_stream =
             matches!(self.exec_mode, ExecMode::MultiStream(_)) && !self.streams.is_empty();
         let mut producer_of: HashMap<u32, usize> = HashMap::new();
@@ -1034,6 +1042,74 @@ impl CudaExecutable {
                         launcher
                             .launch(cfg)
                             .expect("rlx-cuda: scaled_grouped_matmul_decode launch failed");
+                    }
+                }
+                Step::MatmulT {
+                    m,
+                    k,
+                    n,
+                    a_off,
+                    b_off,
+                    c_off,
+                } => {
+                    let no_cublas = crate::runtime_config().no_cublas;
+                    let used_cublas = if let Some(blas) = self.blas.as_ref().filter(|_| !no_cublas)
+                    {
+                        let blas = blas.lock().unwrap();
+                        let (arena_ptr_u64, _record) =
+                            self.arena.f32_buf_mut().device_ptr_mut(&stream);
+                        let at = |off: u32| arena_ptr_u64 + (off as u64) * 4;
+                        let (alpha, beta) = (1.0f32, 0.0f32);
+                        // Row-major (a·b)ᵀ [n, m] is column-major a·b (m × n,
+                        // ldc = m); row-major a / b read column-major are aᵀ /
+                        // bᵀ, so both operands are transposed back.
+                        let result = unsafe {
+                            cudarc::cublas::result::sgemm(
+                                *blas.handle(),
+                                cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+                                cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+                                *m as i32,
+                                *n as i32,
+                                *k as i32,
+                                &alpha as *const f32,
+                                at(*a_off) as *const f32,
+                                *k as i32,
+                                at(*b_off) as *const f32,
+                                *n as i32,
+                                &beta as *const f32,
+                                at(*c_off) as *mut f32,
+                                *m as i32,
+                            )
+                        };
+                        if let Err(ref e) = result {
+                            log_fallback("matmul_t.cublasSgemm", e);
+                        }
+                        result.is_ok()
+                    } else {
+                        false
+                    };
+                    if !used_cublas {
+                        let kernel = crate::kernels::matmul_t_naive_kernel(&self.ctx);
+                        let (grid, block) = dispatch_grid_1d(m * n, 256);
+                        let cfg = LaunchConfig {
+                            grid_dim: (grid, 1, 1),
+                            block_dim: (block, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(m)
+                            .arg(k)
+                            .arg(n)
+                            .arg(a_off)
+                            .arg(b_off)
+                            .arg(c_off);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: matmul_t_naive launch failed");
+                        }
                     }
                 }
                 Step::Matmul {
@@ -2558,17 +2634,145 @@ impl CudaExecutable {
                             .expect("rlx-cuda: expand launch failed");
                     }
                 }
+                Step::GatherBinary {
+                    n_out,
+                    dim,
+                    tabs,
+                    idx,
+                    n_tab: _,
+                    out_off,
+                    mode,
+                    out_map,
+                    has_out_map,
+                    contract,
+                } => {
+                    use crate::arena::GatherMode;
+                    let kernel = gather_binary_kernel(&self.ctx);
+                    // Long contractions: a block per output row, the terms
+                    // split over `split` threads per column (see gather.cu).
+                    let k = contract.0;
+                    let split = if k >= 8 && *dim <= 128 {
+                        let cap = (256 / *dim).min(k / 2).max(2);
+                        1u32 << (31 - cap.leading_zeros())
+                    } else {
+                        1
+                    };
+                    let cfg = if split > 1 {
+                        LaunchConfig {
+                            grid_dim: (*n_out / *dim, 1, 1),
+                            block_dim: (*dim * split, 1, 1),
+                            shared_mem_bytes: *dim * split * 4,
+                        }
+                    } else {
+                        let (grid, block) = dispatch_grid_1d(*n_out, 256);
+                        LaunchConfig {
+                            grid_dim: (grid, 1, 1),
+                            block_dim: (block, 1, 1),
+                            shared_mem_bytes: 0,
+                        }
+                    };
+                    // (mode, op, op2, s1, s2, op3, c_first) — see gather.cu.
+                    let m: [u32; 7] = match *mode {
+                        GatherMode::Single => [0, 0, 0, 0, 0, 0, 0],
+                        GatherMode::Binary { op } => [1, op, 0, 0, 0, 0, 0],
+                        GatherMode::Pair { op, op2, s1, s2 } => [2, op, op2, s1, s2, 0, 0],
+                        GatherMode::Triple { op, op3, c_first } => {
+                            [3, op, 0, 0, 0, op3, u32::from(c_first)]
+                        }
+                    };
+                    let [ta, tb, tc] = tabs;
+                    let has_map = u32::from(*has_out_map);
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(n_out)
+                        .arg(dim)
+                        .arg(&ta.rows)
+                        .arg(&ta.ends[0])
+                        .arg(&ta.ends[1])
+                        .arg(&ta.ends[2])
+                        .arg(&ta.ends[3])
+                        .arg(&ta.ends[4])
+                        .arg(&ta.ends[5])
+                        .arg(&ta.ends[6])
+                        .arg(&ta.offs[0])
+                        .arg(&ta.offs[1])
+                        .arg(&ta.offs[2])
+                        .arg(&ta.offs[3])
+                        .arg(&ta.offs[4])
+                        .arg(&ta.offs[5])
+                        .arg(&ta.offs[6])
+                        .arg(&ta.offs[7])
+                        .arg(&ta.neg)
+                        .arg(&idx[0])
+                        .arg(&tb.rows)
+                        .arg(&tb.ends[0])
+                        .arg(&tb.ends[1])
+                        .arg(&tb.ends[2])
+                        .arg(&tb.ends[3])
+                        .arg(&tb.ends[4])
+                        .arg(&tb.ends[5])
+                        .arg(&tb.ends[6])
+                        .arg(&tb.offs[0])
+                        .arg(&tb.offs[1])
+                        .arg(&tb.offs[2])
+                        .arg(&tb.offs[3])
+                        .arg(&tb.offs[4])
+                        .arg(&tb.offs[5])
+                        .arg(&tb.offs[6])
+                        .arg(&tb.offs[7])
+                        .arg(&tb.neg)
+                        .arg(&idx[1])
+                        .arg(&tc.rows)
+                        .arg(&tc.ends[0])
+                        .arg(&tc.ends[1])
+                        .arg(&tc.ends[2])
+                        .arg(&tc.ends[3])
+                        .arg(&tc.ends[4])
+                        .arg(&tc.ends[5])
+                        .arg(&tc.ends[6])
+                        .arg(&tc.offs[0])
+                        .arg(&tc.offs[1])
+                        .arg(&tc.offs[2])
+                        .arg(&tc.offs[3])
+                        .arg(&tc.offs[4])
+                        .arg(&tc.offs[5])
+                        .arg(&tc.offs[6])
+                        .arg(&tc.offs[7])
+                        .arg(&tc.neg)
+                        .arg(&idx[2])
+                        .arg(out_off)
+                        .arg(&m[0])
+                        .arg(&m[1])
+                        .arg(&m[2])
+                        .arg(&m[3])
+                        .arg(&m[4])
+                        .arg(&m[5])
+                        .arg(&m[6])
+                        .arg(&self.meta_buffers[*out_map])
+                        .arg(&has_map)
+                        .arg(&contract.0)
+                        .arg(&contract.1)
+                        .arg(&split);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: gather_binary launch failed");
+                    }
+                }
                 Step::Concat {
                     total,
-                    outer,
                     inner,
-                    axis_in_size,
+                    span,
                     axis_out_size,
                     start,
-                    in_off,
+                    ends,
+                    in_offs,
+                    n_in: _,
                     out_off,
+                    neg_mask,
                 } => {
-                    let kernel = concat_kernel(&self.ctx);
+                    let kernel = concat_group_kernel(&self.ctx);
                     let (grid, block) = dispatch_grid_1d(*total, 256);
                     let cfg = LaunchConfig {
                         grid_dim: (grid, 1, 1),
@@ -2579,13 +2783,19 @@ impl CudaExecutable {
                     launcher
                         .arg(self.arena.f32_buf_mut())
                         .arg(total)
-                        .arg(outer)
                         .arg(inner)
-                        .arg(axis_in_size)
+                        .arg(span)
                         .arg(axis_out_size)
                         .arg(start)
-                        .arg(in_off)
-                        .arg(out_off);
+                        .arg(&ends[0])
+                        .arg(&ends[1])
+                        .arg(&ends[2])
+                        .arg(&in_offs[0])
+                        .arg(&in_offs[1])
+                        .arg(&in_offs[2])
+                        .arg(&in_offs[3])
+                        .arg(out_off)
+                        .arg(neg_mask);
                     unsafe {
                         launcher
                             .launch(cfg)
@@ -2646,7 +2856,7 @@ impl CudaExecutable {
                     );
                     // Attention variant policy (`RLX_CUDA_ATTENTION`). `Auto`
                     // picks the Tensor-Core (fp16 WMMA) kernel when it's eligible
-                    // (non-row head_dim<=128, mask None/Causal, no softcap, sm70+)
+                    // (non-row head_dim<=128, any mask kind, no softcap, sm70+)
                     // AND the workload is big enough to amortize its per-block
                     // overhead; else scalar flash / row. The WMMA kernels are
                     // drop-ins (same signature); everything falls back to scalar.
@@ -2655,7 +2865,6 @@ impl CudaExecutable {
                     let pol = crate::runtime_config().attention;
                     let wmma_eligible = !use_row
                         && *head_dim <= 128
-                        && (*mask_kind == 0 || *mask_kind == 1)
                         && f32::from_bits(*softcap_bits) <= 0.0
                         && crate::backend::helpers::device_cc(&self.ctx).0 >= 7;
                     let want_wmma = match pol {
@@ -2695,13 +2904,43 @@ impl CudaExecutable {
                                 };
                             wmma_eligible && *head_dim <= 64 && table_says_wmma
                         }
-                        AttentionVariant::Scalar | AttentionVariant::Row => false,
+                        AttentionVariant::Scalar
+                        | AttentionVariant::Row
+                        | AttentionVariant::Precise => false,
                     };
+                    // The split-precision Tensor-Core kernels (f16 hi + lo,
+                    // ~f32 accuracy): forced by `precise`, and under `auto`
+                    // where the f16 ones are not used but these beat the f32
+                    // scalar kernel.
+                    let want_precise = !want_wmma
+                        && wmma_eligible
+                        && match pol {
+                            AttentionVariant::Precise => true,
+                            // Prefill (≥ 32 queries), unless a tuned table
+                            // entry pins the scalar / row kernel for the shape.
+                            AttentionVariant::Auto => {
+                                seq_q_eff >= 32
+                                    && !matches!(
+                                        rlx_gpu_kernels::dispatch::resolve_attention(
+                                            crate::backend::gpu_arch(&self.ctx),
+                                            *batch as usize,
+                                            *heads as usize,
+                                            seq_q_eff as usize,
+                                        ),
+                                        rlx_gpu_kernels::dispatch::Choice::AttentionScalar
+                                            | rlx_gpu_kernels::dispatch::Choice::AttentionRow
+                                    )
+                            }
+                            _ => false,
+                        };
                     // 0 = scalar/row · 1 = WMMA d64 (4 warps) · 2 = WMMA d128 (2 warps)
-                    let wmma_kind: u8 = if want_wmma {
-                        if *head_dim <= 64 { 1 } else { 2 }
-                    } else {
-                        0
+                    // · 3 / 4 = the split-precision d64 / d128 kernels (same geometry)
+                    let wmma_kind: u8 = match (want_wmma, want_precise, *head_dim <= 64) {
+                        (true, _, true) => 1,
+                        (true, _, false) => 2,
+                        (false, true, true) => 3,
+                        (false, true, false) => 4,
+                        _ => 0,
                     };
                     let use_row_final = wmma_kind == 0 && (use_row || pol == AttentionVariant::Row);
                     // `attention_row` runs one THREAD per (batch, head, q_row).
@@ -2757,6 +2996,8 @@ impl CudaExecutable {
                     let mut launcher = stream.launch_builder(match wmma_kind {
                         1 => &attention_wmma_kernel(&self.ctx).function,
                         2 => &attention_wmma_d128_kernel(&self.ctx).function,
+                        3 => &attention_mma_precise_kernel(&self.ctx).function,
+                        4 => &attention_mma_precise_d128_kernel(&self.ctx).function,
                         _ if split_groups > 0 => &attention_warp_split_kernel(&self.ctx).function,
                         _ if use_warp => &attention_warp_kernel(&self.ctx).function,
                         _ if use_row_final => &attention_row_kernel(&self.ctx).function,
@@ -2830,8 +3071,8 @@ impl CudaExecutable {
                         //   WMMA d128 = 2 warps / 32-query tile
                         //   scalar flash = 128 threads / 16-query tile
                         let (br, block) = match wmma_kind {
-                            1 => (64u32, 128u32),
-                            2 => (32u32, 64u32),
+                            1 | 3 => (64u32, 128u32),
+                            2 | 4 => (32u32, 64u32),
                             _ => (16u32, 128u32),
                         };
                         let q_blocks = seq_q_eff.div_ceil(br);
@@ -2996,6 +3237,15 @@ impl CudaExecutable {
                     if outer_s == 0 {
                         continue;
                     }
+                    if *inner >= SCAN_ROW_MIN {
+                        launch_cumscan_row(
+                            &stream,
+                            &self.ctx,
+                            self.arena.f32_buf_mut(),
+                            (outer_s, *inner, *in_off, *out_off, *exclusive, 0, 0),
+                        );
+                        continue;
+                    }
                     let kernel = cumsum_kernel(&self.ctx);
                     let (grid, block) = dispatch_grid_1d(outer_s, 256);
                     let cfg = LaunchConfig {
@@ -3027,6 +3277,16 @@ impl CudaExecutable {
                 } => {
                     let outer_s = scale(*outer);
                     if outer_s == 0 {
+                        continue;
+                    }
+                    if *inner >= SCAN_ROW_MIN {
+                        let op = if *is_max != 0 { 2 } else { 1 };
+                        launch_cumscan_row(
+                            &stream,
+                            &self.ctx,
+                            self.arena.f32_buf_mut(),
+                            (outer_s, *inner, *in_off, *out_off, *exclusive, op, 0),
+                        );
                         continue;
                     }
                     let kernel = cum_scan_kernel(&self.ctx);
@@ -3811,12 +4071,24 @@ impl CudaExecutable {
                     seed_lo,
                     seed_hi,
                 } => {
-                    let kernel = sample_kernel(&self.ctx);
-                    let (grid, block) = dispatch_grid_1d(*outer, 256);
-                    let cfg = LaunchConfig {
-                        grid_dim: (grid, 1, 1),
-                        block_dim: (block, 1, 1),
-                        shared_mem_bytes: 0,
+                    // A block per row (`sample_row`); the thread-per-row
+                    // kernel rescans the row once per kept token.
+                    let serial = rlx_ir::env::flag("RLX_CUDA_SAMPLE_SERIAL");
+                    let (kernel, cfg) = if serial {
+                        let (grid, block) = dispatch_grid_1d(*outer, 256);
+                        let cfg = LaunchConfig {
+                            grid_dim: (grid, 1, 1),
+                            block_dim: (block, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        (sample_kernel(&self.ctx), cfg)
+                    } else {
+                        let cfg = LaunchConfig {
+                            grid_dim: (*outer, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        (sample_row_kernel(&self.ctx), cfg)
                     };
                     let mut launcher = stream.launch_builder(&kernel.function);
                     launcher
@@ -3942,6 +4214,34 @@ impl CudaExecutable {
                             .launch(cfg)
                             .expect("rlx-cuda: selective_scan launch failed");
                     }
+                }
+                Step::FftMapped {
+                    src_off,
+                    dst_off,
+                    in_map,
+                    out_map,
+                    outer,
+                    n_complex,
+                    inverse,
+                    norm_tag,
+                    pre_scale,
+                } => {
+                    let norm = rlx_ir::fft::FftNorm::from_tag(*norm_tag);
+                    let scale =
+                        norm.output_scale(*n_complex as usize, *inverse) as f32 * *pre_scale;
+                    crate::fft_dispatch::run_fft_mapped(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *src_off,
+                        *dst_off,
+                        &self.meta_buffers[*in_map],
+                        &self.meta_buffers[*out_map],
+                        *outer,
+                        *n_complex,
+                        *inverse,
+                        scale,
+                    );
                 }
                 Step::Fft {
                     src_byte_off,
@@ -6902,16 +7202,31 @@ impl CudaExecutable {
                     cols,
                     exclusive,
                 } => {
-                    launch_cumsum_bwd(
-                        &self.ctx,
-                        &stream,
-                        self.arena.f32_buf_mut(),
-                        *rows,
-                        *cols,
+                    let (dy, dx, excl) = (
                         (*dy_byte_off / 4) as u32,
                         (*dx_byte_off / 4) as u32,
-                        if *exclusive { 1 } else { 0 },
+                        u32::from(*exclusive),
                     );
+                    if *cols >= SCAN_ROW_MIN {
+                        // A suffix sum: the row scan run from the end.
+                        launch_cumscan_row(
+                            &stream,
+                            &self.ctx,
+                            self.arena.f32_buf_mut(),
+                            (*rows, *cols, dy, dx, excl, 0, 1),
+                        );
+                    } else {
+                        launch_cumsum_bwd(
+                            &self.ctx,
+                            &stream,
+                            self.arena.f32_buf_mut(),
+                            *rows,
+                            *cols,
+                            dy,
+                            dx,
+                            excl,
+                        );
+                    }
                 }
                 Step::GatherBackward {
                     dy_byte_off,
@@ -8625,6 +8940,24 @@ impl CudaExecutable {
             for s in &self.streams {
                 let _ = s.synchronize();
             }
+            // The process shares these handles; the pool goes with this executable.
+            if let Some(blas) = self.blas.as_ref() {
+                let blas = blas.lock().unwrap();
+                unsafe {
+                    let _ = cudarc::cublas::result::set_stream(
+                        *blas.handle(),
+                        default_stream.cu_stream() as _,
+                    );
+                }
+            }
+            if let Some(handle) = self.dnn {
+                unsafe {
+                    let _ = cudarc::cudnn::result::set_stream(
+                        handle,
+                        default_stream.cu_stream() as cudnn_sys::cudaStream_t,
+                    );
+                }
+            }
         }
 
         self.prepare_readback_plan();
@@ -8773,3 +9106,38 @@ const SOFTMAX_ROWS_MAX: u32 = 64;
 /// Shortest last-axis row `argreduce_row` (a block a row) takes; shorter
 /// rows and middle axes take `argreduce`, a thread an output.
 const ARGREDUCE_ROW_MIN: u32 = 1024;
+
+/// Row length from which a last-axis scan runs a block per row
+/// (`cumscan_row`); shorter rows keep one thread each.
+const SCAN_ROW_MIN: u32 = 512;
+
+/// `cumscan_row` over `rows` rows: `(rows, cols, in_off, out_off, exclusive,
+/// op, reverse)`, op 0 sum, 1 product, 2 max; reverse 1 a suffix scan.
+fn launch_cumscan_row(
+    stream: &Arc<cudarc::driver::CudaStream>,
+    ctx: &Arc<CudaContext>,
+    arena: &mut cudarc::driver::CudaSlice<f32>,
+    (rows, cols, in_off, out_off, exclusive, op, reverse): (u32, u32, u32, u32, u32, u32, u32),
+) {
+    let kernel = cumscan_row_kernel(ctx);
+    let cfg = LaunchConfig {
+        grid_dim: (rows, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut launcher = stream.launch_builder(&kernel.function);
+    launcher
+        .arg(arena)
+        .arg(&rows)
+        .arg(&cols)
+        .arg(&in_off)
+        .arg(&out_off)
+        .arg(&exclusive)
+        .arg(&op)
+        .arg(&reverse);
+    unsafe {
+        launcher
+            .launch(cfg)
+            .expect("rlx-cuda: cumscan_row launch failed");
+    }
+}

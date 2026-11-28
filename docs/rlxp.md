@@ -374,6 +374,9 @@ model is not supported yet. `rlx-qwen3` exports a 4-token check
 | `batch_prefill` | run a batch's shared prompt prefix through the prefill function (on) |
 | `batched` | decode batches and beams in the batched step (on); off, one sequence at a time |
 | `speculative` | greedy decoding through the package's `check`, drafts by prompt lookup (off) |
+| `check_extend` | feed a burst of tokens (a prompt's new part after the prefix cache rewinds, a speculative decoder's drafts) through the package's `check` function, up to its `tokens` a run, when its runs are measured to cost less than stepping them (on) |
+| `cpu_half_weights` | on the CPU, f16 / bf16 matmul weights bind widened to f32 once (the fast f32 GEMMs; a half-weight step took 3.3× the f32 one); `"keep"` keeps them half (half the memory) |
+| `prefix_cache` | a prompt sharing a prefix with the cached context keeps it: the caches are cut back to the shared tokens and only the rest is stepped. `"auto"` (default) keeps it when stepping the rest is expected to cost less than a prefill of the whole prompt, by what each has taken so far (the compiling run left out); `"on"` always, `"off"` never. A repeated prompt (an extraction checked again, a retry) then costs no prefill. Caches replaced whole (recurrent state) always start over |
 
 ### Builds for a device
 
@@ -812,6 +815,106 @@ function is symbolic in its length (`function` + `sizes`), or one function
 per length (`prefill.functions`); a context longer than the longest fails
 with "the context is full".
 
+## Sections: storage added after a package is written
+
+A flat package is written once. **Sections** are added after it, without
+rewriting it: typed arrays, tables, state snapshots, indexes, blobs, and parts
+that stay in another file or behind a URL. A file of sections alone (magic
+`RLXSECT1`) works the same way, for a cache kept beside a package.
+(`rlx_pkg::sections`.)
+
+| Kind | Holds | Read with |
+|------|-------|-----------|
+| `array` | `dtype` + `shape` | `Sections::array::<T>` — a borrowed `&[T]` when raw and aligned |
+| `table` | `rows` + columns (fixed-width or `utf8`), one array section each | `Sections::table` → `column::<T>`, `text` |
+| `state` | a snapshot written again to update (caches, optimizer state, slots) | `Sections::read` |
+| `index` / `blob` | bytes of a media type (a vector index, a JSON document) | `Sections::read` |
+| `tombstone` | removes the section of its name | — |
+
+Any section may be **external**: its record names a `uri` (a path, relative
+to the file's directory, or `http(s)://` with the `remote` feature) and the
+byte range there.
+
+**Appending.** `append_sections(path, &[SectionWrite])` writes one
+**segment**: the payloads, a binary index, and a fixed 80-byte footer at the
+end of the file that points at the index and at the previous footer. Old bytes
+never move, so open maps stay valid and an append costs only its own bytes. A
+newer segment's section shadows an older one of the same name; a tombstone
+removes one. `compact_sections(path)` rewrites the file with the live
+sections only, in one segment, copying each one's stored bytes unchanged, then
+renames the result over the file.
+
+**Compatibility.** The package's own TOC never points past its original data,
+so a reader that knows nothing of sections reads the package exactly as
+before. Once the first segment is durable, the header gets `FLAG_SECTIONS`
+(bit 2 of `flags`), and only then does a reader look for sections.
+
+**Directory and ZIP packages** keep their sections in a section file
+(`rlx_pkg::section_target`): `sections.rlxs` inside a directory package, and
+`<file>.rlxs` beside a ZIP (whose central directory is at its end, so nothing
+can follow it; the ZIP's own bytes are never touched). `append_sections`,
+`compact_sections` and `Package::sections` take the package's own path and
+use that file.
+
+**On Windows**, compaction cannot replace a file another process has mapped:
+the rename fails and names the compacted file it left beside the original.
+
+**Durability.** An append is durable once its footer is synced. A crash
+mid-append leaves a tail with no valid footer: readers step back to the last
+valid one (footers sit at multiples of 8 and carry checksums of themselves and
+their index), and the next append cuts the tail off. A corrupt newest index
+reads as the segment before it.
+
+**Speed and I/O.**
+
+- Each payload has its own alignment, absolute in the file: 64 B up to 2 MiB.
+  A 4 KiB or 2 MiB section is ready for `O_DIRECT`, GPU direct storage or
+  huge-page maps.
+- A raw section is a slice of the map: no copy, no decode.
+- Codecs: `none`, `zstd`, `lz4` (pure Rust, several GB/s to inflate), and
+  `zstd_blocks` / `lz4_blocks`, whose block table lets any block be inflated
+  alone (`Sections::block`) and the whole decoded in parallel. A codec that
+  would save nothing is dropped at write time and the section stays raw.
+- The index is fixed 64-byte records sorted by name, read in place. Opening
+  costs the footer chain and an integrity pass over the index; a lookup is a
+  binary search per segment; nothing is parsed or allocated for sections
+  that are not read. Measured: 100k sections open in ~1.1 ms and are looked
+  up in ~0.3–0.4 µs.
+- Sections carry an access group and hint (`sequential`, `random`, `once`):
+  `Sections::prefetch(group)` advises the OS (`madvise`) for the whole group;
+  `Sections::read_many` decodes many at once (rayon, with `parallel`).
+
+Layout (little-endian):
+
+```text
+segment  = payload* index footer
+index    = "RLXSIDX1" u32 version u32 n u64 strings_len  record[n]  strings
+record   = u32 name_off u32 name_len u32 meta_off u32 meta_len
+           u32 group_off u32 group_len  u8 kind u8 codec u8 log2(align)
+           u8 flags(1 external, 2 checksum)  u32 0
+           u64 offset u64 length u64 raw_length u64 xxh3(raw)       (64 B)
+footer   = "RLXSFOOT" u32 version u32 0 u64 segment_start u64 index_offset
+           u64 index_len u64 prev_footer (MAX: none) u64 generation
+           u64 xxh3(index) u64 0 u64 xxh3(footer[..72])             (80 B)
+blocks   = "SBLK" u8 codec u8[3] u32 block_size u32 n u64 raw_len
+           u32 stored_len[n]  frame*
+```
+
+From the command line:
+
+```text
+rlx-pkg sections list|verify|compact <path>
+rlx-pkg sections add <path> <name> <file> [--kind blob|state|index|array] [--dtype f32 --shape 64,64]
+        [--codec none|zstd|lz4|zstd-blocks|lz4-blocks] [--align 4096] [--group G] [--media-type T]
+rlx-pkg sections get <path> <name> -o <file>
+rlx-pkg sections rm <path> <name>...
+```
+
+`rlx-pkg verify` checks a package's sections along with its tensors.
+
+A record's `meta` is the section's JSON info (`dtype`, `shape`, `media_type`,
+`rows`, `columns`, `uri`, `access`, `attrs`), read only when that section is.
+
 ## CLI / Python / remote
 
 ```bash
@@ -836,10 +939,110 @@ Cargo features:
 
 ## Versioning
 
-1. **`format_version`** in manifest — structural package schema.
-2. **`compat_version`** — minimum loader.
-3. **`features`** — `hybrid_storage`, `zstd_cold`, `zstd_blocks_warm`, `weight_only`, …
-4. **`FLAT_CONTAINER_VERSION`** (=2) — flat header; v1 packs still load.
+Two kinds: the **format's** version (how a file is laid out, so readers know
+what they can read) and the **content's** (what a package held when, so it
+can be pinned, compared, rolled back and released).
+
+### The format's version
+
+`.rlxp` evolves by **features**, counted in **revisions**
+(`rlx_pkg::format`, `rlx-pkg format` prints both):
+
+| Revision | Added |
+|---|---|
+| 1 | flat / ZIP / directory containers, JSON TOC, MIR graph, hot tensors, sidecars |
+| 2 | hybrid tiers (warm zstd blocks, cold zstd), bincode TOC, string table, weight-only, `.rlxmodel` graphs |
+| 3 | sections (appendable typed storage, LZ4 and block codecs, external parts), per-section versions, tags and history, releases |
+
+Each feature is **required** (a reader that does not know it would misread
+the file) or **optional** (safe to skip). A file lists the features it
+uses, and the required ones again as `requires`:
+
+- a package's manifest: `features`, `requires`, and `written_by`
+  (`{rlx_pkg, revision}`);
+- every section segment: its own `.rlxp/format` record (`written_by`,
+  `uses`, `requires`), checked when the sections are opened.
+
+A reader refuses a file that requires a feature it does not know, naming the
+feature and saying a newer rlx-pkg is needed, instead of misreading it. A new
+optional feature needs no version bump. A required one is a new revision and
+an entry in `rlx_pkg::format::FEATURES`.
+
+Layout versions stay where they were, for changes old readers cannot even
+detect: `format_version` (manifest schema), `compat_version` (the oldest
+loader that can read the file), `FLAT_CONTAINER_VERSION` (=2, flat header;
+v1 packs still load), and the section footer/index `version` (=1). None of
+them has had to move for revision 3.
+
+### Section versions and lineage
+
+Every write of a section name is its next **version** (1, 2, …; a tombstone
+counts as one), kept in the record. The record's info also keeps its
+**parent**: the generation, version and checksum of the record it replaced.
+`Sections::lineage(name)` lists every version still held, newest first, and
+`get_version(name, v)` reads one. When compaction drops a parent's
+generation, the parent is marked `compacted`: its version and checksum stay
+on record, but its bytes are gone. `SectionWrite::expect_version(v)` makes an
+append a **compare-and-swap**: it fails, writing nothing, unless the section
+is at `v` (0: absent). Appends take turns on the file's advisory lock.
+
+### Content history: generations, tags, rollback
+
+Each append is a **generation**.
+
+- `Sections::as_of(g)` reads the file as it was after generation `g`;
+  `generations()` lists the ones held.
+- `tag_sections(path, name, message)` names the current generation, and
+  `at_tag(name)` reads it; `untag_sections` drops the name.
+- `history()` lists each generation: its bytes, the user sections it wrote,
+  its tags and releases, and who wrote it.
+- `rollback_sections(path, g)` makes the content what it was at `g`, as a new
+  generation. Records are pointed back at their old bytes, so nothing is
+  copied. Tags and releases are history, not content, and stay.
+
+`compact_sections` keeps history that is named: every tagged or released
+generation and the newest, each as one segment of what changed since the one
+before. Generation numbers are kept and every payload is copied once.
+Generations in between, and bytes only they reached, are dropped.
+
+### Releases
+
+`create_release(path, "1.2.0", notes, key)` records a **release** of the
+current generation (`.rlxp/release/<version>`):
+
+- the semver version, which must be newer than every earlier release;
+- the notes and the generation;
+- the previous release and its digest, which chain the releases;
+- the contents: SHA-256 of the package's own bytes (the header's sections
+  flag left out), and the name, version and SHA-256 of each user section's
+  raw bytes;
+- the **digest**: SHA-256 over all of the above;
+- with the `sign` feature and a 32-byte key, an **ed25519 signature** of the
+  digest.
+
+`verify_release(path, version, trusted)` recomputes the contents from the
+file as of the release's generation. It fails on any change to what the
+release covers and on a bad signature. Given trusted public keys, it also
+fails unless the release is signed by one of them. Keeping the old key
+trusted while signing with a new one rotates keys without invalidating
+earlier releases.
+
+`rlx_pkg::releases::generate_signing_key()` (feature `keygen`, native targets)
+makes a key from the OS's randomness; `public_key_of(key)` gives the hex public key to publish. Later appends, rollbacks and compactions
+leave a release verifying.
+
+```text
+rlx-pkg sections history|tags <path>
+rlx-pkg sections tag <path> <name> [-m MESSAGE] | untag <path> <name>
+rlx-pkg sections rollback <path> <generation|tag>
+rlx-pkg sections lineage <path> <name>
+rlx-pkg release create <path> <semver> [-m NOTES] [--key-file KEY_HEX_FILE]
+rlx-pkg release list <path>
+rlx-pkg release verify <path> <semver> [--public-key HEX]...   # any one trusted key
+rlx-pkg release keygen -o <key file>     # owner-only file; prints the public key (`keygen`)
+rlx-pkg release public-key --key-file <key file>
+rlx-pkg format
+```
 
 ## Benches
 

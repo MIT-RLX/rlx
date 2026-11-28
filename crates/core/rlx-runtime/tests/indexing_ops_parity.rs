@@ -110,3 +110,38 @@ fn indexing_ops_metal_matches_cpu() {
         run_gather_elements(Device::Metal)
     );
 }
+
+/// Rank-3 `GatherElements` on every axis, with an index tensor narrower than
+/// the data off-axis and indices that are negative or past the axis (wrapped,
+/// then clamped). Metal runs it as `gather_elements_b32`; it must equal the
+/// CPU kernel bit for bit.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn gather_elements_rank3_metal_matches_cpu() {
+    let _gpu = common::serialize_gpu();
+    let run = |device: Device, axis: i32| -> Vec<f32> {
+        let mut g = Graph::new("gel3");
+        let data = g.input("data", Shape::new(&[3, 5, 7], DType::F32));
+        let idx_dims = [2usize, 4, 6];
+        let indices = g.input("indices", Shape::new(&idx_dims, DType::F32));
+        let y = g.gather_elements(data, indices, axis);
+        g.set_outputs(vec![y]);
+        let data_v: Vec<f32> = (0..3 * 5 * 7).map(|i| i as f32 * 0.5 - 7.0).collect();
+        let extent = [3i64, 5, 7][axis as usize];
+        let idx_v: Vec<f32> = (0..48)
+            .map(|i| ((i * 7 + 3) % (2 * extent + 3) - extent - 1) as f32)
+            .collect();
+        Session::new(device)
+            .compile(g)
+            .run(&[("data", &data_v[..]), ("indices", &idx_v[..])])
+            .pop()
+            .unwrap()
+    };
+    for axis in 0..3 {
+        assert_eq!(
+            run(Device::Cpu, axis),
+            run(Device::Metal, axis),
+            "axis {axis}"
+        );
+    }
+}

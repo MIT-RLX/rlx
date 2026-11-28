@@ -263,14 +263,12 @@ impl MetalExecutable {
         // mid-schedule CPU reads see whatever later GPU ops reused into those
         // slots. F5 DiT is the canary — unpinning a ~9 GiB arena (still over the
         // 4 GiB MPS cliff) saved almost nothing and drifted the ODE.
-        let has_host_indexing = fused.nodes().iter().any(|n| {
-            matches!(
-                &n.op,
-                Op::ScatterNd { .. }
-                    | Op::ScatterElements { .. }
-                    | Op::GatherNd { .. }
-                    | Op::GatherElements { .. }
-            )
+        // A GatherElements the GPU kernel takes is no host read (Inkling-2-Mini's
+        // prefill arena: 5.4 GB pinned for two of them, 1.2 GB unpinned).
+        let has_host_indexing = fused.nodes().iter().any(|n| match &n.op {
+            Op::GatherElements { .. } => !crate::thunk::gather_elements_on_gpu(&fused, n),
+            Op::ScatterNd { .. } | Op::ScatterElements { .. } | Op::GatherNd { .. } => true,
+            _ => false,
         });
         // The DequantMatMul activation-input liveness extension (memory.rs,
         // task #50) guards ONLY the deferred-host dequant flush. When EVERY
@@ -283,8 +281,15 @@ impl MetalExecutable {
         // deferred condition in encode (`!use_gpu_dequant || !has_metal_dequant_kernel`).
         let dequant_host_fallback = crate::runtime_config().dequant_gpu_disable
             || fused.nodes().iter().any(|n| match &n.op {
-                Op::DequantMatMul { scheme, .. } | Op::DequantGroupedMatMul { scheme, .. } => {
+                Op::DequantMatMul { scheme, .. } => {
                     !crate::backend::has_metal_dequant_kernel(*scheme)
+                }
+                // A bank the routed GEMV reads never reaches the host path.
+                Op::DequantGroupedMatMul { scheme, .. } => {
+                    let x = &fused.node(n.inputs[0]).shape;
+                    let k_dim = x.dim(x.rank() - 1).unwrap_static();
+                    !crate::backend::has_metal_dequant_kernel(*scheme)
+                        && !crate::backend::encode::grouped_mv_routed_ok(*scheme, k_dim)
                 }
                 _ => false,
             });
@@ -300,6 +305,7 @@ impl MetalExecutable {
                 // consult. Without this the folds are exact at 64^3 and 128^3
                 // and 17-19% of full scale wrong at 192^3.
                 fold_conv3d_epilogue: true,
+                hold_decode_mlp_operands: true,
                 // CPU-fallback thunks (conv/maxpool backward) read arena buffers
                 // AFTER the whole command buffer completes — including later GPU
                 // ops that reused those slots. Slot reuse is unsafe in that mix;
@@ -381,6 +387,7 @@ impl MetalExecutable {
                     // the other two — SynthStrip was 18% of full scale wrong at
                     // 192^3 and `RLX_METAL_FOLD_AUDIT=1` reported 83 conflicts.
                     fold_conv3d_epilogue: true,
+                    hold_decode_mlp_operands: true,
                     pin_output_ancestors: false,
                     arena_no_reuse: rlx_ir::env::flag("RLX_ARENA_NO_REUSE"),
                     dequant_host_fallback,
@@ -497,6 +504,7 @@ impl MetalExecutable {
                 128,
                 memory::MemoryPlanOptions {
                     fold_conv3d_epilogue: true,
+                    hold_decode_mlp_operands: true,
                     allocate_params: false,
                     pin_output_ancestors: pin_act,
                     arena_no_reuse: rlx_ir::env::flag("RLX_ARENA_NO_REUSE"),
@@ -1675,16 +1683,72 @@ fn is_shareable_gguf_weight(graph: &rlx_ir::Graph, param: &rlx_ir::Node) -> bool
             use rlx_ir::quant::QuantScheme as Q;
             // Schemes whose every encoder path for the op binds the weight
             // buffer: Q8_0's GEMVs / GEMMs and the generic dequant, which is
-            // all NVFP4 / MXFP4 (and Q5_K banks) ever take. A scheme with an
-            // arena-only fused kernel (Q4_K, Q6_K, the IQ family, …) stays in
-            // the arena rather than lose that kernel.
+            // all NVFP4 / MXFP4 ever take; expert banks with a routed GEMV
+            // (Q5_K, Q3_K, IQ*, Q2_0) fall back to that dequant too. A scheme
+            // with an arena-only fused kernel (Q5_0, TQ*, …) stays in the arena
+            // rather than lose that kernel.
             let scheme = match &c.op {
                 Op::DequantMatMul { scheme } => match scheme {
                     Q::GgufQ8_0 | Q::GgufNVFP4 | Q::GgufMXFP4 => *scheme,
+                    // No generic dequant, but both its paths (the GEMV, the
+                    // widen into scratch) bind the weight buffer for f32 io.
+                    Q::GgufBF16 => {
+                        return c.inputs.get(1) == Some(&param.id)
+                            && c.inputs.first() != Some(&param.id)
+                            && f32_io(c);
+                    }
+                    // K-quant / IQ / Q4_x kernels read the buffer
+                    // `bind_gguf_weight` names. Only worth leaving the single
+                    // arena for when another executable holds the same weight.
+                    Q::GgufQ2K
+                    | Q::GgufQ3K
+                    | Q::GgufQ4K
+                    | Q::GgufQ5K
+                    | Q::GgufQ6K
+                    | Q::GgufQ4_0
+                    | Q::GgufQ4_1
+                    | Q::GgufIQ4NL
+                    | Q::GgufIQ4XS
+                    | Q::GgufIQ3XXS
+                    | Q::GgufIQ3S
+                    | Q::GgufIQ2XXS
+                    | Q::GgufIQ2XS
+                    | Q::GgufIQ2S
+                    | Q::GgufIQ1S
+                    | Q::GgufIQ1M
+                        if sharing_weights() =>
+                    {
+                        *scheme
+                    }
                     _ => return false,
                 },
                 Op::DequantGroupedMatMul { scheme } => match scheme {
-                    Q::GgufQ8_0 | Q::GgufNVFP4 | Q::GgufMXFP4 | Q::GgufQ5K => *scheme,
+                    Q::GgufQ8_0
+                    | Q::GgufNVFP4
+                    | Q::GgufMXFP4
+                    | Q::GgufQ5K
+                    | Q::GgufQ3K
+                    | Q::GgufIQ4NL
+                    | Q::GgufQ2_0G64
+                    | Q::GgufIQ2XXS
+                    | Q::GgufIQ2XS
+                    | Q::GgufIQ2S
+                    | Q::GgufIQ3XXS
+                    | Q::GgufIQ3S
+                    | Q::GgufIQ1S
+                    | Q::GgufIQ1M => *scheme,
+                    // No generic dequant: shared only while the routed GEMV,
+                    // which binds the weight buffer, takes every call.
+                    Q::GgufBF16 => {
+                        let x = &graph.node(c.inputs[0]).shape;
+                        let k_dim = x.dim(x.rank() - 1).unwrap_static();
+                        if !crate::backend::encode::grouped_mv_routed_ok(*scheme, k_dim) {
+                            return false;
+                        }
+                        return c.inputs.get(1) == Some(&param.id)
+                            && c.inputs.first() != Some(&param.id)
+                            && f32_io(c);
+                    }
                     _ => return false,
                 },
                 _ => return false,

@@ -226,6 +226,56 @@ def test_trainer_step_with_its_own_optimizer_reproduces_step(opts):
     assert hooked.steps() == plain.steps() == 12
 
 
+CHAIN = {"kind": "chain", "lr": 0.05, "pieces": [
+    {"piece": "clip_norm", "max": 0.5}, "adam", {"piece": "decay", "weight_decay": 0.01}]}
+GROUPS = {"kind": "groups", "default": {"kind": "adamw", "lr": 0.05}, "groups": [
+    {"names": ["w*"], "ndim": 2, "optimizer": {"kind": "chain", "lr": 0.02, "pieces": ["muon"]}}]}
+
+
+@training
+@pytest.mark.parametrize("opts", [CHAIN, GROUPS])
+def test_composed_optimizers_train_and_resume(opts, tmp_path):
+    def make():
+        return rlx.Trainer(bias_graph(), wrt=["w", "b"], init=BIAS_INIT, optimizer=opts)
+
+    whole, first = make(), make()
+    losses = [whole.step(BIAS_BATCH) for _ in range(12)]
+    assert losses[-1] < losses[0] * 0.9
+    for _ in range(5):
+        first.step(BIAS_BATCH)
+    ck = str(tmp_path / "ck.gguf")
+    first.save(ck)
+    second = make()
+    second.load(ck)
+    for _ in range(7):
+        second.step(BIAS_BATCH)
+    for n, v in whole.params().items():
+        np.testing.assert_array_equal(second.params()[n], v)
+
+
+@training
+def test_a_chain_of_adam_and_decay_is_adamw():
+    g = {"w": (np.ones((2, 2), np.float32), np.array([[1, -2], [3, 0.5]], np.float32))}
+    a = rlx.Optimizer("adamw", lr=0.1, weight_decay=0.01).step(g)
+    b = rlx.Optimizer("chain", lr=0.1,
+                      pieces=["adam", {"piece": "decay", "weight_decay": 0.01}]).step(g)
+    np.testing.assert_allclose(a["w"], b["w"], atol=1e-6)
+
+
+@training
+@pytest.mark.parametrize("opts, message", [
+    ({"kind": "chain"}, "pieces"),
+    ({"kind": "chain", "pieces": ["nope"]}, "unknown chain piece"),
+    ({"kind": "chain", "pieces": [{"piece": "clip_norm", "max": 0}]}, "positive"),
+    ({"kind": "chain", "pieces": [{"piece": "ema", "rate": 0.9}]}, "unknown chain piece option"),
+    ({"kind": "groups", "default": "adamw", "groups": [{"optimizer": "sgd"}]}, "names"),
+    ({"kind": "groups", "lr": 0.1, "default": "adamw", "groups": []}, "rates"),
+])
+def test_composed_optimizer_configs_are_checked(opts, message):
+    with pytest.raises(Exception, match=message):
+        rlx.Optimizer(**opts)
+
+
 @training
 def test_trainer_step_with_hands_over_unfrozen_params_and_takes_back_replacements():
     t = rlx.Trainer(bias_graph(), wrt=["w", "b"], init=BIAS_INIT, optimizer="sgd")

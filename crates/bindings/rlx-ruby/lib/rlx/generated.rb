@@ -401,6 +401,7 @@ module RLX
     rlx_model_transcribe: [[:VOIDP, :VOIDP, :SIZE_T, :UINT32_T, :VOIDP, :VOIDP], :INT32_T],
     rlx_model_synthesize: [[:VOIDP, :VOIDP, :VOIDP, :VOIDP, :VOIDP], :INT32_T],
     rlx_model_embed: [[:VOIDP, :VOIDP, :SIZE_T, :VOIDP, :VOIDP], :INT32_T],
+    rlx_model_solve: [[:VOIDP, :VOIDP, :VOIDP, :VOIDP], :INT32_T],
   }.freeze
 
   # The library version, e.g. "0.2.18".
@@ -3389,6 +3390,16 @@ module RLX
       a_options = options.nil? ? nil : RLX.cstr(JSON.generate(options))
       o0 = RLX.out(8)
       RLX.check_rc(RLX.call(:rlx_model_embed, @handle, a_texts.ptr, a_texts.size, a_options, o0))
+      JSON.parse(RLX.take_string(o0))
+    end
+
+    # The answer to JSON `params` (any JSON), for a package whose program
+    # answers `solve`.
+    def solve(params, options: nil)
+      a_params = RLX.cstr(JSON.generate(params))
+      a_options = options.nil? ? nil : RLX.cstr(JSON.generate(options))
+      o0 = RLX.out(8)
+      RLX.check_rc(RLX.call(:rlx_model_solve, @handle, a_params, a_options, o0))
       JSON.parse(RLX.take_string(o0))
     end
 

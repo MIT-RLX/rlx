@@ -70,6 +70,7 @@ fn run_fused_mv(
     let enc = cmd_buf.new_compute_command_encoder();
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(&arena), 0);
+    enc.set_buffer(20, Some(&arena), 0);
     // The Q8_0 kernels read weights from buffer 6 (arena or weight buffer).
     enc.set_buffer(6, Some(&arena), 0);
     enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
@@ -238,6 +239,7 @@ fn run_sg_mv(
     let enc = cmd_buf.new_compute_command_encoder();
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(&arena), 0);
+    enc.set_buffer(20, Some(&arena), 0);
     // The Q8_0 kernels read weights from buffer 6 (arena or weight buffer).
     enc.set_buffer(6, Some(&arena), 0);
     enc.set_bytes(1, 8, &x_u as *const u64 as *const _);

@@ -198,6 +198,15 @@ fn m_synthesize(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsR
     ))
 }
 
+/// `solve(params, options)` → the program's answer (any JSON).
+fn m_solve(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
+    let params = to_json(ctx, arg(args, 0))?;
+    let opts = to_json(ctx, arg(args, 1))?;
+    let r = model_of(ctx, this)?.solve(&params, &opts);
+    let answer = lift(ctx, r)?;
+    Ok(from_json(ctx, &answer))
+}
+
 /// `embed(texts | "text", options)` → one Float32Array per text.
 fn m_embed(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
     let texts = if arg(args, 0).is_string() {
@@ -291,6 +300,7 @@ pub fn install(ctx: &mut Context, namespace: &Gc<JsObject>) {
             "transcribe" => m_transcribe, 3;
             "synthesize" => m_synthesize, 2;
             "embed" => m_embed, 2;
+            "solve" => m_solve, 2;
             "toString" => m_to_string, 0;
         }
     };

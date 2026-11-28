@@ -1,0 +1,144 @@
+{"entry": "units.length", "query": "the fence runs 137 yards, give me that in feet", "params": {"value": 137, "from": "yd", "to": "ft"}}
+{"entry": "units.length", "query": "how many inches tall is a 1.83 m person", "params": {"value": 1.83, "from": "m", "to": "in"}}
+{"entry": "units.length", "query": "42.7 km expressed in metres", "params": {"value": 42.7, "from": "km", "to": "m"}}
+{"entry": "units.length", "query": "bolt length 22 mm, what is that in inches", "params": {"value": 22, "from": "mm", "to": "in"}}
+{"entry": "units.length", "query": "a plane cruises at 33500 feet; what altitude is that in kilometers?", "params": {"value": 33500, "from": "ft", "to": "km"}}
+{"entry": "units.length", "query": "need 68 cm as millimetres", "params": {"value": 68, "from": "cm", "to": "mm"}}
+{"entry": "units.length", "query": "how far in miles is a 2900 yard golf course", "params": {"value": 2900, "from": "yd", "to": "mi"}}
+{"entry": "units.length", "query": "swap 19 in for cm", "params": {"value": 19, "from": "in", "to": "cm"}}
+{"entry": "units.length", "query": "if the pool is 25 meters long, how long is it in yards", "params": {"value": 25, "from": "m", "to": "yd"}}
+{"entry": "units.length", "query": "0.35 mi to m", "params": {"value": 0.35, "from": "mi", "to": "m"}}
+{"entry": "units.length", "query": "the board measures 8.5 feet. length in inches?", "params": {"value": 8.5, "from": "ft", "to": "in"}}
+{"entry": "units.length", "query": "what would 640 centimeters be in meters", "params": {"value": 640, "from": "cm", "to": "m"}}
+{"entry": "stats.sample_size", "query": "we expect d = 0.42 and need power of 0.82; how many people should we enroll", "params": {"d": 0.42, "power": 0.82}}
+{"entry": "stats.sample_size", "query": "sample size please: alpha 0.04, power 0.87, d 0.33", "params": {"d": 0.33, "power": 0.87, "alpha": 0.04}}
+{"entry": "stats.sample_size", "query": "how many volunteers does it take to see an effect of 0.28 with 78% power", "params": {"d": 0.28, "power": 0.78}}
+{"entry": "stats.sample_size", "query": "power 92%, effect size 1.1, significance level 0.02", "params": {"d": 1.1, "power": 0.92, "alpha": 0.02}}
+{"entry": "stats.sample_size", "query": "to pick up an effect size of 0.18 at p < .05 with 84% power, how many participants?", "params": {"d": 0.18, "power": 0.84, "alpha": 0.05}}
+{"entry": "stats.sample_size", "query": "needed n, Cohen d 0.95, 0.72 power", "params": {"d": 0.95, "power": 0.72}}
+{"entry": "stats.sample_size", "query": "enrollment target for a trial with effect 0.37 and 93 percent power", "params": {"d": 0.37, "power": 0.93}}
+{"entry": "stats.sample_size", "query": "alpha of 0.015, effect size of 0.62, power of 0.9: required number of participants?", "params": {"d": 0.62, "power": 0.9, "alpha": 0.015}}
+{"entry": "stats.sample_size", "query": "how many subjects so that an effect of 1.4 is found with power 0.96", "params": {"d": 1.4, "power": 0.96}}
+{"entry": "stats.sample_size", "query": "given a significance threshold of 0.08 and d=0.48, what sample reaches 76% power", "params": {"d": 0.48, "power": 0.76, "alpha": 0.08}}
+{"entry": "stats.sample_size", "query": "I can accept 0.68 power. Effect size is 0.22. Participants?", "params": {"d": 0.22, "power": 0.68}}
+{"entry": "stats.sample_size", "query": "testers needed when the effect is 0.85 and the power should be 0.91, alpha = .03", "params": {"d": 0.85, "power": 0.91, "alpha": 0.03}}
+{"entry": "finance.compound", "query": "put away 3700 at 4.6% for 11 years, interest compounded monthly", "params": {"principal": 3700, "rate_percent": 4.6, "years": 11, "compounds_per_year": 12}}
+{"entry": "finance.compound", "query": "what is 860 worth in 14 years at 3.2 percent compounded quarterly", "params": {"principal": 860, "rate_percent": 3.2, "years": 14, "compounds_per_year": 4}}
+{"entry": "finance.compound", "query": "a 22500 loan grows at 8.9% with daily compounding for 6 years", "params": {"principal": 22500, "rate_percent": 8.9, "years": 6, "compounds_per_year": 365}}
+{"entry": "finance.compound", "query": "yearly compounding: 1750 dollars, 5.4%, 13 years", "params": {"principal": 1750, "rate_percent": 5.4, "years": 13, "compounds_per_year": 1}}
+{"entry": "finance.compound", "query": "if interest of 2.8% is added twice a year, what will 9400 be after 17 years", "params": {"principal": 9400, "rate_percent": 2.8, "years": 17, "compounds_per_year": 2}}
+{"entry": "finance.compound", "query": "after 22 years, how much is $640 earning 6.1% compounded each quarter", "params": {"principal": 640, "rate_percent": 6.1, "years": 22, "compounds_per_year": 4}}
+{"entry": "finance.compound", "query": "at 7.7% compounded once per year, 31000 becomes what in 16 years", "params": {"principal": 31000, "rate_percent": 7.7, "years": 16, "compounds_per_year": 1}}
+{"entry": "finance.compound", "query": "my 5800 sits for 9 years at 1.9% and compounds every month; final amount?", "params": {"principal": 5800, "rate_percent": 1.9, "years": 9, "compounds_per_year": 12}}
+{"entry": "finance.compound", "query": "semiannual compounding for 21 years on 14250 at 4.4%", "params": {"principal": 14250, "rate_percent": 4.4, "years": 21, "compounds_per_year": 2}}
+{"entry": "finance.compound", "query": "grow 410 for 27 years at 9.3 percent, compounded daily", "params": {"principal": 410, "rate_percent": 9.3, "years": 27, "compounds_per_year": 365}}
+{"entry": "finance.compound", "query": "rate 3.3%, deposit 76000, term 4 years, compounding four times per year", "params": {"principal": 76000, "rate_percent": 3.3, "years": 4, "compounds_per_year": 4}}
+{"entry": "finance.compound", "query": "how big does a 2150 deposit get in 19 years with 5.2% interest paid monthly", "params": {"principal": 2150, "rate_percent": 5.2, "years": 19, "compounds_per_year": 12}}
+{"entry": "time.duration", "query": "how many seconds go by in 17 minutes", "params": {"amount": 17, "from": "minutes", "to": "seconds"}}
+{"entry": "time.duration", "query": "a 260 minute movie marathon lasts how many hours", "params": {"amount": 260, "from": "minutes", "to": "hours"}}
+{"entry": "time.duration", "query": "11 days is how many minutes", "params": {"amount": 11, "from": "days", "to": "minutes"}}
+{"entry": "time.duration", "query": "the rental is for 5 weeks; how many days do I have it", "params": {"amount": 5, "from": "weeks", "to": "days"}}
+{"entry": "time.duration", "query": "108 hours in days", "params": {"amount": 108, "from": "hours", "to": "days"}}
+{"entry": "time.duration", "query": "give 5400 seconds as minutes", "params": {"amount": 5400, "from": "seconds", "to": "minutes"}}
+{"entry": "time.duration", "query": "what is 0.75 hours in seconds", "params": {"amount": 0.75, "from": "hours", "to": "seconds"}}
+{"entry": "time.duration", "query": "convert 91 days into weeks", "params": {"amount": 91, "from": "days", "to": "weeks"}}
+{"entry": "time.duration", "query": "how many hours does a 3.5 week vacation last", "params": {"amount": 3.5, "from": "weeks", "to": "hours"}}
+{"entry": "time.duration", "query": "a battery runs 39 hours, what is that in minutes?", "params": {"amount": 39, "from": "hours", "to": "minutes"}}
+{"entry": "time.duration", "query": "the backup took 12600 seconds, how many hours was it", "params": {"amount": 12600, "from": "seconds", "to": "hours"}}
+{"entry": "time.duration", "query": "express 504 hours in weeks", "params": {"amount": 504, "from": "hours", "to": "weeks"}}
+{"entry": "algebra.quadratic", "query": "solve 3x^2 + 11x - 4 = 0", "params": {"a": 3, "b": 11, "c": -4}}
+{"entry": "algebra.quadratic", "query": "for which x is x^2 - 13x + 36 = 0", "params": {"a": 1, "b": -13, "c": 36}}
+{"entry": "algebra.quadratic", "query": "roots of 8x^2 - 18 = 0", "params": {"a": 8, "b": 0, "c": -18}}
+{"entry": "algebra.quadratic", "query": "find x given -x^2 - 4x + 21 = 0", "params": {"a": -1, "b": -4, "c": 21}}
+{"entry": "algebra.quadratic", "query": "9x^2 - 27x = 0, what are the solutions", "params": {"a": 9, "b": -27, "c": 0}}
+{"entry": "algebra.quadratic", "query": "work out the zeros of 2x^2 + 9x + 10", "params": {"a": 2, "b": 9, "c": 10}}
+{"entry": "algebra.quadratic", "query": "solve 1.5x^2 - 6x + 2.5 = 0", "params": {"a": 1.5, "b": -6, "c": 2.5}}
+{"entry": "algebra.quadratic", "query": "please solve x^2 + 14x = 0 for x", "params": {"a": 1, "b": 14, "c": 0}}
+{"entry": "algebra.quadratic", "query": "what values of x satisfy 12x^2 - 5x - 3 = 0?", "params": {"a": 12, "b": -5, "c": -3}}
+{"entry": "algebra.quadratic", "query": "-4x^2 + 49 = 0, find x", "params": {"a": -4, "b": 0, "c": 49}}
+{"entry": "algebra.quadratic", "query": "solutions of x^2 + 3x - 70 = 0", "params": {"a": 1, "b": 3, "c": -70}}
+{"entry": "algebra.quadratic", "query": "where is -5x^2 + 8x + 4 equal to 0", "params": {"a": -5, "b": 8, "c": 4}}
+{"entry": "geometry.right_triangle", "query": "right triangle legs of 16 and 30, find the hypotenuse", "params": {"find": "hypotenuse", "leg_a": 16, "leg_b": 30}}
+{"entry": "geometry.right_triangle", "query": "the hypotenuse measures 37 and a leg measures 12; what is the remaining leg", "params": {"find": "leg", "leg_a": 12, "hypotenuse": 37}}
+{"entry": "geometry.right_triangle", "query": "how much area does a right triangle with legs 13 and 18 have", "params": {"find": "area", "leg_a": 13, "leg_b": 18}}
+{"entry": "geometry.right_triangle", "query": "a screen is 48 cm wide and 27 cm tall, what is its diagonal", "params": {"find": "hypotenuse", "leg_a": 48, "leg_b": 27}}
+{"entry": "geometry.right_triangle", "query": "a ladder 6.5 m long stands 2.5 m from the wall; how high does it reach?", "params": {"find": "leg", "leg_a": 2.5, "hypotenuse": 6.5}}
+{"entry": "geometry.right_triangle", "query": "in a right triangle the legs are 4.5 and 7, find the angle opposite the 4.5 leg", "params": {"find": "angle_a", "leg_a": 4.5, "leg_b": 7}}
+{"entry": "geometry.right_triangle", "query": "legs 20 and 21: hypotenuse?", "params": {"find": "hypotenuse", "leg_a": 20, "leg_b": 21}}
+{"entry": "geometry.right_triangle", "query": "right triangle with a leg of 9 and a hypotenuse of 18, what is the angle opposite the leg", "params": {"find": "angle_a", "leg_a": 9, "hypotenuse": 18}}
+{"entry": "geometry.right_triangle", "query": "triangular sail with perpendicular sides of 6.2 m and 3.1 m, area?", "params": {"find": "area", "leg_a": 6.2, "leg_b": 3.1}}
+{"entry": "geometry.right_triangle", "query": "find the other leg if one leg is 33 and the hypotenuse is 65", "params": {"find": "leg", "leg_a": 33, "hypotenuse": 65}}
+{"entry": "geometry.right_triangle", "query": "drive 28 km east and then 45 km north, how far in a straight line from the start", "params": {"find": "hypotenuse", "leg_a": 28, "leg_b": 45}}
+{"entry": "geometry.right_triangle", "query": "compute the area: right triangle, legs 24 and 17", "params": {"find": "area", "leg_a": 24, "leg_b": 17}}
+{"entry": "combinatorics.count", "query": "how many ways to choose 5 of 14", "params": {"op": "choose", "n": 14, "k": 5}}
+{"entry": "combinatorics.count", "query": "in how many orders can 11 trains leave the station", "params": {"op": "arrange", "n": 11}}
+{"entry": "combinatorics.count", "query": "a jury of 12 is drawn from 31 people, how many juries are possible", "params": {"op": "choose", "n": 31, "k": 12}}
+{"entry": "combinatorics.count", "query": "how many ways can first, second and third prize go to 17 contestants", "params": {"op": "permute", "n": 17, "k": 3}}
+{"entry": "combinatorics.count", "query": "a class of 22 elects a captain and a deputy. how many outcomes?", "params": {"op": "permute", "n": 22, "k": 2}}
+{"entry": "combinatorics.count", "query": "number of 6 card hands from 36 cards", "params": {"op": "choose", "n": 36, "k": 6}}
+{"entry": "combinatorics.count", "query": "how many ways can 13 paintings be hung in a row", "params": {"op": "arrange", "n": 13}}
+{"entry": "combinatorics.count", "query": "4 different jobs, 16 applicants, one job each: how many assignments", "params": {"op": "permute", "n": 16, "k": 4}}
+{"entry": "combinatorics.count", "query": "pick 7 marbles out of 19, order ignored", "params": {"op": "choose", "n": 19, "k": 7}}
+{"entry": "combinatorics.count", "query": "in how many sequences can a courier visit 12 houses", "params": {"op": "arrange", "n": 12}}
+{"entry": "combinatorics.count", "query": "how many ordered lists of 5 can be made from 13 names", "params": {"op": "permute", "n": 13, "k": 5}}
+{"entry": "combinatorics.count", "query": "from 27 volunteers how many crews of 4 can be made", "params": {"op": "choose", "n": 27, "k": 4}}
+{"entry": "stats.describe", "query": "mean of 13, 27, 8, 41", "params": {"stats": ["mean"], "values": [13, 27, 8, 41]}}
+{"entry": "stats.describe", "query": "what is the median of 62, 14, 35, 90, 51", "params": {"stats": ["median"], "values": [62, 14, 35, 90, 51]}}
+{"entry": "stats.describe", "query": "find the mode of 9, 4, 9, 1, 6", "params": {"stats": ["mode"], "values": [9, 4, 9, 1, 6]}}
+{"entry": "stats.describe", "query": "standard deviation of 3.2, 4.8, 5.1, 6.7", "params": {"stats": ["std"], "values": [3.2, 4.8, 5.1, 6.7]}}
+{"entry": "stats.describe", "query": "give the range and the mean for 44, 59, 23", "params": {"stats": ["range", "mean"], "values": [44, 59, 23]}}
+{"entry": "stats.describe", "query": "variance of 31, 36, 29, 40, 33", "params": {"stats": ["variance"], "values": [31, 36, 29, 40, 33]}}
+{"entry": "stats.describe", "query": "largest of -7, -12, -3, -20", "params": {"stats": ["max"], "values": [-7, -12, -3, -20]}}
+{"entry": "stats.describe", "query": "what are the minimum and the median of 18, 5, 77, 26, 11", "params": {"stats": ["min", "median"], "values": [18, 5, 77, 26, 11]}}
+{"entry": "stats.describe", "query": "my commute took 34, 41, 38 and 52 minutes; on average how long was it", "params": {"stats": ["mean"], "values": [34, 41, 38, 52]}}
+{"entry": "stats.describe", "query": "mode and max of 5, 8, 8, 2, 13", "params": {"stats": ["mode", "max"], "values": [5, 8, 8, 2, 13]}}
+{"entry": "stats.describe", "query": "how widely do 105, 98, 120, 111 vary, as a standard deviation", "params": {"stats": ["std"], "values": [105, 98, 120, 111]}}
+{"entry": "stats.describe", "query": "smallest number among 0.6, 0.15, 0.9, 0.33", "params": {"stats": ["min"], "values": [0.6, 0.15, 0.9, 0.33]}}
+{"entry": "percent.change", "query": "percent change going from 72 to 99", "params": {"old": 72, "new": 99}}
+{"entry": "percent.change", "query": "the fare rose from 2.75 to 3.3, what percent increase is that", "params": {"old": 2.75, "new": 3.3}}
+{"entry": "percent.change", "query": "attendance slid from 4800 to 4080; percentage drop?", "params": {"old": 4800, "new": 4080}}
+{"entry": "percent.change", "query": "now 154, formerly 140: percent change", "params": {"old": 140, "new": 154}}
+{"entry": "percent.change", "query": "a phone was 899 and is on sale for 749, what percent did the price fall", "params": {"old": 899, "new": 749}}
+{"entry": "percent.change", "query": "by what percentage did output grow when it went from 320 to 416", "params": {"old": 320, "new": 416}}
+{"entry": "percent.change", "query": "from 1.6 to 1.12 is what percent decrease", "params": {"old": 1.6, "new": 1.12}}
+{"entry": "percent.change", "query": "visitors this year 23400, last year 19500, percent growth?", "params": {"old": 19500, "new": 23400}}
+{"entry": "percent.change", "query": "percent change: 15 -> 48", "params": {"old": 15, "new": 48}}
+{"entry": "percent.change", "query": "my electricity bill dropped to 68 from 85. how many percent less?", "params": {"old": 85, "new": 68}}
+{"entry": "percent.change", "query": "what is the percentage change between an old value of 660 and a new value of 561", "params": {"old": 660, "new": 561}}
+{"entry": "percent.change", "query": "crop yield improved from 7.5 tons to 8.4 tons, percent gain", "params": {"old": 7.5, "new": 8.4}}
+{"entry": "percent.of", "query": "what is 17% of 430", "params": {"percent": 17, "of": 430}}
+{"entry": "percent.of", "query": "find 3.4 percent of 5600", "params": {"percent": 3.4, "of": 5600}}
+{"entry": "percent.of", "query": "an 18% gratuity on a 73 dollar meal, how much", "params": {"percent": 18, "of": 73}}
+{"entry": "percent.of", "query": "how much is 220% of 35", "params": {"percent": 220, "of": 35}}
+{"entry": "percent.of", "query": "64 percent of the 275 seats are taken; how many seats is that", "params": {"percent": 64, "of": 275}}
+{"entry": "percent.of", "query": "of 1320, take 45%", "params": {"percent": 45, "of": 1320}}
+{"entry": "percent.of", "query": "a 9% deposit on a 24800 car is how much", "params": {"percent": 9, "of": 24800}}
+{"entry": "percent.of", "query": "0.8% of 15500", "params": {"percent": 0.8, "of": 15500}}
+{"entry": "percent.of", "query": "how many grams is 72 percent of a 90 gram bar", "params": {"percent": 72, "of": 90}}
+{"entry": "percent.of", "query": "work out 37.5% of 208", "params": {"percent": 37.5, "of": 208}}
+{"entry": "percent.of", "query": "the agent keeps 4% of a 6100 sale, what does the agent keep", "params": {"percent": 4, "of": 6100}}
+{"entry": "percent.of", "query": "if 55% of 840 voters said yes, how many said yes", "params": {"percent": 55, "of": 840}}
+{"entry": null, "query": "recommend a good novel for a long flight", "params": null}
+{"entry": null, "query": "what is the boiling point of ethanol", "params": null}
+{"entry": null, "query": "write an email declining a meeting", "params": null}
+{"entry": null, "query": "who painted the ceiling of the Sistine Chapel", "params": null}
+{"entry": null, "query": "how many moons does Jupiter have", "params": null}
+{"entry": null, "query": "convert this recipe to be vegetarian", "params": null}
+{"entry": null, "query": "what is the mean of the word serendipity", "params": null}
+{"entry": null, "query": "translate thank you into Italian", "params": null}
+{"entry": null, "query": "how far is the moon from the earth", "params": null}
+{"entry": null, "query": "how many calories are in a banana", "params": null}
+{"entry": null, "query": "what year did the Berlin Wall fall", "params": null}
+{"entry": null, "query": "solve the riddle of the sphinx", "params": null}
+{"entry": null, "query": "who won the 1998 world cup", "params": null}
+{"entry": null, "query": "how long does it take to boil an egg", "params": null}
+{"entry": null, "query": "explain the difference between stocks and bonds", "params": null}
+{"entry": null, "query": "what percent of people like jazz", "params": null}
+{"entry": null, "query": "choose a name for my puppy", "params": null}
+{"entry": null, "query": "arrange a dentist appointment for Tuesday", "params": null}
+{"entry": null, "query": "set a timer", "params": null}
+{"entry": null, "query": "what is the tallest mountain in Africa", "params": null}
+{"entry": null, "query": "how old is the universe", "params": null}
+{"entry": null, "query": "find a restaurant near the station", "params": null}
+{"entry": null, "query": "what is the area code for Boston", "params": null}
+{"entry": null, "query": "the weather in Lisbon over the next 5 days", "params": null}

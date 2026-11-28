@@ -279,7 +279,8 @@ pub fn decode(bytes: &[u8]) -> Result<Message, String> {
 /// - `"embed"`: body `{texts}` → tensor `embeddings` `[n, d]`;
 /// - `"generate"`: body `{prompt, options}` → body `{text}`;
 /// - `"chat"`: body `{messages: [{role, content}], options}` → body `{text}`;
-/// - `"score"`: body `{query, passages}` → body `{scores}`.
+/// - `"score"`: body `{query, passages}` → body `{scores}`;
+/// - `"solve"`: body `{params, options}` → body `{answer}` (any JSON).
 pub trait Program: Sized {
     fn init(config: Value) -> Result<Self, String>;
     fn call(&mut self, task: &str, request: Message) -> Result<Message, String>;

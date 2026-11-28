@@ -1146,6 +1146,18 @@ test-rocm:
     cargo test -p rlx-runtime --features cpu,rocm --test graph_devices_parity
     cargo test -p rlx-runtime --features cpu,rocm --test rocm_op_parity
 
+# Hardware checks for multi-GPU servers (each skips with a reason elsewhere):
+# native FP8 GEMM on AMD matrix cores (MI300 / MI325X / MI355X / RDNA4, needs
+# hipBLASLt), and the device collectives on one GPU (NCCL or RCCL must load).
+# Two-GPU collectives: rlx-models `just kimi-tp-gpus cuda|rocm N`.
+hw-check-rocm:
+    cargo test -p rlx-rocm --release --test fp8_native_hw --test fp8_fnuz_convert -- --nocapture
+    cargo run -p rlx-runtime --release --features rccl --example device_collectives_one_rank
+
+hw-check-cuda:
+    cargo test -p rlx-cuda --release --features nccl --lib distributed -- --nocapture
+    cargo run -p rlx-runtime --release --features nccl --example device_collectives_one_rank
+
 # HIP-CPU kernel validation (linux-gnu Docker only). Clones HIP-CPU into docker/vendor/.
 test-hip-cpu-validate:
     #!/usr/bin/env bash

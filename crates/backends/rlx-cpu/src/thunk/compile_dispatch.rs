@@ -299,7 +299,44 @@ pub fn compile_thunks_with_rng(
         }
     }
 
+    // Leading-axis Gathers fused with what reads them (`rlx_opt::gather_fold`):
+    // each fused result one `GatherFused` thunk, the nodes it makes
+    // unnecessary none. The planner keeps the tables live
+    // (`MemoryPlanOptions::fold_gathers`). All or nothing per graph, so the
+    // skipped set always matches the folds that run.
+    let gather_folds = {
+        use rlx_opt::gather_fold::{GatherFoldOptions, fold_skips, gather_folds};
+        // Not written through a Transpose: scattering a row-major result to
+        // transposed offsets is several times the tiled `Transpose` thunk.
+        // No Concat tables read in place: a search per row costs more than
+        // building the Concat once (bispectrum torus, one core).
+        let opts = GatherFoldOptions {
+            write_through: false,
+            concat_tables: false,
+            read_through: false,
+            ..GatherFoldOptions::ALL
+        };
+        let folds = gather_folds(graph, opts, &Default::default());
+        (!folds.by_out.is_empty()
+            && !rlx_ir::env::flag("RLX_CPU_NO_GATHER_FOLD")
+            && crate::thunk::ops::gather_folds_run_on_cpu(graph, arena, &folds))
+        .then(|| {
+            let skip = fold_skips(graph, &folds, &Default::default(), &Default::default());
+            (folds, skip)
+        })
+    };
     for node in graph.nodes() {
+        if let Some((folds, skip)) = &gather_folds {
+            if skip.contains(&node.id) {
+                thunks.push(Thunk::Nop);
+                continue;
+            }
+            if let Some(fold) = folds.by_out.get(&node.id) {
+                let g = crate::thunk::ops::lower_gather_fold(graph, arena, folds, fold, node.id);
+                thunks.push(Thunk::GatherFused(Arc::new(g)));
+                continue;
+            }
+        }
         // A node a `Conv3d` computes in its own store (`conv3d_activation_fusion`): nothing left
         // to do, or, for the last, a copy out of the convolution's buffer.
         if let Some(&(conv, e)) = fused_into.get(&node.id) {
@@ -3194,6 +3231,10 @@ pub fn compile_thunks_with_rng(
                     Arc::new(move |base: *mut u8| {
                         exec_gather_elements(&t, base);
                     })
+                }
+                Thunk::GatherFused(g) => {
+                    let g = g.clone();
+                    Arc::new(move |base: *mut u8| unsafe { exec_gather_fused(&g, base) })
                 }
 
                 _ => Arc::new(|_: *mut u8| {}),

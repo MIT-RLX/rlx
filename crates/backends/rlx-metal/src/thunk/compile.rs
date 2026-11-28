@@ -997,7 +997,7 @@ impl ThunkSchedule {
                 if use_single {
                     let mut batch_input_offs = [0u32; 64];
                     for i in 0..n {
-                        batch_input_offs[i] = off(node.inputs[i]) as u32 / 4;
+                        batch_input_offs[i] = region_word_off(off(node.inputs[i]));
                     }
                     thunks.push(Thunk::BatchElementwiseRegion {
                         slice_len: slice_elems,
@@ -1013,7 +1013,7 @@ impl ThunkSchedule {
                 } else {
                     for i in 0..n {
                         let mut input_offs = [0u32; 16];
-                        input_offs[0] = off(node.inputs[i]) as u32 / 4;
+                        input_offs[0] = region_word_off(off(node.inputs[i]));
                         thunks.push(Thunk::ElementwiseRegion {
                             len: slice_elems,
                             num_inputs: 1,
@@ -3485,7 +3485,7 @@ impl ThunkSchedule {
                     }
                     let mut input_offs = [0u32; 16];
                     for (i, &id) in node.inputs.iter().enumerate() {
-                        input_offs[i] = off(id) as u32 / 4;
+                        input_offs[i] = region_word_off(off(id));
                     }
                     let chain_enc = rlx_ir::encode_chain_steps(chain);
                     let tail =
@@ -3849,6 +3849,23 @@ impl ThunkSchedule {
                 Op::ScanBackward { .. } | Op::ScanBackwardXs { .. } | Op::While { .. } => {
                     Thunk::HostOp {
                         desc: rlx_cpu::rlx_host_op_desc!(graph, node, &off),
+                    }
+                }
+                Op::GatherElements { axis } if gather_elements_on_gpu(graph, node) => {
+                    let data = &graph.node(node.inputs[0]).shape;
+                    let idx = &graph.node(node.inputs[1]).shape;
+                    let rank = data.rank() as i32;
+                    let dims = |s: &rlx_ir::Shape| -> Vec<u32> {
+                        s.dims().iter().map(|d| d.unwrap_static() as u32).collect()
+                    };
+                    Thunk::GatherElements {
+                        data: off(node.inputs[0]),
+                        idx: off(node.inputs[1]),
+                        dst: off(node.id),
+                        idx_i64: idx.dtype() == rlx_ir::DType::I64,
+                        axis: axis.rem_euclid(rank.max(1)) as u32,
+                        out_dims: dims(idx),
+                        data_dims: dims(data),
                     }
                 }
                 Op::ScatterNd { .. }
@@ -5276,12 +5293,64 @@ impl ThunkSchedule {
             }
             at
         };
-        fuse_decode_mlp_combined_gate_up(&mut thunks, &output_offsets, &uses_at);
+        let values = {
+            let n = graph.len();
+            let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for c in graph.nodes() {
+                for i in &c.inputs {
+                    consumers[i.0 as usize].push(c.id.0 as usize);
+                }
+            }
+            let has = |i: usize| arena.has_buffer(rlx_ir::NodeId(i as u32));
+            let at = |i: usize| off(rlx_ir::NodeId(i as u32));
+            // A consumer that runs nothing is a view (or folded into its own
+            // readers): its reads are reads of the value.
+            let runs = |i: usize| {
+                thunks[node_start[i]..node_start[i + 1]]
+                    .iter()
+                    .any(|t| !matches!(t, Thunk::Nop))
+            };
+            let mut readers = vec![0usize; n];
+            let mut output = vec![false; n];
+            for &o in &graph.outputs {
+                output[o.0 as usize] = true;
+            }
+            let mut produced = std::collections::HashMap::new();
+            let mut bytes_at: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
+            for i in (0..n).rev().filter(|&i| has(i)) {
+                for &c in &consumers[i] {
+                    if has(c) && !runs(c) {
+                        readers[i] += readers[c].max(1);
+                        output[i] |= output[c];
+                    } else {
+                        readers[i] += 1;
+                    }
+                }
+                for t in node_start[i]..node_start[i + 1] {
+                    produced.insert(t, (at(i), readers[i], output[i]));
+                }
+                let shape = &graph.node(rlx_ir::NodeId(i as u32)).shape;
+                // Any dtype is at most 8 bytes an element in the arena.
+                let bytes = shape.num_elements().unwrap_or(usize::MAX / 8) * 8;
+                let e = bytes_at.entry(at(i)).or_insert(0);
+                *e = (*e).max(
+                    arena
+                        .slot_bytes
+                        .get(&rlx_ir::NodeId(i as u32))
+                        .copied()
+                        .unwrap_or(bytes),
+                );
+            }
+            crate::thunk::SlotValues::new(produced, bytes_at)
+        };
+        fuse_decode_mlp_combined_gate_up(&mut thunks, &values);
+        fuse_decode_swiglu_combined(&mut thunks, &values);
         fuse_narrow_clusters(&mut thunks);
 
         // Fused decode-layer MLP (m == 1 packed SwiGLU/GeGLU). Off-switch:
         // RLX_METAL_FUSE_DECODE=0. Output offsets stay live (never fused away).
-        fuse_decode_mlp(&mut thunks, &output_offsets, &uses_at);
+        fuse_decode_mlp(&mut thunks, &values);
         fuse_gdn_gated_norm(&mut thunks, &output_offsets, &uses_at);
         // ggml L2_NORM: 6 thunks → 1, twice per Gated-DeltaNet layer.
         // Off-switch: RLX_METAL_FUSE_L2NORM=0.
@@ -5296,4 +5365,35 @@ impl ThunkSchedule {
             node_start,
         }
     }
+}
+
+/// An element-wise region operand's arena byte offset as the 4-byte word
+/// index the region kernels take. Divides before narrowing: `off as u32 / 4`
+/// wrapped every operand past 4 GiB of arena onto an unrelated slot.
+fn region_word_off(off: usize) -> u32 {
+    debug_assert!(
+        !crate::thunk::is_weight_off(off),
+        "element-wise region operand in the weight buffer"
+    );
+    u32::try_from(off / 4).expect("element-wise region operand past 16 GiB of arena")
+}
+
+/// Whether `gather_elements_b32` covers this `Op::GatherElements`: 4-byte
+/// data, i64 or f32 indices, static shapes of equal rank ≤ 8
+/// (`RLX_METAL_GATHER_ELEMENTS_HOST=1` keeps every one on the host).
+pub(crate) fn gather_elements_on_gpu(graph: &Graph, node: &rlx_ir::Node) -> bool {
+    if rlx_ir::env::flag("RLX_METAL_GATHER_ELEMENTS_HOST") {
+        return false;
+    }
+    let data = &graph.node(node.inputs[0]).shape;
+    let idx = &graph.node(node.inputs[1]).shape;
+    data.dtype().size_bytes() == 4
+        && node.shape.dtype().size_bytes() == 4
+        && matches!(idx.dtype(), rlx_ir::DType::I64 | rlx_ir::DType::F32)
+        && (1..=8).contains(&data.rank())
+        && data.rank() == idx.rank()
+        && data.dims().iter().chain(idx.dims()).all(|d| d.is_static())
+        && idx
+            .num_elements()
+            .is_some_and(|n| n > 0 && n <= u32::MAX as usize)
 }

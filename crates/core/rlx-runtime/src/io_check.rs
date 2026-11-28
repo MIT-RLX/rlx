@@ -172,6 +172,10 @@ pub(crate) struct IoSpec {
     set_params: HashSet<String>,
     /// Inputs supplied by a persistent handle.
     bound_inputs: HashSet<String>,
+    /// Inputs that are the state of a carry op (`GatedDeltaNet {
+    /// carry_state }`) and also a graph output, by that output's index: a
+    /// bound handle of one must take the output back after every run.
+    carried: HashMap<String, usize>,
     warned: bool,
 }
 
@@ -213,6 +217,28 @@ impl IoSpec {
                 }
             })
             .collect();
+        let carried_ids: HashSet<rlx_ir::NodeId> = graph
+            .nodes()
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.op,
+                    Op::GatedDeltaNet {
+                        carry_state: true,
+                        ..
+                    }
+                )
+            })
+            .filter_map(|n| n.inputs.get(5).copied())
+            .collect();
+        for n in graph.nodes() {
+            if let Op::Input { name } = &n.op
+                && carried_ids.contains(&n.id)
+                && let Some(i) = graph.outputs.iter().position(|&o| o == n.id)
+            {
+                s.carried.insert(name.clone(), i);
+            }
+        }
         for n in graph.nodes() {
             let t = || tensor(&n.shape);
             match &n.op {
@@ -227,6 +253,12 @@ impl IoSpec {
             }
         }
         s
+    }
+
+    /// The graph output carrying input `name`'s next value, when a carry op
+    /// updates it (see [`IoSpec::carried`]).
+    pub(crate) fn carried_output(&self, name: &str) -> Option<usize> {
+        self.carried.get(name).copied()
     }
 
     fn infos(m: &HashMap<String, Tensor>) -> Vec<TensorInfo> {

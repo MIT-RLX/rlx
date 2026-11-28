@@ -104,16 +104,19 @@ Feeds `RocmCostModel` in `rlx-runtime` for backend ranking.
   and Conv3d (via nd-tensor descriptors) lower through MIOpen's
   forward-find heuristic + workspace, with custom-kernel fallback.
 * **hipBLAS GemmEx mixed-precision** — half-arena consumer; same
-  cast→GemmEx pattern as rlx-cuda.
+  cast→GemmEx pattern as rlx-cuda. A type hipBLAS has no GEMM for is
+  asked for once (3.1 on gfx1103: both); the f32 weights are used.
 * **hipSOLVER SsyevjBatched** — `Op::Eigh` / `Op::EighBatch` with
   `n ≤ 32` → `Step::EighNative` (on-device; see `eigh_native.rs`).
   Missing `libhipsolver` or larger `n` keeps `Step::SpdHost`.
 * **hipGraph capture/replay** — ExecMode::Graph wired via
   `hipStreamBeginCapture` / `hipGraphLaunch`.
 * **Multi-stream + dependency-aware scheduling** —
-  ExecMode::MultiStream(n) dispatches across a stream pool with
-  hipEvent fences. `HipblasContext::set_stream` re-binds the
-  hipBLAS handle per-step.
+  ExecMode::MultiStream(n) runs independent elementwise and shape
+  steps on a stream pool with hipEvent fences, ordered by the bytes
+  they touch (`stream_order.rs`). The others (GEMM, conv, host steps)
+  run in order on the default stream, so the gain is small and a
+  matmul-bound graph can be slower than with one stream.
 * **rocTX scoped ranges** — NVTX-equivalent annotations for
   rocprof / rocm-profiler. libloading-resolved.
 

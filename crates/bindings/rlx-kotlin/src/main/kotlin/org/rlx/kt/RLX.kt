@@ -186,6 +186,7 @@ internal object Native {
     @JvmStatic external fun rlx_model_transcribe(a0: Long, a1: FloatArray?, a2: Long, a3: Int, a4: String?, a5: LongArray?): Int
     @JvmStatic external fun rlx_model_synthesize(a0: Long, a1: String?, a2: String?, a3: LongArray?, a4: IntArray?): Int
     @JvmStatic external fun rlx_model_embed(a0: Long, a1: Array<Any?>?, a2: Long, a3: String?, a4: LongArray?): Int
+    @JvmStatic external fun rlx_model_solve(a0: Long, a1: String?, a2: String?, a3: LongArray?): Int
     @JvmStatic external fun rlx_graph_input(a0: Long, a1: String?, a2: LongArray?, a3: Long, a4: String?, a5: IntArray?): Int
     @JvmStatic external fun rlx_graph_param(a0: Long, a1: String?, a2: LongArray?, a3: Long, a4: String?, a5: IntArray?): Int
     @JvmStatic external fun rlx_graph_constant(a0: Long, a1: Double, a2: String?, a3: IntArray?): Int
@@ -3418,6 +3419,16 @@ class Model internal constructor(h: Long) : Handle(h, Native::rlx_model_free) {
     fun embed(texts: List<String>, options: Any? = null): Any? {
         val o0 = LongArray(1)
         S.check(Native.rlx_model_embed(h, texts.toTypedArray<Any?>(), texts.size.toLong(), options?.let { Json.encode(it) }, o0))
+        return Json.parse(S.takeString(o0[0]))
+    }
+
+    /**
+     * The answer to JSON `params` (any JSON), for a package whose program
+     * answers `solve`.
+     */
+    fun solve(params: Any, options: Any? = null): Any? {
+        val o0 = LongArray(1)
+        S.check(Native.rlx_model_solve(h, Json.encode(params), options?.let { Json.encode(it) }, o0))
         return Json.parse(S.takeString(o0[0]))
     }
 

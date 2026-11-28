@@ -198,9 +198,10 @@ impl HipsolverRuntime {
 
 static RUNTIME: OnceLock<Option<Arc<HipsolverRuntime>>> = OnceLock::new();
 
-/// True when `libhipsolver` loads and exposes the batched Jacobi symbols.
+/// True when `libhipsolver` loads, exposes the batched Jacobi symbols, and the
+/// rocSOLVER under it has kernels for this GPU.
 pub fn is_available() -> bool {
-    RUNTIME.get_or_init(HipsolverRuntime::load).is_some()
+    RUNTIME.get_or_init(HipsolverRuntime::load).is_some() && crate::rocsolver::runs_here()
 }
 
 pub fn runtime() -> Option<Arc<HipsolverRuntime>> {

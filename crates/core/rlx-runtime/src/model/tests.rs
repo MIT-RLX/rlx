@@ -827,6 +827,138 @@ fn a_package_generate_entry_decodes_with_its_cache() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The prefix cache: a context departing from the cached one after shared
+/// tokens rewinds to them and steps the rest, with the logits a fresh start
+/// gives. The step's logits add up every cached token's value, so a stale
+/// or missing row would show.
+#[cfg(all(feature = "rlxp", feature = "cpu"))]
+#[test]
+fn a_shared_prefix_is_kept_and_reads_as_a_fresh_start() {
+    use rlx_ir::{Graph, GraphExt, Shape};
+    fn decode(upper: usize) -> Graph {
+        let mut g = Graph::new(format!("decode_{upper}"));
+        let f = |d: &[usize]| Shape::new(d, DType::F32);
+        let ids = g.input("input_ids", Shape::new(&[1], DType::I64));
+        let mask = g.input("mask", f(&[1, upper + 1]));
+        let past = g.input("past_k_0", f(&[upper, 1]));
+        let next = g.param("next", f(&[8, 8]));
+        let val = g.param("val", f(&[8, 1]));
+        let v = g.gather(val, ids, 0, f(&[1, 1]));
+        let cache = g.concat(vec![past, v], 0, f(&[upper + 1, 1]));
+        let held = g.sum(past, vec![0, 1], true);
+        let onehot = g.gather(next, ids, 0, f(&[1, 8]));
+        let logits = g.add(onehot, held);
+        g.set_outputs(vec![logits, cache, mask]);
+        g
+    }
+    let _loader = tokenizer_lock();
+    set_tokenizer_loader(|_bytes, _chat| Ok(Box::new(Letters)));
+    let dir = std::env::temp_dir().join(format!("rlx-prefix-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
+    let path = dir.join("lm.rlxp");
+    let next: Vec<f32> = (0..8)
+        .flat_map(|i| (0..8).map(move |j| if j == (i + 1) % 8 { 1.0 } else { 0.0 }))
+        .collect();
+    let val: Vec<f32> = (0..8).map(|i| (i + 1) as f32 * 10.0).collect();
+    let model = json!({
+        "name": "summing-lm", "version": "0.1.0", "family": "sum",
+        "entries": {"generate": {
+            "functions": ["decode_16"],
+            "tokenizer": "tokenizer.json",
+            "vocab_size": 8,
+            "inputs": {"input_ids": "token", "mask": "decode_mask"},
+            "state": [["past_k_0", 1]],
+            "logits": 0,
+        }},
+    });
+    rlxp::save_module(
+        &path,
+        &[decode(16)],
+        &[
+            Tensor::f32("next", vec![8, 8], &next),
+            Tensor::f32("val", vec![8, 1], &val),
+        ],
+        &model,
+    )
+    .unwrap();
+    let open = |cache: &str| {
+        open_source(
+            path.to_str().unwrap(),
+            json!({"device": "cpu", "prefix_cache": cache}),
+        )
+        .unwrap()
+    };
+    let (mut kept, mut fresh) = (open("on"), open("off"));
+    let a = [1u32, 2, 3, 4, 5, 6];
+    for b in [
+        &[1u32, 2, 3, 7][..], // departs after three tokens
+        &[1, 2, 3, 7, 0, 1],  // continues the last
+        &[1, 2],              // a prefix of it: rewinds one short, steps one
+        &[5, 5, 5],           // nothing shared
+    ] {
+        let lk = kept.lm().unwrap();
+        lk.predict_logits(&a).unwrap();
+        let got = lk.predict_logits(b).unwrap();
+        let lf = fresh.lm().unwrap();
+        lf.predict_logits(&a).unwrap();
+        let want = lf.predict_logits(b).unwrap();
+        assert_eq!(got, want, "after {a:?}, then {b:?}");
+        // The cached values' sum: 10·(id + 1) for every token but the last.
+        let held: f32 = b[..b.len() - 1]
+            .iter()
+            .map(|&t| (t + 1) as f32 * 10.0)
+            .sum();
+        assert_eq!(got[(b[b.len() - 1] as usize + 1) % 8], held + 1.0, "{b:?}");
+    }
+    assert!(open_source(path.to_str().unwrap(), json!({"prefix_cache": "sometimes"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Half matmul weights on the CPU bind widened to f32 once (the fast f32
+/// GEMM), with the values the half kernel computes when kept half.
+#[cfg(all(feature = "rlxp", feature = "cpu"))]
+#[test]
+fn cpu_widens_half_matmul_weights_once_with_the_same_values() {
+    use rlx_ir::{Graph, Shape};
+    let mut g = Graph::new("affine_half");
+    let x = g.input("x", Shape::new(&[1, 4], DType::F32));
+    let w = g.param("w", Shape::new(&[4, 3], DType::F16));
+    let y = g.matmul(x, w, Shape::new(&[1, 3], DType::F32));
+    g.set_outputs(vec![y]);
+    let dir = std::env::temp_dir().join(format!("rlx-half-weights-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("half.rlxp");
+    let vals = [0.5f32, -1.25, 2.0, 0.125, 3.5, -0.75, 1.0, 0.0, -2.5, 0.25, 1.5, -1.0];
+    let bytes: Vec<u8> = vals
+        .iter()
+        .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
+        .collect();
+    rlxp::save_module(
+        &path,
+        &[g],
+        &[Tensor::new("w", DType::F16, vec![4, 3], bytes)],
+        &json!({"name": "half", "version": "1.0.0", "task": "graph", "outputs": ["y"]}),
+    )
+    .unwrap();
+    let run = |opts: Value| {
+        let mut m = open_source(path.to_str().unwrap(), opts).unwrap();
+        m.run(&[Tensor::f32("x", vec![1, 4], &[1.0, 2.0, -1.0, 0.5])], &json!({}))
+            .unwrap()[0]
+            .to_f32()
+            .unwrap()
+    };
+    let widened = run(json!({"device": "cpu"}));
+    let kept = run(json!({"device": "cpu", "cpu_half_weights": "keep"}));
+    // x · w by hand.
+    let want: Vec<f32> = (0..3)
+        .map(|j| (0..4).map(|i| [1.0, 2.0, -1.0, 0.5][i] * vals[i * 3 + j]).sum())
+        .collect();
+    assert_eq!(widened, want);
+    assert_eq!(kept, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A symbolic step listed at one short size grows with the context: past
 /// 4 tokens it is specialized at 9, then 19, up to the entry's
 /// `max_context`.
@@ -1838,6 +1970,246 @@ fn json_output_keeps_to_a_json_prefix() {
     assert_eq!(out, "{}");
     let plain = m.generate_text(" ", &json!({"max_tokens": 3})).unwrap();
     assert_eq!(plain, "xxx");
+}
+
+/// `response_format: json_schema`: the same kind of model, which would
+/// close an empty object at once, writes the object the schema admits —
+/// its one key, then the likeliest enum value, character by character — and
+/// the value checks.
+#[test]
+fn json_schema_output_keeps_to_the_schema() {
+    const VOCAB: &[u8] = b"x}{\"a:bk ";
+    struct Prefers;
+    impl LmRunner for Prefers {
+        fn family(&self) -> &'static str {
+            "prefers"
+        }
+        fn vocab_size(&self) -> usize {
+            VOCAB.len()
+        }
+        fn predict_logits(&mut self, _ids: &[u32]) -> anyhow::Result<Vec<f32>> {
+            Ok((0..VOCAB.len()).map(|i| -(i as f32)).collect())
+        }
+    }
+    struct Chars;
+    impl TextCodec for Chars {
+        fn encode(&self, text: &str) -> Result<Vec<u32>> {
+            Ok(text
+                .bytes()
+                .map(|b| VOCAB.iter().position(|&v| v == b).unwrap() as u32)
+                .collect())
+        }
+        fn decode(&self, ids: &[u32]) -> Result<String> {
+            Ok(ids.iter().map(|&i| VOCAB[i as usize] as char).collect())
+        }
+    }
+    let mut m = lm_model(
+        Box::new(Prefers),
+        Some(Box::new(Chars)),
+        ModelInfo::default(),
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {"k": {"enum": ["a:b", "b"]}},
+        "required": ["k"]
+    });
+    let format = json!({"type": "json_schema", "json_schema": {"name": "p", "schema": schema}});
+    let out = m
+        .generate_text(" ", &json!({"max_tokens": 32, "response_format": format}))
+        .unwrap();
+    assert_eq!(out, r#"{"k":"a:b"}"#);
+    // Drafted from its own earlier text, checked as it would choose: the
+    // same value as one token at a time.
+    let one_at_a_time = m
+        .generate_text(
+            " ",
+            &json!({"max_tokens": 32, "response_format": format, "speculate": false}),
+        )
+        .unwrap();
+    assert_eq!(one_at_a_time, out);
+    let value: Value = serde_json::from_str(&out).unwrap();
+    json_schema::JsonSchema::compile(&schema)
+        .unwrap()
+        .check(&value)
+        .unwrap();
+    // A schema the constraint cannot hold to is an error, not free text.
+    let bad = json!({"type": "json_schema", "schema": {"type": "string", "pattern": "^a"}});
+    assert!(
+        m.generate_text(" ", &json!({"response_format": bad}))
+            .is_err()
+    );
+}
+
+/// A token the schema refuses part way lends its probability to what it
+/// begins with. The model means `"miles"` (one token, refused: only `mi`
+/// and `m` are admitted) and, after `"m`, `iles`; by itself the closing
+/// quote outranks a lone `i` there, so plain constrained decoding writes
+/// `"m"`. Credited, `iles`'s mass goes to `i`, and the value is `"mi"`.
+#[test]
+fn refused_tokens_lend_their_probability_to_their_valid_prefix() {
+    const VOCAB: &[&str] = &["\"", "miles", "m", "i", "iles", "x"];
+    struct Means;
+    impl LmRunner for Means {
+        fn family(&self) -> &'static str {
+            "means"
+        }
+        fn vocab_size(&self) -> usize {
+            VOCAB.len()
+        }
+        fn predict_logits(&mut self, ids: &[u32]) -> anyhow::Result<Vec<f32>> {
+            // What follows the prompt (`x`) decides the next preference.
+            let text: String = ids[1..].iter().map(|&i| VOCAB[i as usize]).collect();
+            let want: &[(usize, f32)] = match text.as_str() {
+                "" => &[(0, 5.0)],
+                "\"" => &[(1, 5.0), (2, 1.0)],
+                "\"m" => &[(4, 5.0), (0, 3.0), (3, 1.0)],
+                _ => &[(0, 5.0)],
+            };
+            let mut l = vec![-10.0; VOCAB.len()];
+            for &(i, v) in want {
+                l[i] = v;
+            }
+            Ok(l)
+        }
+    }
+    struct Pieces;
+    impl TextCodec for Pieces {
+        fn encode(&self, text: &str) -> Result<Vec<u32>> {
+            Ok(text.chars().map(|_| 5).collect())
+        }
+        fn decode(&self, ids: &[u32]) -> Result<String> {
+            Ok(ids.iter().map(|&i| VOCAB[i as usize]).collect())
+        }
+    }
+    let mut m = lm_model(
+        Box::new(Means),
+        Some(Box::new(Pieces)),
+        ModelInfo::default(),
+    );
+    let format = json!({"type": "json_schema", "schema": {"enum": ["m", "mi"]}});
+    let out = m
+        .generate_text("x", &json!({"max_tokens": 8, "response_format": format}))
+        .unwrap();
+    assert_eq!(out, "\"mi\"");
+    let plain = m
+        .generate_text(
+            "x",
+            &json!({"max_tokens": 8, "response_format": format, "partial_token_credit": false}),
+        )
+        .unwrap();
+    assert_eq!(plain, "\"m\"", "without the credit, the tokenizer's trap");
+}
+
+/// The credited prefix's own token joins the candidates when it is too
+/// unlikely to be among the likeliest 256 (here, buried under 300 filler
+/// tokens): `iles` after `"m` still makes `"mi"`.
+#[test]
+fn a_credited_prefix_brings_its_own_token() {
+    const NAMED: &[&str] = &["\"", "m", "i", "iles", "x"];
+    fn piece(i: u32) -> String {
+        NAMED
+            .get(i as usize)
+            .map_or_else(|| format!("~{i}"), |s| s.to_string())
+    }
+    struct Means;
+    impl LmRunner for Means {
+        fn family(&self) -> &'static str {
+            "means"
+        }
+        fn vocab_size(&self) -> usize {
+            400
+        }
+        fn predict_logits(&mut self, ids: &[u32]) -> anyhow::Result<Vec<f32>> {
+            let text: String = ids[1..].iter().map(|&i| piece(i)).collect();
+            // Filler at 0 outranks `i` (-20) everywhere.
+            let mut l = vec![0.0; 400];
+            l[2] = -20.0;
+            match text.as_str() {
+                "" => l[0] = 5.0,
+                "\"" => l[1] = 5.0,
+                "\"m" => {
+                    l[3] = 9.0;
+                    l[0] = 1.0;
+                }
+                _ => l[0] = 5.0,
+            }
+            Ok(l)
+        }
+    }
+    struct Pieces;
+    impl TextCodec for Pieces {
+        fn encode(&self, text: &str) -> Result<Vec<u32>> {
+            Ok(match text {
+                "i" => vec![2],
+                _ => vec![4],
+            })
+        }
+        fn decode(&self, ids: &[u32]) -> Result<String> {
+            Ok(ids.iter().map(|&i| piece(i)).collect())
+        }
+    }
+    let mut m = lm_model(
+        Box::new(Means),
+        Some(Box::new(Pieces)),
+        ModelInfo::default(),
+    );
+    let format = json!({"type": "json_schema", "schema": {"enum": ["m", "mi"]}});
+    let out = m
+        .generate_text("x", &json!({"max_tokens": 8, "response_format": format}))
+        .unwrap();
+    assert_eq!(out, "\"mi\"");
+}
+
+/// One shared character is not enough: a model meaning `smallest`, where
+/// `std` and `min` are admitted, does not have its mass credited to `s`
+/// and keeps its own next choice.
+#[test]
+fn one_shared_character_earns_no_credit() {
+    const VOCAB: &[&str] = &["\"", "smallest", "s", "min", "td", "x"];
+    struct Means;
+    impl LmRunner for Means {
+        fn family(&self) -> &'static str {
+            "means"
+        }
+        fn vocab_size(&self) -> usize {
+            VOCAB.len()
+        }
+        fn predict_logits(&mut self, ids: &[u32]) -> anyhow::Result<Vec<f32>> {
+            let text: String = ids[1..].iter().map(|&i| VOCAB[i as usize]).collect();
+            let want: &[(usize, f32)] = match text.as_str() {
+                "" => &[(0, 5.0)],
+                "\"" => &[(1, 6.0), (3, 2.0), (2, 1.0)],
+                _ => &[(0, 5.0), (4, 4.0)],
+            };
+            let mut l = vec![-10.0; VOCAB.len()];
+            for &(i, v) in want {
+                l[i] = v;
+            }
+            Ok(l)
+        }
+    }
+    struct Pieces;
+    impl TextCodec for Pieces {
+        fn encode(&self, text: &str) -> Result<Vec<u32>> {
+            Ok(match text {
+                "s" => vec![2],
+                _ => vec![5],
+            })
+        }
+        fn decode(&self, ids: &[u32]) -> Result<String> {
+            Ok(ids.iter().map(|&i| VOCAB[i as usize]).collect())
+        }
+    }
+    let mut m = lm_model(
+        Box::new(Means),
+        Some(Box::new(Pieces)),
+        ModelInfo::default(),
+    );
+    let format = json!({"type": "json_schema", "schema": {"enum": ["std", "min"]}});
+    let out = m
+        .generate_text("x", &json!({"max_tokens": 8, "response_format": format}))
+        .unwrap();
+    assert_eq!(out, "\"min\"");
 }
 
 /// A pipeline's loop: Newton's step for √a (`x ← (x + a/x) / 2`) until

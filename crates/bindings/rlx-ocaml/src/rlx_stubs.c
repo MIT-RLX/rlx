@@ -2198,6 +2198,16 @@ value caml_rlx_model_embed(value v0, value v1, value v2, value v3) {
     CAMLreturn(rlx_ml_string_opt(o4));
 }
 
+value caml_rlx_model_solve(value v0, value v1, value v2) {
+    CAMLparam3(v0, v1, v2);
+    char* o3 = NULL;
+    caml_release_runtime_system();
+    int32_t rc = rlx_model_solve((RlxModel*)rlx_ml_ptr(v0), rlx_ml_cstr(v1), rlx_ml_cstr(v2), &o3);
+    caml_acquire_runtime_system();
+    rlx_ml_check(rc);
+    CAMLreturn(rlx_ml_string_opt(o3));
+}
+
 value caml_rlx_graph_input(value v0, value v1, value v2, value v3, value v4) {
     CAMLparam5(v0, v1, v2, v3, v4);
     size_t* c2 = (size_t*)rlx_ml_u64s_in(v2);

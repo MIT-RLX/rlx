@@ -557,6 +557,9 @@ class Model [feature=models]
     synthesize(text: str, options: json?) -> (audio: f32s, sample_rate: u32)
     /// One vector per text ([[f32, …], …]), for an embedding model.
     embed(texts: strs, options: json?) -> json
+    /// The answer to JSON `params` (any JSON), for a package whose program
+    /// answers `solve`.
+    solve(params: value, options: json?) -> json
 end
 
 # ── language-native helpers (not rows) ───────────────────────────────────────

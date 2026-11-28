@@ -2,338 +2,355 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Fast IQ3 encoders — sign extraction + precomputed 4-wide grids.
+//! IQ3_XXS / IQ3_S encoders — llama.cpp's `quantize_row_iq3_xxs_impl` and
+//! `quantize_row_iq3_s_impl` (ggml, MIT) ported operation for operation, so
+//! the bytes match llama.cpp's (built without FMA contraction) for the same
+//! importance weights. `qw = None` is llama.cpp's no-imatrix weighting.
 
 use std::sync::OnceLock;
 
 use crate::QK_K;
-use crate::iq_encode_common::{
-    GROUP_MAX_EPS, build_kmap_3bit, extract_signs_parity, extract_signs_raw, f16_bytes,
-    grid_u32_to_i8x4, lookup_grid_4, nearest_int, weighted_scale_refine,
-};
-use crate::iq_grids::{IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
+use crate::iq_encode_common::f16_bytes;
+use crate::iq_grid_tables::{GridTables, nearest_int};
+use crate::iq_grids::{IQ3S_GRID, IQ3XXS_GRID};
 
-const K_MAX_Q_IQ3: i32 = 8;
+const K_MAX_Q: i32 = 8;
+const GROUP_MAX_EPS_IQ3_XXS: f32 = 1e-8;
+/// Packed index of 4 levels in `0..=7` (3 bits each).
+const KMAP_SIZE: usize = 4096;
 
-struct Iq3Tables {
-    grids: Vec<[i8; 4]>,
-    kmap: Vec<i32>,
+fn tables(raw: &[u32], nwant: usize) -> GridTables<4> {
+    let bytes: Vec<[u8; 4]> = raw.iter().map(|e| e.to_le_bytes()).collect();
+    GridTables::build(&bytes, 3, KMAP_SIZE, nwant)
 }
 
-fn tables_from_raw(raw: &[u32]) -> Iq3Tables {
-    let grids: Vec<[i8; 4]> = raw.iter().map(|&e| grid_u32_to_i8x4(e)).collect();
-    let kmap = build_kmap_3bit(&grids);
-    Iq3Tables { grids, kmap }
+fn xxs_tables() -> &'static GridTables<4> {
+    static T: OnceLock<GridTables<4>> = OnceLock::new();
+    T.get_or_init(|| tables(&IQ3XXS_GRID, 2))
 }
 
-fn iq3_xxs_tables() -> &'static Iq3Tables {
-    static T: OnceLock<Iq3Tables> = OnceLock::new();
-    T.get_or_init(|| tables_from_raw(&IQ3XXS_GRID))
+fn s_tables() -> &'static GridTables<4> {
+    static T: OnceLock<GridTables<4>> = OnceLock::new();
+    T.get_or_init(|| tables(&IQ3S_GRID, 3))
 }
 
-fn iq3_s_tables() -> &'static Iq3Tables {
-    static T: OnceLock<Iq3Tables> = OnceLock::new();
-    T.get_or_init(|| tables_from_raw(&IQ3S_GRID))
+fn pack4(l: &[i8]) -> usize {
+    (0..4).fold(0usize, |u, i| u | ((l[i] as usize) << (3 * i)))
 }
 
-fn mse_group8_xxs(
-    xg: &[f32; 8],
-    weight: &[f32; 8],
-    db: f32,
-    g1: &[i8; 4],
-    g2: &[i8; 4],
-    sign_idx: u8,
-) -> f32 {
-    let mask = KSIGNS_IQ2XS[(sign_idx & 127) as usize];
-    mse_group8_mask(xg, weight, db, g1, g2, mask)
-}
-
-fn mse_group8_s(
-    xg: &[f32; 8],
-    weight: &[f32; 8],
-    db: f32,
-    g1: &[i8; 4],
-    g2: &[i8; 4],
-    sign: u8,
-) -> f32 {
-    mse_group8_mask(xg, weight, db, g1, g2, sign)
-}
-
-fn mse_group8_mask(
-    xg: &[f32; 8],
-    weight: &[f32; 8],
-    db: f32,
-    g1: &[i8; 4],
-    g2: &[i8; 4],
-    mask: u8,
-) -> f32 {
-    let mut err = 0f32;
-    for j in 0..4 {
-        let s0 = if mask & KMASK_IQ2XS[j] != 0 {
-            -1.0
-        } else {
-            1.0
-        };
-        let s1 = if mask & KMASK_IQ2XS[j + 4] != 0 {
-            -1.0
-        } else {
-            1.0
-        };
-        let d0 = db * g1[j] as f32 * s0 - xg[j];
-        let d1 = db * g2[j] as f32 * s1 - xg[j + 4];
-        err += weight[j] * d0 * d0 + weight[j + 4] * d1 * d1;
+fn levels4(id: f32, xval: &[f32], l: &mut [i8]) {
+    for i in 0..4 {
+        l[i] = nearest_int(0.5 * (id * xval[i] - 1.0)).clamp(0, K_MAX_Q - 1) as i8;
     }
-    err
 }
 
-fn pick_pair_xxs(
-    tab: &Iq3Tables,
-    xg: &[f32; 8],
-    weight: &[f32; 8],
-    sign_idx: u8,
-    db: f32,
-) -> (u8, u8) {
-    let mut best = (0u8, 0u8);
-    let mut best_err = f32::MAX;
-    for g1 in 0..256u16 {
-        let grid1 = tab.grids[g1 as usize];
-        for g2 in 0..256u16 {
-            let grid2 = tab.grids[g2 as usize];
-            let err = mse_group8_xxs(xg, weight, db, &grid1, &grid2, sign_idx);
-            if err < best_err {
-                best_err = err;
-                best = (g1 as u8, g2 as u8);
+fn sums(weight: &[f32], xval: &[f32], l: &[i8]) -> (f32, f32) {
+    let (mut sumqx, mut sumq2) = (0f32, 0f32);
+    for i in 0..weight.len() {
+        let w = weight[i];
+        let q = (2 * l[i] as i32 + 1) as f32;
+        sumqx += w * xval[i] * q;
+        sumq2 += w * q * q;
+    }
+    (sumqx, sumq2)
+}
+
+fn on_grid_or_neighbour(
+    t: &GridTables<4>,
+    xval: &[f32],
+    waux: &[f32],
+    scale: f32,
+    l: &mut [i8],
+) -> (usize, bool) {
+    let u = pack4(l);
+    match t.map[u] {
+        g if g >= 0 => (g as usize, true),
+        _ => (t.best_neighbour(u, xval, waux, scale, l), false),
+    }
+}
+
+/// One 32-value sub-block's search: `steps` (`is` in `-steps..=steps`),
+/// `refine_all` = IQ3_S re-reads every group in the refinement, IQ3_XXS only
+/// the off-grid ones. Returns the scale, levels in `l`.
+#[allow(clippy::too_many_arguments)]
+fn search32(
+    t: &GridTables<4>,
+    xval: &[f32; 32],
+    weight: &[f32; 32],
+    waux: &[f32; 32],
+    max: f32,
+    steps: i32,
+    start_on_grid: bool,
+    refine_all: bool,
+    l: &mut [i8; 32],
+) -> f32 {
+    let mut laux = [0i8; 32];
+    let mut on_grid = [start_on_grid; 8];
+    let mut on_grid_aux = [true; 8];
+    let mut best = 0f32;
+    let mut scale = max / (2 * K_MAX_Q - 1) as f32;
+    for is in -steps..=steps {
+        let id = ((2 * K_MAX_Q - 1) as f32 + is as f32 * 0.2) / max;
+        let this_scale = 1.0 / id;
+        for k in 0..8 {
+            let r = 4 * k..4 * k + 4;
+            levels4(id, &xval[r.clone()], &mut laux[r.clone()]);
+            on_grid_aux[k] = on_grid_or_neighbour(
+                t,
+                &xval[r.clone()],
+                &waux[r.clone()],
+                this_scale,
+                &mut laux[r],
+            )
+            .1;
+        }
+        let (sumqx, sumq2) = sums(weight, xval, &laux);
+        if sumq2 > 0.0 && sumqx * sumqx > best * sumq2 {
+            scale = sumqx / sumq2;
+            best = scale * sumqx;
+            *l = laux;
+            on_grid = on_grid_aux;
+        }
+    }
+    if on_grid.iter().any(|&g| !g) && scale > 0.0 {
+        let id = 1.0 / scale;
+        for k in 0..8 {
+            if on_grid[k] && !refine_all {
+                continue;
+            }
+            let r = 4 * k..4 * k + 4;
+            let mut lk = [0i8; 4];
+            levels4(id, &xval[r.clone()], &mut lk);
+            let u = pack4(&lk);
+            let g = match t.map[u] {
+                g if g >= 0 => g as usize,
+                _ => t.best_neighbour(
+                    u,
+                    &xval[r.clone()],
+                    &waux[r.clone()],
+                    scale,
+                    &mut l[r.clone()],
+                ),
+            };
+            for i in 0..4 {
+                l[4 * k + i] = (t.pos[g][i] - 1) / 2;
+            }
+        }
+        let (sumqx, sumq2) = sums(weight, xval, l);
+        if sumq2 > 0.0 {
+            scale = sumqx / sumq2;
+        }
+    }
+    scale
+}
+
+/// Weights and sign-stripped magnitudes of one 32-value sub-block.
+fn prepare(
+    xb: &[f32],
+    qw: Option<&[f32]>,
+    sigma2: f32,
+    weight: &mut [f32; 32],
+    waux: &mut [f32; 32],
+) {
+    match qw {
+        Some(qw) => {
+            for i in 0..32 {
+                weight[i] = qw[i] * (sigma2 + xb[i] * xb[i]).sqrt();
+            }
+        }
+        None => {
+            for i in 0..32 {
+                weight[i] = xb[i] * xb[i];
             }
         }
     }
-    best
+    for i in 0..32 {
+        waux[i] = weight[i].sqrt();
+    }
 }
 
 pub fn quantize_iq3_xxs_block(src: &[f32], out: &mut [u8]) {
-    const QS0: usize = 2;
-    const SAS0: usize = 2 + QK_K / 4;
-    assert!(src.len() >= QK_K && out.len() >= SAS0 + QK_K / 8);
-    let tab = iq3_xxs_tables();
+    quantize_iq3_xxs_block_weighted(src, None, out)
+}
 
-    let mut max_scale = 0f32;
+pub fn quantize_iq3_xxs_block_weighted(src: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
+    // d | qs[QK_K/4] grid indices | QK_K/32 × u32 (4 × 7-bit signs | scale << 28)
+    const QS: usize = 2;
+    const SS: usize = QS + QK_K / 4;
+    const END: usize = SS + QK_K / 8;
+    assert!(src.len() >= QK_K && out.len() >= END);
+    let t = xxs_tables();
+    let xbl = &src[..QK_K];
     let mut scales = [0f32; QK_K / 32];
-    let mut qbytes = [0u8; QK_K / 4];
-    let mut aux = [0u32; QK_K / 32];
+    let mut signs_scales = [0u32; QK_K / 32];
+    let (mut weight, mut xval, mut waux) = ([0f32; 32], [0f32; 32], [0f32; 32]);
+    let mut l = [0i8; 32];
+    let mut max_scale = 0f32;
+    let mut sumx2 = 0f32;
+    for &v in xbl {
+        sumx2 += v * v;
+    }
+    let sigma2 = 2.0 * sumx2 / QK_K as f32;
+    out[..END].fill(0);
 
     for ib in 0..QK_K / 32 {
-        let xb = &src[ib * 32..(ib + 1) * 32];
-        let mut weight = [0f32; 32];
-        let mut xval = [0f32; 32];
+        let xb = &xbl[32 * ib..32 * ib + 32];
+        prepare(
+            xb,
+            qw.map(|w| &w[32 * ib..32 * ib + 32]),
+            sigma2,
+            &mut weight,
+            &mut waux,
+        );
         let mut block_signs = [0u8; 4];
-        for i in 0..32 {
-            weight[i] = xb[i] * xb[i];
+        for k in 0..4 {
+            let mut nflip = 0;
+            let mut s = 0u8;
+            for i in 0..8 {
+                let v = xb[8 * k + i];
+                if v >= 0.0 {
+                    xval[8 * k + i] = v;
+                } else {
+                    xval[8 * k + i] = -v;
+                    nflip += 1;
+                    s |= 1 << i;
+                }
+            }
+            if nflip % 2 == 1 {
+                let mut imin = 0;
+                let mut min = weight[8 * k] * xb[8 * k] * xb[8 * k];
+                for i in 1..8 {
+                    let ax = weight[8 * k + i] * xb[8 * k + i] * xb[8 * k + i];
+                    if ax < min {
+                        min = ax;
+                        imin = i;
+                    }
+                }
+                xval[8 * k + imin] = -xval[8 * k + imin];
+                s ^= 1 << imin;
+            }
+            block_signs[k] = s & 127;
         }
-        extract_signs_parity(xb, &weight, &mut xval, &mut block_signs, 4);
-
-        let mut max = xval[0];
-        for &v in &xval[1..] {
-            max = max.max(v);
-        }
-        if max < GROUP_MAX_EPS {
+        let max = xval.iter().copied().fold(xval[0], f32::max);
+        l.fill(0);
+        if max < GROUP_MAX_EPS_IQ3_XXS {
             scales[ib] = 0.0;
             continue;
         }
-
-        let mut l = [0i8; 32];
-        let mut laux = [0i8; 32];
-        let mut scale = max / (2 * K_MAX_Q_IQ3 - 1) as f32;
-        let mut best = 0f32;
-
-        for is in -15..=15 {
-            let id = (2 * K_MAX_Q_IQ3 - 1) as f32 + is as f32 * 0.2;
-            let id = id / max;
-            let this_scale = 1.0 / id;
-            for k in 0..4 {
-                let mut lv = [0i8; 4];
-                lookup_grid_4(
-                    &tab.kmap,
-                    &tab.grids,
-                    (&xval[4 * k..4 * k + 4]).try_into().unwrap(),
-                    (&weight[4 * k..4 * k + 4]).try_into().unwrap(),
-                    this_scale,
-                    &mut lv,
-                );
-                laux[4 * k..4 * k + 4].copy_from_slice(&lv);
-            }
-            let sumqx = weighted_scale_refine(&xval, &weight, &laux);
-            let mut sumq2 = 0f32;
-            for i in 0..32 {
-                let q = 2.0 * laux[i] as f32 + 1.0;
-                sumq2 += weight[i] * q * q;
-            }
-            if sumq2 > 0.0 && sumqx * sumqx > best * sumq2 {
-                scale = sumqx / sumq2;
-                best = scale * sumqx;
-                l.copy_from_slice(&laux);
+        let mut scale = search32(t, &xval, &weight, &waux, max, 15, true, false, &mut l);
+        if scale < 0.0 {
+            scale = -scale;
+            for s in &mut block_signs {
+                *s = !*s & 127;
             }
         }
-
-        if scale > 0.0 {
-            scale = weighted_scale_refine(&xval, &weight, &l);
+        for k in 0..8 {
+            let g = t.map[pack4(&l[4 * k..4 * k + 4])];
+            assert!(g >= 0, "iq3_xxs: levels off the grid");
+            out[QS + 8 * ib + k] = g as u8;
         }
-
-        let db = scale;
-        for l in 0..4 {
-            let xg: [f32; 8] = xval[l * 8..l * 8 + 8].try_into().unwrap();
-            let wg: [f32; 8] = weight[l * 8..l * 8 + 8].try_into().unwrap();
-            let (g1, g2) = pick_pair_xxs(tab, &xg, &wg, block_signs[l], db);
-            qbytes[ib * 8 + 2 * l] = g1;
-            qbytes[ib * 8 + 2 * l + 1] = g2;
-            aux[ib] |= (block_signs[l] as u32) << (7 * l);
-        }
+        signs_scales[ib] = block_signs[0] as u32
+            | (block_signs[1] as u32) << 7
+            | (block_signs[2] as u32) << 14
+            | (block_signs[3] as u32) << 21;
         scales[ib] = scale;
         max_scale = max_scale.max(scale);
     }
-
-    if max_scale <= 0.0 {
-        out.fill(0);
+    if max_scale == 0.0 {
+        out[..END].fill(0);
         return;
     }
-
-    let d = max_scale / 63.0;
-    out[0..2].copy_from_slice(&f16_bytes(d));
+    let d = max_scale / 31.0;
+    out[0..2].copy_from_slice(&f16_bytes(d * 1.0125));
     let id = 1.0 / d;
     for ib in 0..QK_K / 32 {
-        let l = nearest_int(0.5 * (id * scales[ib] - 1.0)).clamp(0, 15) as u32;
-        aux[ib] |= l << 28;
+        let n = nearest_int(0.5 * (id * scales[ib] - 1.0)).clamp(0, 15) as u32;
+        signs_scales[ib] |= n << 28;
+        out[SS + 4 * ib..SS + 4 * ib + 4].copy_from_slice(&signs_scales[ib].to_le_bytes());
     }
-    out[QS0..QS0 + QK_K / 4].copy_from_slice(&qbytes);
-    for ib in 0..QK_K / 32 {
-        out[SAS0 + 4 * ib..SAS0 + 4 * ib + 4].copy_from_slice(&aux[ib].to_le_bytes());
-    }
-}
-
-fn pick_pair_s(
-    tab: &Iq3Tables,
-    xg: &[f32; 8],
-    weight: &[f32; 8],
-    db: f32,
-    sign: u8,
-    l: usize,
-) -> (u8, u8, u8) {
-    let mut best = (0u8, 0u8, 0u8);
-    let mut best_err = f32::MAX;
-    for g1 in 0..256u16 {
-        for g2 in 0..256u16 {
-            for qh_b in 0..4u8 {
-                let idx1 = g1 as usize | (((qh_b as usize) << (8 - 2 * l)) & 256);
-                let idx2 = g2 as usize | (((qh_b as usize) << (7 - 2 * l)) & 256);
-                let grid1 = tab.grids[idx1.min(tab.grids.len() - 1)];
-                let grid2 = tab.grids[idx2.min(tab.grids.len() - 1)];
-                let err = mse_group8_s(xg, weight, db, &grid1, &grid2, sign);
-                if err < best_err {
-                    best_err = err;
-                    best = (g1 as u8, g2 as u8, qh_b);
-                }
-            }
-        }
-    }
-    best
-}
-
-fn approx_err_half(xval: &[f32; 32], db: f32) -> f32 {
-    xval.iter()
-        .map(|&x| {
-            let id = if db != 0.0 { x / db } else { 0.0 };
-            let l = nearest_int(0.5 * (id - 1.0)).clamp(0, 7) as f32;
-            let q = 2.0 * l + 1.0;
-            (x - db * q).powi(2)
-        })
-        .sum()
-}
-
-fn estimate_scale_nibble(xval: &[f32], d: f32) -> u8 {
-    let max = xval.iter().copied().fold(0f32, f32::max);
-    if max < GROUP_MAX_EPS {
-        return 0;
-    }
-    ((max / (d * 15.0) - 1.0) / 2.0).round().clamp(0.0, 15.0) as u8
 }
 
 pub fn quantize_iq3_s_block(src: &[f32], out: &mut [u8]) {
-    const QS0: usize = 2;
-    const QH0: usize = 2 + QK_K / 4;
-    const SG0: usize = QH0 + QK_K / 32;
-    const SC0: usize = SG0 + QK_K / 8;
-    assert!(src.len() >= QK_K && out.len() >= SC0 + QK_K / 64);
-    let tab = iq3_s_tables();
-    out.fill(0);
+    quantize_iq3_s_block_weighted(src, None, out)
+}
 
-    let sumx2: f32 = src[..QK_K].iter().map(|v| v * v).sum();
-    let sigma2 = 2.0 * sumx2 / QK_K as f32;
-
+pub fn quantize_iq3_s_block_weighted(src: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
+    // d | qs[QK_K/4] | qh[QK_K/32] | signs[QK_K/8] | scales[QK_K/64]
+    const QS: usize = 2;
+    const QH: usize = QS + QK_K / 4;
+    const SIGNS: usize = QH + QK_K / 32;
+    const SC: usize = SIGNS + QK_K / 8;
+    const END: usize = SC + QK_K / 64;
+    assert!(src.len() >= QK_K && out.len() >= END);
+    let t = s_tables();
+    let xbl = &src[..QK_K];
+    let mut scales = [0f32; QK_K / 32];
+    let (mut weight, mut xval, mut waux) = ([0f32; 32], [0f32; 32], [0f32; 32]);
+    let mut l = [0i8; 32];
     let mut max_scale = 0f32;
-    let mut amax = 0f32;
-    for &v in &src[..QK_K] {
-        amax = amax.max(v.abs());
+    let mut sumx2 = 0f32;
+    for &v in xbl {
+        sumx2 += v * v;
     }
-    let d = amax.max(GROUP_MAX_EPS);
-    out[0..2].copy_from_slice(&f16_bytes(d));
+    let sigma2 = 2.0 * sumx2 / QK_K as f32;
+    out[..END].fill(0);
 
-    let mut qs_walk = 0usize;
-    let mut signs_walk = 0usize;
-    let mut qh_walk = 0usize;
-
-    for ib32 in (0..QK_K / 32).step_by(2) {
-        let mut xval0 = [0f32; 32];
-        let mut xval1 = [0f32; 32];
-        let mut signs0 = [0u8; 4];
-        let mut signs1 = [0u8; 4];
-        extract_signs_raw(&src[ib32 * 32..ib32 * 32 + 32], &mut xval0, &mut signs0, 4);
-        extract_signs_raw(
-            &src[(ib32 + 1) * 32..(ib32 + 2) * 32],
-            &mut xval1,
-            &mut signs1,
-            4,
+    for ib in 0..QK_K / 32 {
+        let xb = &xbl[32 * ib..32 * ib + 32];
+        prepare(
+            xb,
+            qw.map(|w| &w[32 * ib..32 * ib + 32]),
+            sigma2,
+            &mut weight,
+            &mut waux,
         );
-        let lo_est = estimate_scale_nibble(&xval0, d);
-        let hi_est = estimate_scale_nibble(&xval1, d);
-        let mut sb = lo_est | (hi_est << 4);
-        let mut best_err = f32::MAX;
-        for dlo in -1i32..=1 {
-            for dhi in -1i32..=1 {
-                let lo = (lo_est as i32 + dlo).clamp(0, 15) as u8;
-                let hi = (hi_est as i32 + dhi).clamp(0, 15) as u8;
-                let err = approx_err_half(&xval0, d * (1.0 + 2.0 * lo as f32))
-                    + approx_err_half(&xval1, d * (1.0 + 2.0 * hi as f32));
-                if err < best_err {
-                    best_err = err;
-                    sb = lo | (hi << 4);
+        let mut block_signs = [0u8; 4];
+        for k in 0..4 {
+            let mut s = 0u8;
+            for i in 0..8 {
+                let v = xb[8 * k + i];
+                if v >= 0.0 {
+                    xval[8 * k + i] = v;
+                } else {
+                    xval[8 * k + i] = -v;
+                    s |= 1 << i;
                 }
             }
+            block_signs[k] = s;
         }
-        out[SC0 + ib32 / 2] = sb;
-
-        let db1 = d * (1.0 + 2.0 * (sb & 0xF) as f32);
-        let db2 = d * (1.0 + 2.0 * (sb >> 4) as f32);
-
-        for half in 0..2usize {
-            let xoff = (ib32 + half) * 32;
-            let xval = if half == 0 { &xval0 } else { &xval1 };
-            let block_signs = if half == 0 { &signs0 } else { &signs1 };
-            let mut weight = [0f32; 32];
-            for i in 0..32 {
-                weight[i] = sigma2 + src[xoff + i] * src[xoff + i];
-            }
-            let db = if half == 0 { db1 } else { db2 };
-            for l in 0..4 {
-                let xg: [f32; 8] = xval[l * 8..l * 8 + 8].try_into().unwrap();
-                let wg: [f32; 8] = weight[l * 8..l * 8 + 8].try_into().unwrap();
-                let (g1, g2, qh_b) = pick_pair_s(tab, &xg, &wg, db, block_signs[l], l);
-                out[QS0 + qs_walk + 2 * l] = g1;
-                out[QS0 + qs_walk + 2 * l + 1] = g2;
-                out[SG0 + signs_walk + l] = block_signs[l];
-                out[QH0 + qh_walk + half] |= qh_b << (2 * l);
-            }
-            qs_walk += 8;
-            signs_walk += 4;
-            max_scale = max_scale.max(db1.max(db2));
+        let max = xval.iter().copied().fold(xval[0], f32::max);
+        l.fill(0);
+        if max == 0.0 {
+            scales[ib] = 0.0;
+            continue;
         }
-        qh_walk += 2;
+        let mut scale = search32(t, &xval, &weight, &waux, max, 9, false, true, &mut l);
+        if scale < 0.0 {
+            scale = -scale;
+            for s in &mut block_signs {
+                *s = !*s;
+            }
+        }
+        for k in 0..8 {
+            let g = t.map[pack4(&l[4 * k..4 * k + 4])];
+            assert!(g >= 0, "iq3_s: levels off the grid");
+            let g = g as usize;
+            out[QS + 8 * ib + k] = (g & 255) as u8;
+            out[QH + (8 * ib + k) / 8] |= ((g >> 8) << ((8 * ib + k) % 8)) as u8;
+        }
+        out[SIGNS + 4 * ib..SIGNS + 4 * ib + 4].copy_from_slice(&block_signs);
+        scales[ib] = scale;
+        max_scale = max_scale.max(scale);
+    }
+    if max_scale == 0.0 {
+        return;
+    }
+    let d = max_scale / 31.0;
+    out[0..2].copy_from_slice(&f16_bytes(d * 1.033));
+    let id = 1.0 / d;
+    for ib in (0..QK_K / 32).step_by(2) {
+        let l1 = nearest_int(0.5 * (id * scales[ib] - 1.0)).clamp(0, 15) as u8;
+        let l2 = nearest_int(0.5 * (id * scales[ib + 1] - 1.0)).clamp(0, 15) as u8;
+        out[SC + ib / 2] = l1 | (l2 << 4);
     }
 }

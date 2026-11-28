@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use super::elem_off_u32;
 use rlx_gpu_dispatch::indexing::{KernelKind as IndexingNdKind, Prologue as IndexingPrologue};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,10 +27,28 @@ use rlx_ir::Op;
 ///     Fits `u32` for arenas up to ~17 GiB, which is the kernels' addressing ceiling
 ///     anyway, so `u32` is fine here.
 /// Rule: store `arena.offset(id) as u32` (bytes) ⇒ use `u64`; store
-/// `(arena.offset(id) / 4) as u32` (f32 index) ⇒ `u32` is fine. Non-f32 buffers
+/// `elem_off_u32(arena.offset(id))` (f32 index) ⇒ `u32` is fine. Non-f32 buffers
 /// (fp8 / packed / quant / GaussianSplat blobs) aren't 4-aligned, so they use the
 /// `*_byte_off: u64` byte form. Launch/step_offsets sites then pass
 /// `(*byte_off / 4) as u32` (the f32 index) to the kernel.
+/// A `Step::GatherBinary` table: up to eight row segments (an axis-0 Concat
+/// read in place). Segment `j` holds rows `[ends[j-1], ends[j])` (unused
+/// ends: `rows`) at element offset `offs[j]`, negated when bit `j` of `neg`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GatherTable {
+    pub rows: u32,
+    pub ends: [u32; 7],
+    pub offs: [u32; 8],
+    pub neg: u32,
+    pub n_seg: u32,
+}
+
+impl GatherTable {
+    pub(crate) fn segments(&self) -> impl Iterator<Item = u32> + '_ {
+        self.offs[..self.n_seg as usize].iter().copied()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Step {
     Matmul {
@@ -50,6 +69,18 @@ pub(crate) enum Step {
         /// its own slot at `byte_off`: the step widens it into the f32 scratch at
         /// `b_off_f32` first, so every GEMM tier below still runs in f32.
         b_half: Option<(u64, crate::arena::HalfDtype)>,
+    },
+    /// `c = (a · b)ᵀ`, row-major a [m, k], b [k, n] → c [n, m]: a 2-D f32
+    /// `MatMul` writing straight into the `[1, 0]` Transpose reading it
+    /// (`arena::matmul_transpose_folds`). cuBLAS `sgemm(T, T)`; a naive
+    /// kernel without cuBLAS.
+    MatmulT {
+        m: u32,
+        k: u32,
+        n: u32,
+        a_off: u32,
+        b_off: u32,
+        c_off: u32,
     },
     /// Native FP8 tensor-core GEMM (cublasLt). TN: lhs[m,k]·rhs[n,k]ᵀ. All
     /// offsets are BYTES into the arena (codes are u8, scales/out/bias f32).
@@ -344,6 +375,24 @@ pub(crate) enum Step {
         idx_off: u32,
         out_off: u32,
     },
+    /// Leading-axis Gathers fused with what reads them
+    /// (`arena::gather_folds`): `n_tab` tables and their index offsets.
+    GatherBinary {
+        n_out: u32,
+        dim: u32,
+        tabs: [GatherTable; 3],
+        idx: [u32; 3],
+        n_tab: u32,
+        out_off: u32,
+        mode: crate::arena::GatherMode,
+        /// `meta_buffers` index of the per-element output offsets (a folded
+        /// Transpose) when `has_out_map`, else of a one-element placeholder.
+        out_map: usize,
+        has_out_map: bool,
+        /// `(k, coefficient offset)`: each output row sums `k` fused values
+        /// with their coefficients (`GatherFold::contract`); `k = 0`: none.
+        contract: (u32, u32),
+    },
     Narrow {
         total: u32,
         outer: u32,
@@ -388,15 +437,22 @@ pub(crate) enum Step {
         out_off: u32,
         meta_idx: usize,
     },
+    /// Up to four consecutive inputs of an `Op::Concat`, one dispatch: they
+    /// fill output-axis positions `[start, start + span)`, input `j` ending
+    /// at group position `ends[j]` (unused: `span`). `total = outer · span ·
+    /// inner`.
     Concat {
         total: u32,
-        outer: u32,
         inner: u32,
-        axis_in_size: u32,
+        span: u32,
         axis_out_size: u32,
         start: u32,
-        in_off: u32,
+        ends: [u32; 3],
+        in_offs: [u32; 4],
+        n_in: u32,
         out_off: u32,
+        /// Bit `j`: input `j` is read negated (a folded `Neg`).
+        neg_mask: u32,
     },
     Attention {
         batch: u32,
@@ -674,6 +730,21 @@ pub(crate) enum Step {
         /// `Sub`+`Concat` zero-pad away. Only set by the native-cuda-fft fusion
         /// for stockham-eligible sizes.
         real_input: bool,
+    },
+    /// `Op::Fft` (f32, `n` ≤ 1024) reading and writing through per-element
+    /// offset maps (`meta_buffers[in_map]`, `[out_map]`): the Transposes
+    /// around it folded in (`arena::fft_folds`).
+    FftMapped {
+        src_off: u32,
+        dst_off: u32,
+        in_map: usize,
+        out_map: usize,
+        outer: u32,
+        n_complex: u32,
+        inverse: bool,
+        norm_tag: u32,
+        /// Folded input scale (`arena::FftFold::scale`), times the norm's.
+        pre_scale: f32,
     },
     /// Fixed-point 1D FFT (`Op::FftQ`) — host fallback.
     ///
@@ -2388,6 +2459,7 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::Narrow { .. } => "rlx::Narrow",
         Step::KvAppend { .. } => "rlx::KvAppend",
         Step::Concat { .. } => "rlx::Concat",
+        Step::GatherBinary { .. } => "rlx::GatherBinary",
         Step::Transpose { .. } => "rlx::Transpose",
         Step::Expand { .. } => "rlx::Expand",
         Step::Argmax { .. } => "rlx::Argmax",
@@ -2413,6 +2485,8 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::RngUniform { .. } => "rlx::RngUniform",
         Step::SelectiveScan { .. } => "rlx::SelectiveScan",
         Step::Fft { .. } => "rlx::Fft",
+        Step::FftMapped { .. } => "rlx::FftMapped",
+        Step::MatmulT { .. } => "rlx::MatmulT",
         Step::FftQ { .. } => "rlx::FftQ",
         Step::LogMelHost { .. } => "rlx::LogMelHost",
         Step::LogMelBackwardHost { .. } => "rlx::LogMelBackwardHost",
@@ -2577,6 +2651,16 @@ pub(crate) fn fuse_elementwise_chains(schedule: Vec<Step>) -> Vec<Step> {
         i += 1;
     }
     out
+}
+
+/// Where the schedule's `Concat` steps are. [`fuse_elementwise_chains`] keeps
+/// each of them, in order, but moves those after a pair it merges.
+pub(crate) fn concat_positions(schedule: &[Step]) -> Vec<usize> {
+    let concats = schedule.iter().enumerate();
+    concats
+        .filter(|(_, s)| matches!(s, Step::Concat { .. }))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// (read offsets, write offsets) for a Step. Used by the multi-stream
@@ -2937,10 +3021,28 @@ pub(crate) fn step_offsets(step: &Step) -> (Vec<u32>, Vec<u32>) {
         } => (vec![*src_off, *dst_off], vec![*dst_off]),
         Step::Narrow {
             in_off, out_off, ..
-        }
-        | Step::Concat {
-            in_off, out_off, ..
         } => (vec![*in_off], vec![*out_off]),
+        Step::GatherBinary {
+            tabs,
+            idx,
+            n_tab,
+            out_off,
+            ..
+        } => {
+            let n = *n_tab as usize;
+            let reads = tabs[..n]
+                .iter()
+                .flat_map(GatherTable::segments)
+                .chain(idx[..n].iter().copied())
+                .collect();
+            (reads, vec![*out_off])
+        }
+        Step::Concat {
+            in_offs,
+            n_in,
+            out_off,
+            ..
+        } => (in_offs[..*n_in as usize].to_vec(), vec![*out_off]),
         Step::Transpose {
             in_off, out_off, ..
         }
@@ -3146,6 +3248,15 @@ pub(crate) fn step_offsets(step: &Step) -> (Vec<u32>, Vec<u32>) {
             vec![(*src_byte_off / 4) as u32],
             vec![(*dst_byte_off / 4) as u32],
         ),
+        Step::FftMapped {
+            src_off, dst_off, ..
+        } => (vec![*src_off], vec![*dst_off]),
+        Step::MatmulT {
+            a_off,
+            b_off,
+            c_off,
+            ..
+        } => (vec![*a_off, *b_off], vec![*c_off]),
         Step::FftQ {
             src_byte_off,
             dst_byte_off,

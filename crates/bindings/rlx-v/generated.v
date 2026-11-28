@@ -194,6 +194,7 @@ fn C.rlx_model_chat(a0 voidptr, a1 &char, a2 &char, a3 voidptr) i32
 fn C.rlx_model_transcribe(a0 voidptr, a1 voidptr, a2 usize, a3 u32, a4 &char, a5 voidptr) i32
 fn C.rlx_model_synthesize(a0 voidptr, a1 &char, a2 &char, a3 voidptr, a4 voidptr) i32
 fn C.rlx_model_embed(a0 voidptr, a1 voidptr, a2 usize, a3 &char, a4 voidptr) i32
+fn C.rlx_model_solve(a0 voidptr, a1 &char, a2 &char, a3 voidptr) i32
 fn C.rlx_graph_input(a0 voidptr, a1 &char, a2 voidptr, a3 usize, a4 &char, a5 voidptr) i32
 fn C.rlx_graph_param(a0 voidptr, a1 &char, a2 voidptr, a3 usize, a4 &char, a5 voidptr) i32
 fn C.rlx_graph_constant(a0 voidptr, a1 f64, a2 &char, a3 voidptr) i32
@@ -2461,6 +2462,21 @@ pub fn (self &Model) embed(texts []string, o ModelEmbedOpts) !json2.Any {
 	a_options := o.options or { '' }
 	mut o0 := voidptr(unsafe { nil })
 	check_rc(C.rlx_model_embed(self.h, ptr_of(a_texts), usize(texts.len), if o.options == none { &char(unsafe { nil }) } else { &char(a_options.str) }, voidptr(&o0)))!
+	return json2.decode[json2.Any](take_string(o0))!
+}
+
+@[params]
+pub struct ModelSolveOpts {
+pub:
+	options ?string
+}
+
+// The answer to JSON `params` (any JSON), for a package whose program
+// answers `solve`.
+pub fn (self &Model) solve(params string, o ModelSolveOpts) !json2.Any {
+	a_options := o.options or { '' }
+	mut o0 := voidptr(unsafe { nil })
+	check_rc(C.rlx_model_solve(self.h, &char(params.str), if o.options == none { &char(unsafe { nil }) } else { &char(a_options.str) }, voidptr(&o0)))!
 	return json2.decode[json2.Any](take_string(o0))!
 }
 

@@ -21,6 +21,8 @@ rlx-ir = { workspace = true }
 # actual matmul path where it's wanted.)
 rlx-cpu = { path = "../../backends/rlx-cpu", version = "0.2.20", default-features = false }
 rlx-driver = { workspace = true }
+# bf16 / f16 all-reduce wire (`set_group_wire`).
+half = "2"
 
 [features]
 default = []

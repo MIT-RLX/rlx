@@ -1987,49 +1987,64 @@ pub(crate) fn exec_gather(t: &Thunk, base: *mut u8) {
                 }
                 return;
             }
+            // Out-of-range rows leave the output untouched; negative
+            // indices clamp to row 0.
+            let id_f32 = sl(*idx, base, ni);
+            let id_i64 = (*idx_i64 != 0).then(|| sl_i64(*idx, base, ni));
+            let row_of = |i: usize| match id_i64 {
+                Some(ids) => ids[i].max(0) as usize,
+                None => id_f32[i] as usize,
+            };
             if *table_bytes == 8 {
                 let tab = sl_i64(*table, base, *table_len as usize);
                 let out = sl_mut_i64(*dst, base, ni * tr);
-                if *idx_i64 != 0 {
-                    let ids = sl_i64(*idx, base, ni);
-                    for i in 0..ni {
-                        let row = ids[i].max(0) as usize;
-                        if row < rows {
-                            out[i * tr..(i + 1) * tr]
-                                .copy_from_slice(&tab[row * tr..(row + 1) * tr]);
-                        }
-                    }
-                } else {
-                    let ids = sl(*idx, base, ni);
-                    for i in 0..ni {
-                        let row = ids[i] as usize;
-                        if row < rows {
-                            out[i * tr..(i + 1) * tr]
-                                .copy_from_slice(&tab[row * tr..(row + 1) * tr]);
-                        }
-                    }
-                }
+                gather_rows(tab, out, ni, tr, row_of);
             } else {
                 let tab = sl(*table, base, *table_len as usize);
                 let out = sl_mut(*dst, base, ni * tr);
-                if *idx_i64 != 0 {
-                    let ids = sl_i64(*idx, base, ni);
-                    for i in 0..ni {
-                        let row = ids[i].max(0) as usize;
-                        if row < rows {
-                            out[i * tr..(i + 1) * tr]
-                                .copy_from_slice(&tab[row * tr..(row + 1) * tr]);
-                        }
-                    }
-                } else {
-                    let ids = sl(*idx, base, ni);
-                    for i in 0..ni {
-                        let row = ids[i] as usize;
-                        if row < rows {
-                            out[i * tr..(i + 1) * tr]
-                                .copy_from_slice(&tab[row * tr..(row + 1) * tr]);
-                        }
-                    }
+                gather_rows(tab, out, ni, tr, row_of);
+            }
+        }
+    }
+}
+
+/// `out[i] = tab[row_of(i)]` over rows of `tr` elements. Short rows copy as
+/// fixed-size arrays: a `memcpy` call per 32–64 B row costs more than the
+/// copy (bispectrum gathers: 4096 rows of 16 floats).
+#[inline(always)]
+fn gather_rows<T: Copy>(
+    tab: &[T],
+    out: &mut [T],
+    ni: usize,
+    tr: usize,
+    row_of: impl Fn(usize) -> usize,
+) {
+    fn fixed<T: Copy, const N: usize>(
+        tab: &[T],
+        out: &mut [T],
+        ni: usize,
+        row_of: impl Fn(usize) -> usize,
+    ) {
+        let tab = tab.as_chunks::<N>().0;
+        for (i, o) in out.as_chunks_mut::<N>().0[..ni].iter_mut().enumerate() {
+            if let Some(src) = tab.get(row_of(i)) {
+                *o = *src;
+            }
+        }
+    }
+    match tr {
+        1 => fixed::<T, 1>(tab, out, ni, row_of),
+        2 => fixed::<T, 2>(tab, out, ni, row_of),
+        4 => fixed::<T, 4>(tab, out, ni, row_of),
+        8 => fixed::<T, 8>(tab, out, ni, row_of),
+        16 => fixed::<T, 16>(tab, out, ni, row_of),
+        32 => fixed::<T, 32>(tab, out, ni, row_of),
+        _ => {
+            let rows = tab.len() / tr.max(1);
+            for i in 0..ni {
+                let row = row_of(i);
+                if row < rows {
+                    out[i * tr..(i + 1) * tr].copy_from_slice(&tab[row * tr..(row + 1) * tr]);
                 }
             }
         }

@@ -726,3 +726,67 @@ fn dequant_grouped_matmul_tq2_0_cuda_matches_cpu() {
         rlx_gguf::GgmlType::TQ2_0,
     );
 }
+
+/// Every expert-bank scheme with a routed Metal GEMV (`DQ_MV_ROUTED`), at a
+/// decode row and a prefill-sized batch, against the CPU dequant reference.
+#[test]
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn dequant_grouped_matmul_routed_metal_matches_reference() {
+    use rlx_gguf::GgmlType as G;
+    let _gpu_guard = GpuTestGuard::acquire(Device::Metal);
+    let (k, n, num_experts) = (512, 8, 3);
+    for (scheme, ggml) in [
+        (QuantScheme::GgufQ8_0, G::Q8_0),
+        (QuantScheme::GgufNVFP4, G::NVFP4),
+        (QuantScheme::GgufQ3K, G::Q3K),
+        (QuantScheme::GgufIQ4NL, G::IQ4NL),
+        (QuantScheme::GgufMXFP4, G::MXFP4),
+        (QuantScheme::GgufQ2_0G64, G::Q2_0),
+        (QuantScheme::GgufIQ2XXS, G::IQ2XXS),
+        (QuantScheme::GgufIQ2XS, G::IQ2XS),
+        (QuantScheme::GgufIQ2S, G::IQ2S),
+        (QuantScheme::GgufIQ3XXS, G::IQ3XXS),
+        (QuantScheme::GgufIQ3S, G::IQ3S),
+        (QuantScheme::GgufIQ1S, G::IQ1S),
+        (QuantScheme::GgufIQ1M, G::IQ1M),
+        (QuantScheme::GgufBF16, G::BF16),
+    ] {
+        let packed = build_iq_expert_stack(num_experts, k, n, ggml, &[0.15, 0.30, 0.45]);
+        for expert_idx in [vec![1.0f32], vec![2.0, 0.0, 1.0, 2.0, 0.0]] {
+            let m = expert_idx.len();
+            let x: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.37).cos()).collect();
+            let expected =
+                reference_grouped_iq(&x, &packed, &expert_idx, m, k, n, num_experts, scheme);
+
+            let mut g = Graph::new("dq_grouped_matmul_routed");
+            let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+            let w_packed = g.param("w_packed", Shape::new(&[packed.len()], DType::U8));
+            let idx_in = g.input("expert_idx", Shape::new(&[m], DType::F32));
+            let y = g.add_node(
+                Op::DequantGroupedMatMul { scheme },
+                vec![x_in, w_packed, idx_in],
+                Shape::new(&[m, n], DType::F32),
+            );
+            g.set_outputs(vec![y]);
+            let mut compiled = Session::new(Device::Metal).compile(g);
+            compiled.set_param_typed("w_packed", &packed, DType::U8);
+            let actual = compiled
+                .run(&[("x", x.as_slice()), ("expert_idx", expert_idx.as_slice())])
+                .pop()
+                .unwrap();
+            for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                let rel = (a - e).abs() / e.abs().max(1.0);
+                assert!(
+                    rel < 1e-4,
+                    "{scheme:?} m={m} [{i}]: metal {a} vs reference {e} (rel {rel:.2e})"
+                );
+            }
+        }
+    }
+}
+
+/// GGUF BF16 banks (Inkling-2 `Q8_K_XL` experts) kept packed on the CPU.
+#[test]
+fn dequant_grouped_matmul_bf16_matches_per_expert_reference() {
+    run_grouped_iq_case(Device::Cpu, QuantScheme::GgufBF16, rlx_gguf::GgmlType::BF16);
+}

@@ -11,10 +11,11 @@ use crate::kernels::{
     ComplexWirtingerParams, Conv1dParams, Conv2dParams, Conv3dBwdInputParams,
     Conv3dBwdWeightParams, Conv3dParams, CopyParams, CumScanParams, CumsumBwdParams, CumsumParams,
     DequantMatmulMlxParams, DequantMatmulParams, ElementwiseRegionParams, ExpandParams,
-    FakeQuantizeParams, FftButterflyStageParams, FmaParams, FusedConvBiasActParams,
-    FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
-    GatedDeltaNetParams, GatedResidualBackwardParams, GatedResidualParams, GatherAxisParams,
-    GatherBwdParams, GatherParams, GroupNormBwdParams, GroupNormParams, GroupedMatmulParams,
+    FakeQuantizeParams, FftButterflyStageParams, FftMappedParams, FmaParams,
+    FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
+    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedDeltaNetParams,
+    GatedResidualBackwardParams, GatedResidualParams, GatherAxisParams, GatherBwdParams,
+    GatherFusedParams, GatherParams, GroupNormBwdParams, GroupNormParams, GroupedMatmulParams,
     GruParams, Im2Col2dParams, IndexingNdParams, LayerNormBwdParams, LayerNormParams, LstmParams,
     Mamba2Params, MatmulQkvParams, MatmulStridedParams, MaxPool2dBwdParams, MaxPool3dBwdParams,
     NarrowConcatParams, Pool1dParams, Pool2dParams, Pool3dParams, QConv2dParams, QMatMulParams,
@@ -515,6 +516,16 @@ pub(crate) enum Step {
     },
     Gather {
         params: GatherParams,
+    },
+    /// Leading-axis Gathers fused with what reads them
+    /// (`rlx_opt::gather_fold`): one `gather_fused` dispatch.
+    GatherFused {
+        params: GatherFusedParams,
+    },
+    /// An FFT reading and writing through the Transposes around it
+    /// (`rlx_opt::fft_fold`): one `fft_mapped` dispatch.
+    FftMapped {
+        params: FftMappedParams,
     },
     GatherAxis {
         params: GatherAxisParams,
@@ -1331,6 +1342,8 @@ impl Step {
             // scaled. Returning false disables the fast path for any graph
             // that contains an im2col conv (conv-heavy models don't use it).
             Step::Im2ColGpu { .. } => false,
+            // Row counts and contraction lengths are baked into its parameters.
+            Step::GatherFused { .. } | Step::FftMapped { .. } => false,
             // Generic host custom-op reads exact per-node shapes off the arena;
             // disable the active-extent optimization when one is present.
             Step::CustomHost { .. } => false,
@@ -1475,6 +1488,8 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::ConcatHost { .. } => "concat_host",
         Step::ConcatHostPieces { .. } => "concat_host_pieces",
         Step::Gather { .. } => "gather",
+        Step::GatherFused { .. } => "gather_fused",
+        Step::FftMapped { .. } => "fft_mapped",
         Step::GatherAxis { .. } => "gather_axis",
         Step::Attention { .. } => "attention",
         Step::AttentionBackward { .. } => "attention_bwd",

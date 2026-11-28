@@ -87,6 +87,9 @@ impl TensorPayload {
 pub struct GgufWriter {
     metadata: BTreeMap<String, MetaValue>,
     tensors: Vec<TensorPayload>,
+    /// Per tensor: its bytes come from the producer at write time
+    /// ([`Self::add_tensor_later`]); `bytes` is empty until then.
+    later: Vec<bool>,
     alignment: u64,
     version: u32,
 }
@@ -102,6 +105,7 @@ impl GgufWriter {
         Self {
             metadata: BTreeMap::new(),
             tensors: Vec::new(),
+            later: Vec::new(),
             alignment: DEFAULT_ALIGNMENT,
             version: 3,
         }
@@ -126,6 +130,31 @@ impl GgufWriter {
     pub fn add_tensor(&mut self, payload: TensorPayload) -> Result<()> {
         payload.validate()?;
         self.tensors.push(payload);
+        self.later.push(false);
+        Ok(())
+    }
+
+    /// Declare a tensor whose bytes are produced while writing
+    /// ([`Self::write_with`] / [`Self::write_to_path_with`]), so a writer of a
+    /// large model holds one tensor at a time instead of all of them.
+    pub fn add_tensor_later(
+        &mut self,
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        dtype: GgmlType,
+    ) -> Result<()> {
+        let name = name.into();
+        let n: usize = shape.iter().product();
+        if bytes_for_public(dtype, n).is_none() {
+            bail!("tensor {name}: {n} elements are not whole {dtype} blocks");
+        }
+        self.tensors.push(TensorPayload {
+            name,
+            shape,
+            dtype,
+            bytes: Vec::new(),
+        });
+        self.later.push(true);
         Ok(())
     }
 
@@ -146,10 +175,20 @@ impl GgufWriter {
 
     /// Write a complete GGUF v3 file to `path`.
     pub fn write_to_path<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        self.write_to_path_with(path, |t| bail!("tensor {}: no bytes producer", t.name))
+    }
+
+    /// [`Self::write_to_path`] with `produce` called, in file order, for each
+    /// tensor declared with [`Self::add_tensor_later`].
+    pub fn write_to_path_with<P: AsRef<Path>>(
+        &self,
+        path: P,
+        produce: impl FnMut(&TensorPayload) -> Result<Vec<u8>>,
+    ) -> Result<()> {
         let path = path.as_ref();
         let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
         let mut bw = BufWriter::new(f);
-        self.write(&mut bw)?;
+        self.write_with(&mut bw, produce)?;
         bw.flush()?;
         Ok(())
     }
@@ -157,6 +196,17 @@ impl GgufWriter {
     /// Stream the file into any seekable `Write` (e.g. a `Vec<u8>`
     /// via `std::io::Cursor`).
     pub fn write<W: Write + Seek>(&self, w: &mut W) -> Result<()> {
+        self.write_with(w, |t| bail!("tensor {}: no bytes producer", t.name))
+    }
+
+    /// [`Self::write`] with `produce` for the tensors declared with
+    /// [`Self::add_tensor_later`] (it gets the declaration; its bytes must be
+    /// the encoded size of `shape` × `dtype`).
+    pub fn write_with<W: Write + Seek>(
+        &self,
+        w: &mut W,
+        mut produce: impl FnMut(&TensorPayload) -> Result<Vec<u8>>,
+    ) -> Result<()> {
         // 1. Header
         w.write_all(&GGUF_MAGIC.to_le_bytes())?;
         w.write_all(&self.version.to_le_bytes())?;
@@ -181,11 +231,23 @@ impl GgufWriter {
         //    starts on an `alignment`-multiple within the segment).
         let mut offsets: Vec<u64> = Vec::with_capacity(self.tensors.len());
         let mut cursor: u64 = 0;
-        for t in &self.tensors {
+        let sizes: Vec<u64> = self
+            .tensors
+            .iter()
+            .zip(&self.later)
+            .map(|(t, &later)| {
+                if later {
+                    bytes_for_public(t.dtype, t.n_elements()).unwrap_or(0) as u64
+                } else {
+                    t.bytes.len() as u64
+                }
+            })
+            .collect();
+        for &n in &sizes {
             let pad = (self.alignment - (cursor % self.alignment)) % self.alignment;
             cursor += pad;
             offsets.push(cursor);
-            cursor += t.bytes.len() as u64;
+            cursor += n;
         }
         for (t, &off) in self.tensors.iter().zip(&offsets) {
             write_string(w, &t.name)?;
@@ -206,7 +268,7 @@ impl GgufWriter {
         //    declared offset within the data segment.
         let data_start = w.stream_position()?;
         let mut written: u64 = 0;
-        for (t, &off) in self.tensors.iter().zip(&offsets) {
+        for (i, (t, &off)) in self.tensors.iter().zip(&offsets).enumerate() {
             let target = data_start + off;
             let cur = w.stream_position()?;
             if cur < target {
@@ -217,12 +279,117 @@ impl GgufWriter {
                     t.name
                 );
             }
-            w.write_all(&t.bytes)?;
+            if self.later[i] {
+                let bytes = produce(t)?;
+                if bytes.len() as u64 != sizes[i] {
+                    bail!(
+                        "writer: tensor {} produced {} bytes, need {}",
+                        t.name,
+                        bytes.len(),
+                        sizes[i]
+                    );
+                }
+                w.write_all(&bytes)?;
+            } else {
+                w.write_all(&t.bytes)?;
+            }
             written = (w.stream_position()? - data_start).max(written);
         }
         let _ = written;
         Ok(())
     }
+}
+
+/// Copy `src` to `path`, with each tensor named in `retype` re-encoded as
+/// the given type by `encode` (called once per such tensor, in file order).
+///
+/// Streams the data: one re-encoded tensor is in memory at a time, the rest
+/// is copied from `src`'s mapping. Metadata, alignment, tensor order and every
+/// other tensor's bytes are kept.
+pub fn rewrite_gguf(
+    src: &crate::GgufFile,
+    path: impl AsRef<Path>,
+    retype: &std::collections::HashMap<String, GgmlType>,
+    mut encode: impl FnMut(&crate::GgufTensor, GgmlType) -> Result<Vec<u8>>,
+) -> Result<()> {
+    for name in retype.keys() {
+        if src.get(name).is_none() {
+            bail!("rewrite_gguf: no tensor {name}");
+        }
+    }
+    let mut tensors: Vec<&crate::GgufTensor> = src.tensors.values().collect();
+    tensors.sort_by_key(|t| t.offset);
+    let typed: Vec<(GgmlType, u64)> = tensors
+        .iter()
+        .map(|t| {
+            let dtype = retype.get(&t.name).copied().unwrap_or(t.dtype);
+            let n = bytes_for_public(dtype, t.n_elements()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "rewrite_gguf: {} has {} elements, not {dtype} blocks",
+                    t.name,
+                    t.n_elements()
+                )
+            })?;
+            Ok((dtype, n as u64))
+        })
+        .collect::<Result<_>>()?;
+
+    let path = path.as_ref();
+    let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    let align = src.alignment;
+    w.write_all(&GGUF_MAGIC.to_le_bytes())?;
+    w.write_all(&3u32.to_le_bytes())?;
+    w.write_all(&(tensors.len() as u64).to_le_bytes())?;
+    let mut metadata: BTreeMap<&String, &MetaValue> = src.metadata.iter().collect();
+    let align_meta = MetaValue::U32(align as u32);
+    let key = "general.alignment".to_string();
+    if align != DEFAULT_ALIGNMENT {
+        metadata.entry(&key).or_insert(&align_meta);
+    }
+    w.write_all(&(metadata.len() as u64).to_le_bytes())?;
+    for (k, v) in &metadata {
+        write_string(&mut w, k)?;
+        write_value(&mut w, v)?;
+    }
+    let mut offsets = Vec::with_capacity(tensors.len());
+    let mut cursor = 0u64;
+    for (_, n) in &typed {
+        cursor += (align - cursor % align) % align;
+        offsets.push(cursor);
+        cursor += n;
+    }
+    for ((t, (dtype, _)), off) in tensors.iter().zip(&typed).zip(&offsets) {
+        write_string(&mut w, &t.name)?;
+        w.write_all(&(t.shape.len() as u32).to_le_bytes())?;
+        for &d in &t.shape {
+            w.write_all(&(d as u64).to_le_bytes())?;
+        }
+        w.write_all(&dtype.to_u32().to_le_bytes())?;
+        w.write_all(&off.to_le_bytes())?;
+    }
+    let pos = w.stream_position()?;
+    write_zeros(&mut w, ((align - pos % align) % align) as usize)?;
+    let data_start = w.stream_position()?;
+    for ((t, (dtype, n)), off) in tensors.iter().zip(&typed).zip(&offsets) {
+        let cur = w.stream_position()? - data_start;
+        write_zeros(&mut w, (off - cur) as usize)?;
+        if retype.contains_key(&t.name) {
+            let bytes = encode(t, *dtype)?;
+            if bytes.len() as u64 != *n {
+                bail!(
+                    "rewrite_gguf: {} encoded to {} bytes, need {n}",
+                    t.name,
+                    bytes.len()
+                );
+            }
+            w.write_all(&bytes)?;
+        } else {
+            w.write_all(src.tensor_bytes(t)?)?;
+        }
+    }
+    w.flush()?;
+    Ok(())
 }
 
 fn write_string<W: Write>(w: &mut W, s: &str) -> Result<()> {

@@ -3061,4 +3061,13 @@ final class Model : Handle
         checkRc(capi.rlx_model_embed(h, a_texts.ptr, texts.length, jsonArg(options), &o0));
         return parseJSON(takeString(o0));
     }
+
+    /// The answer to JSON `params` (any JSON), for a package whose program
+    /// answers `solve`.
+    JSONValue solve(JSONValue params, JSONValue options = JSONValue.init)
+    {
+        void* o0;
+        checkRc(capi.rlx_model_solve(h, jsonArg(params), jsonArg(options), &o0));
+        return parseJSON(takeString(o0));
+    }
 }

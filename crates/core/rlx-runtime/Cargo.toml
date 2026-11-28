@@ -46,6 +46,10 @@ linked-plugins = []
 # ── CPU backends ─────────────────────────────────────────────
 # Base CPU with SIMD kernels (NEON/AVX) + persistent thread pool
 cpu = ["dep:rlx-cpu", "rlx-cpu/splat"]
+# rlx-cpu's spinning worker pool for small graphs (`rlx_cpu::spin_pool`):
+# sub-microsecond hand-offs for runs of short steps; keeps those cores busy
+# while a run lasts. Opt-in.
+cpu-spin-pool = ["cpu", "rlx-cpu/spin-pool"]
 
 # VRAM-aware device selection: fold host GPU/VRAM detection
 # (rlx-hwprofile) into `fastest_device_with_vram`. Off by default — only
@@ -150,6 +154,8 @@ ble = ["rlx-driver/ble"]
 
 # NVIDIA CUDA native; native CUDA tile raster.
 cuda = ["cpu", "dep:rlx-cuda"]
+# NCCL device collectives for CUDA groups (`device_collectives::init`).
+nccl = ["cuda", "rlx-cuda/nccl"]
 
 # Route GPU FFT through NVIDIA cuFFT (see rlx-cuda's `cufft` feature).
 cufft = ["cuda", "rlx-cuda/cufft"]
@@ -164,6 +170,8 @@ native-gpu-fft = ["rlx-metal?/native-gpu-fft", "rlx-wgpu?/native-gpu-fft"]
 
 # AMD GPU (ROCm/HIP); splat via CPU reference between segments.
 rocm = ["cpu", "dep:rlx-rocm"]
+# RCCL device collectives for ROCm groups (`device_collectives::init`).
+rccl = ["rocm", "rlx-rocm/rccl"]
 
 # Google TPU via libtpu's PJRT plugin
 tpu = ["cpu", "dep:rlx-tpu"]
@@ -359,6 +367,10 @@ workspace = true
 # [[example]]
 # name = "splat_common_splat_session"
 # required-features = ["cpu"]
+
+[[example]]
+name = "device_collectives_one_rank"
+required-features = ["cpu"]
 
 [[example]]
 name = "graph_devices_demo"

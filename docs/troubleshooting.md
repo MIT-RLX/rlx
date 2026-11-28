@@ -115,6 +115,24 @@ runs the graph on the device and on CPU with the same inputs and reports:
 
 In Rust: `rlx_runtime::debug::debug_graph`.
 
+### The first run is right and later ones are wrong
+
+Something is kept from one run to the next. On CUDA and ROCm, try in turn:
+
+- `RLX_STATIC_WEIGHT_PACK=0` rebuilds the fused weight packs every run. If that
+  fixes it, the pack was overwritten or the wrong step was skipped.
+- `RLX_CUDA_ARENA_NO_REUSE=1` / `RLX_ROCM_ARENA_NO_REUSE=1` give every tensor its
+  own slot. If that fixes it, two tensors share bytes. If it changes the wrong
+  answer but does not fix it, look past the planner.
+
+A test that runs once cannot see these faults: run at least twice, with
+different inputs. Comparing slot offsets is not enough either, as two slots can
+overlap from different offsets (`static_weight_pack_planning.rs` in `rlx-cuda`
+and `rlx-rocm`).
+
+Wrong only after a rewind, a snapshot or a longer context: check that the cache
+reads back what the device holds (`rlx-runtime/tests/kv_resident_row_feed.rs`).
+
 ## NaN or Inf appears
 
 - `RLX_DEBUG_NANS=1` names the op that produced the first non-finite value

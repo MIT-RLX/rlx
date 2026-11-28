@@ -10,7 +10,10 @@
 //! open_trainer("model.rlxp", {
 //!   function: "forward",                 // a package function
 //!   dims: {seq: 128},                    // its symbols, sized
-//!   loss: {cross_entropy: {logits: "logits", labels: "labels", mask: "mask"}}
+//!   loss: {cross_entropy: {logits: "logits", labels: "labels", mask: "mask",
+//!                          weight: "weight"}}   // weight: a [1] input scaling the loss
+//!       | {distill: {logits: "logits", targets: "targets", mask: "mask",
+//!                    labels: "labels", alpha: 0.5}}  // soft targets [rows, classes]
 //!       | {mse: {output: "y", target: "target"}}
 //!       | {output: "loss"},              // the function computes its own
 //!   train: "all"                          // every param
@@ -18,6 +21,9 @@
 //!        | {lora: {targets: ["*proj*"], rank: 8, alpha: 16}}
 //!        | {sae: {tap: "layer3", width: 4096, l1: 1e-3}},
 //!   optimizer: {lr: 1e-4, beta1, beta2, eps, weight_decay},
+//!   accumulate: true,   // PackageTrainer::accumulate before a step
+//!   device: "cpu" | "metal" | "gpu" | …   // where it trains (cpu)
+//!   qat: {params: {"<param>": {lo: 0, hi: 15}, …}},  // with lora: see below
 //! })
 //! ```
 //!
@@ -30,6 +36,16 @@
 //! graph); [`PackageTrainer::save_adapter`] writes the LoRA factors as an
 //! adapter package over the trained one, which opens as the base with them
 //! merged, in the layout each tensor is stored in.
+//!
+//! With `qat`, a LoRA'd weight is trained as it will be stored: the
+//! matmul reads `W + s·D·U` snapped to the param's quantization grid,
+//! `clamp(round((w − o)/σ), lo, hi)·σ + o` with the frozen per-element
+//! scale `σ` and offset `o` the caller gives (`qat.<param>.scale`,
+//! `qat.<param>.offset`, in the matmul's `[in, out]` layout; see
+//! [`open_trainer_with`]), its gradient passed straight through. The
+//! untrained model is unchanged (`W` is on its grid), and the adapter,
+//! merged and recoded onto the same grid (`rlx_gguf::grid::recode`), is
+//! what was trained.
 //!
 //! A sparse autoencoder trains on one activation of the function, the node
 //! `tap` names (its `name`, or `#id`), the base frozen: `z = relu((h −
@@ -231,7 +247,13 @@ fn scalar(g: &mut Graph, v: f32) -> NodeId {
 
 /// `g` with each matmul whose weight is a param matching `targets` adapted
 /// by a low-rank update `scale · (x·D)·U`; the sites.
-fn with_lora(g: &Graph, targets: &[String], rank: usize, scale: f32) -> Result<(Graph, Vec<Lora>)> {
+fn with_lora(
+    g: &Graph,
+    targets: &[String],
+    rank: usize,
+    scale: f32,
+    qat: &HashMap<String, (i32, i32)>,
+) -> Result<(Graph, Vec<Lora>)> {
     let mut sites = Vec::new();
     let mut out = rlx_ir::stateful::rebuild(g, |out, _, node, inputs| {
         if !matches!(node.op, Op::MatMul) {
@@ -253,6 +275,42 @@ fn with_lora(g: &Graph, targets: &[String], rank: usize, scale: f32) -> Result<(
         let (k, n) = (dims[0], dims[1]);
         let i = sites.len();
         let (down, up) = (format!("lora.{i}.down"), format!("lora.{i}.up"));
+        if let Some(&(lo, hi)) = qat.get(&param) {
+            // `x · snap(W + s·D·U)`, the snap's gradient the identity.
+            let d = out.param(down.clone(), Shape::new(&[k, rank], DType::F32));
+            let u = out.param(up.clone(), Shape::new(&[rank, n], DType::F32));
+            let du = out.mm(d, u);
+            let s = scalar(out, scale);
+            let du = out.mul(du, s);
+            let w = out.add(inputs[1], du);
+            let kn = Shape::new(&[k, n], DType::F32);
+            let sigma = out.param(format!("qat.{param}.scale"), kn.clone());
+            let off = out.param(format!("qat.{param}.offset"), kn.clone());
+            let t = out.sub(w, off);
+            let t = out.div(t, sigma);
+            let r = out.add_node(
+                Op::Activation(rlx_ir::op::Activation::Round),
+                vec![t],
+                kn.clone(),
+            );
+            let c = out.clamp_(r, lo as f32, hi as f32);
+            let q = out.mul(c, sigma);
+            let q = out.add(q, off);
+            let gap = out.sub(q, w);
+            let gap = out.stop_gradient(gap);
+            let wq = out.add(w, gap);
+            let y = out.mm(inputs[0], wq);
+            out.node_mut(y).name = node.name.clone();
+            sites.push(Lora {
+                param,
+                transposed,
+                down,
+                up,
+                k,
+                n,
+            });
+            return Ok(Some(y));
+        }
         let y = out.mm(inputs[0], inputs[1]);
         let x_shape = out.node(inputs[0]).shape.clone();
         let x_dims = static_dims(&x_shape).map_err(|e| e.to_string())?;
@@ -346,6 +404,19 @@ pub(super) fn specialize_function(
 /// `g`'s scalar loss as its only output, as `loss` says.
 fn with_loss(mut g: Graph, loss: &Value) -> Result<Graph> {
     let f32s = |d: &[usize]| Shape::new(d, DType::F32);
+    // A masked mean over rows: `Σ v·m / Σ m`, or the mean.
+    let masked_mean = |g: &mut Graph, per: NodeId, mask: Option<NodeId>| match mask {
+        Some(mask) => {
+            let kept = g.mul(per, mask);
+            let num = g.sum(kept, vec![0], false);
+            let den = g.sum(mask, vec![0], false);
+            g.div(num, den)
+        }
+        None => g.mean(per, vec![0], false),
+    };
+    // The loss's `weight` input, when it names one: `[1]`, any sign (a
+    // policy gradient's advantage, a preference step's ±coefficient).
+    let mut weight = None;
     let total = if let Some(name) = loss.get("output").and_then(Value::as_str) {
         let o = output_named(&g, name)?;
         let dims = static_dims(&g.node(o).shape)?;
@@ -370,16 +441,52 @@ fn with_loss(mut g: Graph, loss: &Value) -> Result<Graph> {
             vec![logits, labels],
             f32s(&[rows]),
         );
-        match field("mask") {
-            // Masked rows (0) count for nothing: `Σ ce·m / Σ m`.
-            Some(m) => {
-                let mask = g.input(m, f32s(&[rows]));
-                let kept = g.mul(per, mask);
-                let num = g.sum(kept, vec![0], false);
-                let den = g.sum(mask, vec![0], false);
-                g.div(num, den)
+        if let Some(w) = field("weight") {
+            weight = Some(g.input(w, f32s(&[1])));
+        }
+        // Masked rows (0) count for nothing.
+        let mask = field("mask").map(|m| g.input(m, f32s(&[rows])));
+        masked_mean(&mut g, per, mask)
+    } else if let Some(d) = loss.get("distill") {
+        // Cross-entropy against soft targets (a teacher's distribution at
+        // each row): `−Σ_c t·log p`, then, with `labels`, blended with the
+        // hard cross-entropy: `α·soft + (1 − α)·hard`.
+        let field = |k: &str| d.get(k).and_then(Value::as_str);
+        let o = output_named(&g, field("logits").context("distill names its `logits`")?)?;
+        let dims = static_dims(&g.node(o).shape)?;
+        let c = *dims.last().context("logits have a class axis")?;
+        let rows: usize = dims[..dims.len() - 1].iter().product();
+        let logits = g.reshape_(o, vec![rows as i64, c as i64]);
+        let t = g.input(
+            field("targets").context("distill names its `targets` input")?,
+            f32s(&[rows, c]),
+        );
+        let p = g.sm(logits, -1);
+        // Clamped: a row's zero targets times log 0 would be NaN.
+        let p = g.clamp_(p, 1e-30, 1.0);
+        let lp = g.log(p);
+        let tl = g.mul(t, lp);
+        let s = g.sum(tl, vec![1], false);
+        let soft = g.neg(s);
+        let mask = field("mask").map(|m| g.input(m, f32s(&[rows])));
+        let soft = masked_mean(&mut g, soft, mask);
+        match field("labels") {
+            Some(l) => {
+                let alpha = d.get("alpha").and_then(Value::as_f64).unwrap_or(0.5) as f32;
+                let labels = g.input(l, f32s(&[rows]));
+                let hard = g.add_node(
+                    Op::SoftmaxCrossEntropyWithLogits,
+                    vec![logits, labels],
+                    f32s(&[rows]),
+                );
+                let hard = masked_mean(&mut g, hard, mask);
+                let a = g.full(&[], alpha, DType::F32);
+                let b = g.full(&[], 1.0 - alpha, DType::F32);
+                let soft = g.mul(soft, a);
+                let hard = g.mul(hard, b);
+                g.add(soft, hard)
             }
-            None => g.mean(per, vec![0], false),
+            None => soft,
         }
     } else if let Some(mse) = loss.get("mse") {
         let field = |k: &str| mse.get(k).and_then(Value::as_str);
@@ -394,9 +501,12 @@ fn with_loss(mut g: Graph, loss: &Value) -> Result<Graph> {
         let all: Vec<usize> = (0..shape.rank()).collect();
         g.mean(d2, all, false)
     } else {
-        bail!("`loss` is {{output}}, {{cross_entropy}} or {{mse}}");
+        bail!("`loss` is {{output}}, {{cross_entropy}}, {{distill}} or {{mse}}");
     };
-    let total = g.reshape_(total, vec![1]);
+    let mut total = g.reshape_(total, vec![1]);
+    if let Some(w) = weight {
+        total = g.mul(total, w);
+    }
     g.node_mut(total).name = Some("loss".into());
     g.set_outputs(vec![total]);
     Ok(g)
@@ -418,6 +528,16 @@ fn uniform(n: usize, bound: f32, seed: u64) -> Vec<f32> {
 /// Prepare the package at `path` for training, as `options` (over the model
 /// block's `train`) say (see the module docs).
 pub fn prepare(path: &str, options: &Value) -> Result<Prepared> {
+    prepare_with(path, options, &HashMap::new())
+}
+
+/// [`prepare`] with `extra` param values (frozen ones the package does not
+/// hold: a `qat` grid's scales and offsets).
+pub fn prepare_with(
+    path: &str,
+    options: &Value,
+    extra: &HashMap<String, Vec<f32>>,
+) -> Result<Prepared> {
     let base = PathBuf::from(path);
     let mut pkg = Opened::open_merged(&base)?;
     let o = merged(&pkg.meta, options);
@@ -444,7 +564,19 @@ pub fn prepare(path: &str, options: &Value) -> Result<Prepared> {
         if targets.is_empty() {
             bail!("lora names its `targets`");
         }
-        let (g, sites) = with_lora(&graph, &targets, rank, scale)?;
+        let qat: HashMap<String, (i32, i32)> = o
+            .pointer("/qat/params")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .map(|(name, r)| {
+                        let at = |k: &str| r.get(k).and_then(Value::as_i64).unwrap_or(0) as i32;
+                        (name.clone(), (at("lo"), at("hi")))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (g, sites) = with_lora(&graph, &targets, rank, scale, &qat)?;
         graph = g;
         lora = sites;
     }
@@ -496,7 +628,10 @@ pub fn prepare(path: &str, options: &Value) -> Result<Prepared> {
                 uniform(l.k * rank, 1.0 / (l.k as f32).sqrt(), seed)
             }
             Some(l) => vec![0.0; rank * l.n],
-            None => pkg.weights.values(&name, &dims)?,
+            None => match extra.get(&name) {
+                Some(v) => v.clone(),
+                None => pkg.weights.values(&name, &dims)?,
+            },
         };
         initial.insert(name, values);
     }
@@ -563,9 +698,26 @@ pub fn prepare(path: &str, options: &Value) -> Result<Prepared> {
 }
 
 /// Open `path` to train it (see [`prepare`]) on a [`ResidentTrainer`]
-/// (AdamW) on the CPU.
+/// (AdamW) on the options' `device` (the CPU by default).
 pub fn open_trainer(path: &str, options: &Value) -> Result<PackageTrainer> {
-    let p = prepare(path, options)?;
+    open_trainer_with(path, options, &HashMap::new())
+}
+
+/// [`open_trainer`] with `extra` param values (see [`prepare_with`]).
+pub fn open_trainer_with(
+    path: &str,
+    options: &Value,
+    extra: &HashMap<String, Vec<f32>>,
+) -> Result<PackageTrainer> {
+    let device = match options.get("device").and_then(Value::as_str) {
+        None => crate::Device::Cpu,
+        Some(name) => crate::device_parse::parse_device(name)
+            .map_err(|e| anyhow::anyhow!("trainer device '{name}': {e}"))?,
+    };
+    if !crate::is_available(device) {
+        bail!("trainer device {device:?} is not available in this build or on this machine");
+    }
+    let p = prepare_with(path, options, extra)?;
     let opt = &p.optimizer;
     let f = |k: &str, d: f32| opt.get(k).and_then(Value::as_f64).map_or(d, |v| v as f32);
     let d = AdamSpec::default();
@@ -593,13 +745,93 @@ pub fn open_trainer(path: &str, options: &Value) -> Result<PackageTrainer> {
             }
         })
         .collect();
-    let trainer = ResidentTrainer::new(&p.graph, &wrt, &p.initial, &spec, crate::Device::Cpu)
-        .map_err(|e| anyhow::anyhow!("'{}' cannot be trained: {e:?}", p.graph.name))?;
+    let accumulate = options
+        .get("accumulate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let trainer = if accumulate {
+        ResidentTrainer::with_accumulation(
+            &p.graph,
+            &wrt,
+            &p.initial,
+            &crate::train::FusedRule::Adam(spec),
+            device,
+            &crate::CompileOptions::new(),
+        )
+    } else {
+        ResidentTrainer::new(&p.graph, &wrt, &p.initial, &spec, device)
+    }
+    .map_err(|e| anyhow::anyhow!("'{}' cannot be trained: {e:?}", p.graph.name))?;
     Ok(PackageTrainer {
         trainer,
         inputs: p.inputs,
         saves: p.saves,
     })
+}
+
+/// One function of a package, sized, compiled with its weights, run on
+/// f32 feeds: what a trainer reads from another model (a teacher's logits
+/// at every row, say).
+pub struct FunctionRunner {
+    compiled: crate::CompiledGraph,
+    inputs: Vec<(String, Vec<usize>)>,
+}
+
+/// Open `function` of the package at `path` at `dims`, on `device`.
+pub fn open_function(
+    path: &str,
+    function: &str,
+    dims: &Value,
+    device: crate::Device,
+) -> Result<FunctionRunner> {
+    let mut pkg = Opened::open_merged(Path::new(path))?;
+    let graph = specialize_function(&mut pkg, function, dims.as_object())?;
+    let inputs = graph
+        .nodes()
+        .iter()
+        .filter_map(|n| match &n.op {
+            Op::Input { name } => Some((name.clone(), static_dims(&n.shape).ok()?)),
+            _ => None,
+        })
+        .collect();
+    let params = params_of(&graph);
+    let mut compiled = pkg.weights.compile(device, graph);
+    pkg.weights.bind(&mut compiled, &params)?;
+    Ok(FunctionRunner { compiled, inputs })
+}
+
+impl FunctionRunner {
+    pub fn inputs(&self) -> &[(String, Vec<usize>)] {
+        &self.inputs
+    }
+
+    /// The function's outputs, as f32, for `batch` (every input by name).
+    pub fn run(&mut self, batch: &[Tensor]) -> Result<Vec<Vec<f32>>> {
+        let feeds: Vec<(String, Vec<f32>)> = self
+            .inputs
+            .iter()
+            .map(|(name, dims)| {
+                let t = batch
+                    .iter()
+                    .find(|t| &t.name == name)
+                    .with_context(|| format!("the batch has no '{name}'"))?;
+                let v = as_f32(t)?;
+                let want: usize = dims.iter().product();
+                if v.len() != want {
+                    bail!(
+                        "'{name}' has {} values; the function takes {dims:?}",
+                        v.len()
+                    );
+                }
+                Ok((name.clone(), v))
+            })
+            .collect::<Result<_>>()?;
+        let refs: Vec<(&str, &[f32])> = feeds
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect();
+        Ok(self.compiled.run(&refs))
+    }
 }
 
 /// A batch tensor's values as f32: integers (ids) widened.
@@ -683,6 +915,24 @@ impl PackageTrainer {
             .and_then(|v| v.first())
             .copied()
             .context("the step returned no loss")
+    }
+
+    /// Add `batch`'s gradient to the sum the next [`Self::step`] applies
+    /// (opened with `accumulate: true`); its loss.
+    pub fn accumulate(&mut self, batch: &[Tensor]) -> Result<f32> {
+        if !self.trainer.accumulates() {
+            bail!("accumulating gradients needs the trainer option `accumulate: true`");
+        }
+        let feeds = self.feeds(batch)?;
+        let refs: Vec<(&str, &[f32])> = feeds
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect();
+        let outs = self.trainer.accumulate(&refs);
+        outs.first()
+            .and_then(|v| v.first())
+            .copied()
+            .context("the run returned no loss")
     }
 
     /// The loss on `batch`, nothing trained.

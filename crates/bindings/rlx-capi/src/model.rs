@@ -299,3 +299,20 @@ pub unsafe extern "C" fn rlx_model_embed(
         out::json(out, &rows, "rlx_model_embed out")
     })
 }
+
+/// The answer to `params_json` (any JSON), as JSON, for a package whose
+/// program answers `solve`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rlx_model_solve(
+    m: *mut RlxModel,
+    params_json: *const c_char,
+    options_json: *const c_char,
+    out: *mut *mut c_char,
+) -> i32 {
+    guard(|| unsafe {
+        let params = arg::json(params_json, "rlx_model_solve params")?;
+        let opts = arg::json(options_json, "rlx_model_solve options")?;
+        let answer = borrow(m, "model")?.0.solve(&params, &opts)?;
+        out::json(out, &answer, "rlx_model_solve out")
+    })
+}

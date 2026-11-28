@@ -341,12 +341,21 @@ pub fn codecs() -> Vec<Codec> {
     ]
 }
 
-/// Schemes whose grid does not contain exact zero.
+/// Schemes that cannot store an all-zero block exactly.
 ///
-/// IQ1_M reconstructs as `d·(2·grid + 1 + delta)`, an odd-multiple lattice with
-/// no zero point — so a zero input necessarily reconstructs nonzero. This is a
-/// property of the format, not a bug.
-pub const ZERO_NOT_REPRESENTABLE: &[&str] = &["IQ1_M"];
+/// None: IQ1_M's lattice `d·(2·grid + 1 + delta)` has no zero point, but an
+/// all-zero block encodes with block scale `d = 0` (as llama.cpp's encoder
+/// does), which decodes to zero.
+pub const ZERO_NOT_REPRESENTABLE: &[&str] = &[];
+
+/// Fixed-grid schemes whose encoder is not a fixed point on its own output.
+///
+/// Q3_K refits its 6-bit sub-block scales against the block's signed maximum
+/// (llama.cpp's `make_q3_quants` with RMSE refinement), so re-encoding decoded
+/// values can pick a different grid. The encoder is byte-identical to
+/// llama.cpp's, which re-encodes `test_vector(1024, 0xABCD)` the same way
+/// (`tests/encode_parity.rs`).
+pub const NOT_IDEMPOTENT: &[&str] = &["Q3_K"];
 
 /// Why an invariant failed — enough to localize without a debugger.
 #[derive(Debug, Clone)]
@@ -675,7 +684,7 @@ mod tests {
             // Codebook encoders search a non-convex set; a re-encoded block may
             // land on a different-but-comparable entry, so idempotence is not
             // promised. Every scheme with a *fixed* grid must be a fixed point.
-            if matches!(c.grid, Grid::Lut) {
+            if matches!(c.grid, Grid::Lut) || NOT_IDEMPOTENT.contains(&c.name) {
                 continue;
             }
             let src = test_vector(c.block_elems * 4, 0xABCD);

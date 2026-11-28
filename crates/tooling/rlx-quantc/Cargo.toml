@@ -1,0 +1,40 @@
+[package]
+name = "rlx-quantc"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description = "Quantization compiler — measure each weight's output KL per code, then pick one code per item under a size budget (multiple-choice knapsack)"
+authors.workspace      = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+readme                 = "README.md"
+repository.workspace   = true
+documentation.workspace = true
+
+[dependencies]
+rlx-ir = { workspace = true }
+rlx-gguf = { workspace = true, features = ["ir"] }
+# LAPACK / BLAS (Cholesky, triangular solves, GEMM) for LDLQ (feature `ldlq`).
+rlx-cpu = { workspace = true, optional = true }
+# Reverse-mode gradients for distillation (feature `distill`).
+rlx-autodiff = { workspace = true, optional = true }
+# default-features = false + cpu: same unification rule as rlx-opscope (no
+# OpenBLAS link requirement when path-depended from rlx-models).
+rlx-runtime = { path = "../../core/rlx-runtime", version = "0.2.20", default-features = false, features = ["cpu"] }
+anyhow     = "1"
+half       = "2"
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = []
+# GPTQ / LDLQ error feedback (`ldlq` module): links LAPACK through rlx-cpu.
+ldlq = ["dep:rlx-cpu"]
+# Fine-tune a plan's quantized weights toward the original (`distill`).
+distill = ["dep:rlx-autodiff"]
+metal = ["rlx-runtime/metal"]
+cuda  = ["rlx-runtime/cuda"]
+
+[lints]
+workspace = true

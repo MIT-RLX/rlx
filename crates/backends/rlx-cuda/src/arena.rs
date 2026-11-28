@@ -380,6 +380,99 @@ fn is_arena_view(graph: &Graph, node: &rlx_ir::Node) -> bool {
     }
 }
 
+/// Byte offset of a `Narrow` that is one contiguous block of its input (every
+/// dim before `axis` is 1), when it can be an offset view of the input's slot:
+/// real dtype, block start a multiple of `align`, not a graph output, and not
+/// fed to a `KvAppend` (which writes its input in place).
+fn narrow_view_bytes(graph: &Graph, node: &rlx_ir::Node, align: usize) -> Option<usize> {
+    let Op::Narrow { axis, start, .. } = &node.op else {
+        return None;
+    };
+    if node.shape.dtype().is_complex() || graph.outputs.contains(&node.id) {
+        return None;
+    }
+    let dims = graph.node(*node.inputs.first()?).shape.dims();
+    let static_dim = |d: &rlx_ir::Dim| d.is_static().then(|| d.unwrap_static());
+    if !dims[..*axis].iter().all(|d| static_dim(d) == Some(1)) {
+        return None;
+    }
+    let inner = dims[*axis + 1..]
+        .iter()
+        .map(static_dim)
+        .product::<Option<usize>>()?;
+    let bytes = start * inner * 4;
+    let writes_input = graph
+        .nodes()
+        .iter()
+        .any(|u| matches!(u.op, Op::KvAppend { .. }) && u.inputs.first() == Some(&node.id));
+    (bytes.is_multiple_of(align) && !writes_input).then_some(bytes)
+}
+
+pub(crate) use rlx_opt::gather_fold::{
+    GatherFolds, GatherMode, negs_folded_into_concat, table_segments,
+};
+
+/// [`rlx_opt::gather_fold::gather_folds`] with every fold rlx-cuda runs; a
+/// step does not write through a Transpose an FFT reads through. Tables are
+/// not read through Transposes: the GEMM before them writes transposed
+/// (`matmul_transpose_folds`).
+pub(crate) fn gather_folds(graph: &Graph) -> GatherFolds {
+    let (_, fft_replaced) = fft_folds(graph);
+    let opts = rlx_opt::gather_fold::GatherFoldOptions {
+        read_through: false,
+        ..rlx_opt::gather_fold::GatherFoldOptions::ALL
+    };
+    rlx_opt::gather_fold::gather_folds(graph, opts, &fft_replaced)
+}
+
+pub(crate) use rlx_opt::fft_fold::{FftFold, fft_fold_maps, write_through_map};
+
+/// [`rlx_opt::fft_fold::fft_folds`] for rlx-cuda's single-kernel radix-2 FFT.
+pub(crate) fn fft_folds(graph: &Graph) -> (HashMap<NodeId, FftFold>, HashSet<NodeId>) {
+    rlx_opt::fft_fold::fft_folds(graph, |n| {
+        rlx_ir::fft::FftGpuPlan::new(n).is_some_and(|p| p.single_inner_only())
+    })
+}
+
+/// 2-D f32 `MatMul`s whose only reader is a `[1, 0]` Transpose: the GEMM
+/// writes the transposed product into that Transpose's slot directly
+/// (`Step::MatmulT`), and the Transpose never runs. Not when an FFT reads
+/// through that Transpose instead (see [`fft_folds`]).
+pub(crate) fn matmul_transpose_folds(graph: &Graph) -> HashMap<NodeId, NodeId> {
+    let mut readers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for n in graph.nodes() {
+        for &i in &n.inputs {
+            readers.entry(i).or_default().push(n.id);
+        }
+    }
+    let (_, fft_replaced) = fft_folds(graph);
+    let f32_2d = |id: NodeId| {
+        let s = &graph.node(id).shape;
+        s.dtype() == DType::F32 && s.rank() == 2
+    };
+    graph
+        .nodes()
+        .iter()
+        .filter(|n| {
+            matches!(n.op, Op::MatMul)
+                && n.inputs.len() == 2
+                && f32_2d(n.id)
+                && f32_2d(n.inputs[0])
+                && f32_2d(n.inputs[1])
+                && !graph.outputs.contains(&n.id)
+        })
+        .filter_map(|n| match readers.get(&n.id).map(Vec::as_slice) {
+            Some([t])
+                if matches!(&graph.node(*t).op, Op::Transpose { perm } if perm == &[1, 0])
+                    && !fft_replaced.contains(t) =>
+            {
+                Some((n.id, *t))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Nodes that reach one of `roots` through a pure view chain (Reshape /
 /// StopGradient / identity Cast), mapped to the root they alias.
 ///
@@ -422,10 +515,11 @@ pub fn view_alias_closure(graph: &Graph, roots: &HashSet<NodeId>) -> HashMap<Nod
 /// set + resident weights.
 ///
 /// Safe for CUDA specifically: kernels dispatch in schedule order on the default
-/// stream (in-order), and `Op::Narrow` is materialised as a real copy (not an
-/// alias), so — unlike the wgpu planner — no view keeps a parent buffer live past
-/// its last real read. Reads are attributed to the alias root so a Reshape/Cast
-/// consumer keeps the underlying buffer alive. Set `RLX_CUDA_ARENA_NO_REUSE=1` to
+/// stream (in-order), and views — Reshape/Cast, and a `Narrow` that is one
+/// contiguous block of a computed tensor (an offset into its slot, see
+/// [`narrow_view_bytes`]; other Narrows are real copies) — have their reads
+/// attributed to the alias root, so a view's consumer keeps the underlying
+/// buffer alive. Set `RLX_CUDA_ARENA_NO_REUSE=1` to
 /// fall back to the old unique-slot-per-node behaviour.
 pub fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
     plan_f32_uniform_excluding(graph, align, &HashSet::new())
@@ -499,16 +593,37 @@ pub fn plan_f32_uniform_with_half(
     let n = nodes.len();
     let schedule: Vec<NodeId> = nodes.iter().map(|nd| nd.id).collect();
 
-    // Resolve each node to the buffer-owning ancestor it aliases (view chains).
+    // Resolve each node to the buffer-owning ancestor it aliases (view chains),
+    // and its byte offset in that buffer (non-zero only below a Narrow view).
     let mut root_of: HashMap<NodeId, NodeId> = HashMap::with_capacity(n);
+    let mut view_off: HashMap<NodeId, usize> = HashMap::new();
     for node in nodes {
-        let root = if is_arena_view(graph, node) {
-            match node.inputs.first() {
-                Some(in_id) => *root_of.get(in_id).unwrap_or(in_id),
-                None => node.id,
+        let parent = node.inputs.first().map(|i| *root_of.get(i).unwrap_or(i));
+        let narrow = narrow_view_bytes(graph, node, align).filter(|_| {
+            // Only into a computed buffer this plan owns: Params / Inputs /
+            // Constants may live elsewhere (shared params) or be re-uploaded.
+            parent.is_some_and(|r| {
+                !exclude.contains(&r)
+                    && !native_half.contains_key(&r)
+                    && !matches!(
+                        graph.node(r).op,
+                        Op::Param { .. } | Op::Input { .. } | Op::Constant { .. }
+                    )
+            })
+        });
+        let root = match (parent, narrow) {
+            (Some(r), Some(bytes)) => {
+                let base = view_off.get(&node.inputs[0]).copied().unwrap_or(0);
+                view_off.insert(node.id, base + bytes);
+                r
             }
-        } else {
-            node.id
+            (Some(r), None) if is_arena_view(graph, node) => {
+                if let Some(&o) = view_off.get(&node.inputs[0]) {
+                    view_off.insert(node.id, o);
+                }
+                r
+            }
+            _ => node.id,
         };
         root_of.insert(node.id, root);
     }
@@ -568,6 +683,10 @@ pub fn plan_f32_uniform_with_half(
                 continue;
             }
             let r = root(node.id);
+            // Birth 0 too, as `extend_static_weight_pack_liveness` does: a buffer
+            // that dies before the pack is built is written again on the next
+            // run, over a pack that is not.
+            birth.insert(r, 0);
             death.entry(r).and_modify(|d| *d = n).or_insert(n);
         }
     }
@@ -590,6 +709,86 @@ pub fn plan_f32_uniform_with_half(
                     .or_insert(de);
             }
         }
+    }
+
+    // Fused gathers (see `gather_folds`): the step reads their indices and
+    // tables — through an elided Concat, its inputs — when it runs, and a
+    // Transpose it writes through is live from then on.
+    {
+        let folds = gather_folds(graph);
+        let negs = negs_folded_into_concat(graph);
+        let pos: HashMap<NodeId, usize> =
+            nodes.iter().enumerate().map(|(i, nd)| (nd.id, i)).collect();
+        for (o, t) in &folds.write_through {
+            let at = pos[o];
+            birth
+                .entry(root(*t))
+                .and_modify(|b| *b = (*b).min(at))
+                .or_insert(at);
+        }
+        for (&out, fold) in &folds.by_out {
+            let at = *death.get(&root(out)).unwrap_or(&n);
+            for &g in &fold.gathers {
+                let (table, idx) = (graph.node(g).inputs[0], graph.node(g).inputs[1]);
+                let srcs = table_segments(graph, table, &folds, &negs)
+                    .into_iter()
+                    .map(|(src, _, _)| src)
+                    .chain([idx]);
+                for src in srcs {
+                    death
+                        .entry(root(src))
+                        .and_modify(|d| *d = (*d).max(at))
+                        .or_insert(at);
+                }
+            }
+        }
+    }
+
+    // GEMMs writing their transposed product (see `matmul_transpose_folds`):
+    // the Transpose's slot is live from the GEMM on.
+    {
+        let pos: HashMap<NodeId, usize> =
+            nodes.iter().enumerate().map(|(i, nd)| (nd.id, i)).collect();
+        for (mm, t) in matmul_transpose_folds(graph) {
+            let at = pos[&mm];
+            birth
+                .entry(root(t))
+                .and_modify(|b| *b = (*b).min(at))
+                .or_insert(at);
+        }
+    }
+
+    // FFTs reading through / writing into Transposes (see `fft_folds`): the
+    // source lives until the FFT, the written slot from it.
+    {
+        let pos: HashMap<NodeId, usize> =
+            nodes.iter().enumerate().map(|(i, nd)| (nd.id, i)).collect();
+        for (fft, fold) in fft_folds(graph).0 {
+            let at = pos[&fft];
+            if let Some((src, _)) = fold.input {
+                death
+                    .entry(root(src))
+                    .and_modify(|d| *d = (*d).max(at))
+                    .or_insert(at);
+            }
+            if let Some(t) = fold.output {
+                birth
+                    .entry(root(t))
+                    .and_modify(|b| *b = (*b).min(at))
+                    .or_insert(at);
+            }
+        }
+    }
+
+    // Folded Neg (see `negs_folded_into_concat`): its Concats read the Neg's
+    // input, so that input lives as long as the Neg's output would.
+    for id in negs_folded_into_concat(graph) {
+        let de = *death.get(&root(id)).unwrap_or(&n);
+        let p = root(graph.node(id).inputs[0]);
+        death
+            .entry(p)
+            .and_modify(|d| *d = (*d).max(de))
+            .or_insert(de);
     }
 
     // Params / Inputs / Constants are resident for the whole execution; graph
@@ -858,13 +1057,21 @@ pub fn plan_f32_uniform_with_half(
         }
     }
 
-    // Alias nodes (Reshape/Cast/StopGradient) borrow their root's slot.
+    // Alias nodes (Reshape/Cast/StopGradient, block Narrows) borrow their
+    // root's slot, at their offset into it.
     for node in nodes {
         let r = root(node.id);
         if r != node.id
             && let Some(root_slot) = assignments.get(&r).cloned()
         {
-            assignments.insert(node.id, root_slot);
+            let slot = match view_off.get(&node.id) {
+                Some(&o) => BufferSlot {
+                    offset: root_slot.offset + o,
+                    size: root_slot.size - o,
+                },
+                None => root_slot,
+            };
+            assignments.insert(node.id, slot);
         }
     }
 

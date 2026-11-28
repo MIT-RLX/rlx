@@ -30,3 +30,25 @@ extern "C" __global__ void transpose(
     }
     arena[out_off + i] = arena[in_off + src];
 }
+
+// `c = (a · b)ᵀ` for row-major a [m, k], b [k, n] → c [n, m]: the fallback of
+// rlx-cuda's `Step::MatmulT` when cuBLAS is unavailable (a thread an output).
+extern "C" __global__ void matmul_t_naive(
+    float* arena,
+    unsigned int m,
+    unsigned int k,
+    unsigned int n,
+    unsigned int a_off,
+    unsigned int b_off,
+    unsigned int c_off
+) {
+    unsigned int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= m * n) return;
+    unsigned int j = o / m;  // column of a · b
+    unsigned int i = o % m;  // row of a · b
+    float acc = 0.0f;
+    for (unsigned int s = 0; s < k; ++s) {
+        acc += arena[a_off + i * k + s] * arena[b_off + s * n + j];
+    }
+    arena[c_off + o] = acc;
+}

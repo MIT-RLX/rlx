@@ -249,6 +249,12 @@ impl Model {
             .map_err(err("Model.embed"))?;
         Ok(json!(rows))
     }
+
+    /// The answer to JSON `params`, as JSON: a package program's `solve`.
+    pub fn solve(&mut self, params: &Value, options: &Value) -> ApiResult<Value> {
+        let options = opts(options);
+        catch("Model.solve", || self.inner.solve(params, &options))?.map_err(err("Model.solve"))
+    }
 }
 
 fn opts(options: &Value) -> Value {

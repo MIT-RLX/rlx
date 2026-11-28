@@ -1,0 +1,59 @@
+#version 450
+// `softmax.comp` for long rows: one 256-thread workgroup per (o, j), its
+// threads striding over the axis — a max tree, per-thread Kahan sums of
+// exp(x - max) added in a pairwise tree, then the normalised write. Same view
+// and push block as `softmax.comp` ([outer, axis_len, inner]).
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint outer;
+    uint axis_len;
+    uint inner;
+    uint in_off;
+    uint out_off;
+} pc;
+
+shared float part[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint o = row / pc.inner;
+    uint j = row % pc.inner;
+    uint base = o * pc.axis_len * pc.inner + j;
+
+    float m = -3.402823466e38;
+    for (uint k = tid; k < pc.axis_len; k += 256u) {
+        m = max(m, arena_load(pc.in_off + base + k * pc.inner));
+    }
+    part[tid] = m;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (tid < h) { part[tid] = max(part[tid], part[tid + h]); }
+        barrier();
+    }
+    m = part[0];
+    barrier();
+
+    float sum = 0.0;
+    float c = 0.0;
+    for (uint k = tid; k < pc.axis_len; k += 256u) {
+        float e = exp(arena_load(pc.in_off + base + k * pc.inner) - m);
+        float y = e - c;
+        float t = sum + y;
+        c = (t - sum) - y;
+        sum = t;
+    }
+    part[tid] = sum;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (tid < h) { part[tid] += part[tid + h]; }
+        barrier();
+    }
+    float total = part[0];
+    float inv = (total > 0.0) ? (1.0 / total) : 0.0;
+    for (uint k = tid; k < pc.axis_len; k += 256u) {
+        uint idx = base + k * pc.inner;
+        arena_store(pc.out_off + idx, exp(arena_load(pc.in_off + idx) - m) * inv);
+    }
+}

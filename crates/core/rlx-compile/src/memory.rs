@@ -1007,6 +1007,63 @@ pub fn adjacent_group_norm_activations(graph: &Graph) -> Vec<GroupNormActivation
     out
 }
 
+/// A decode step's MLP fused by the backend reads the gate / up matmuls' input
+/// at their product (`Mul` or `FusedSwiGLU`), and the down matmul's at the
+/// residual `Add`: later than the matmuls do, by when their slot could be the
+/// fused op's own result. Hold each one-row GGUF matmul's input until then (a
+/// few KB a layer).
+fn extend_decode_mlp_operand_liveness(graph: &Graph, ranges: &mut HashMap<NodeId, (usize, usize)>) {
+    use rlx_ir::Op;
+    use rlx_ir::op::BinaryOp;
+    let step: HashMap<NodeId, usize> = graph
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id, i))
+        .collect();
+    let mut readers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for n in graph.nodes() {
+        for &i in &n.inputs {
+            readers.entry(i).or_default().push(n.id);
+        }
+    }
+    for n in graph.nodes() {
+        let Op::DequantMatMul { scheme } = &n.op else {
+            continue;
+        };
+        let last = n.shape.rank().checked_sub(1).map(|r| n.shape.dim(r));
+        let one_row = last.is_some_and(
+            |d| matches!(d, rlx_ir::Dim::Static(w) if n.shape.num_elements() == Some(w)),
+        );
+        if !scheme.is_gguf() || !one_row {
+            continue;
+        }
+        // Split, reshape and activation lead from the matmul to the fused op.
+        let mut until = 0;
+        let mut at = vec![(n.id, 0)];
+        while let Some((id, depth)) = at.pop() {
+            for &r in readers.get(&id).into_iter().flatten() {
+                match &graph.node(r).op {
+                    Op::Binary(BinaryOp::Mul | BinaryOp::Add) | Op::FusedSwiGLU { .. } => {
+                        until = until.max(step[&r]);
+                    }
+                    Op::Activation(_) | Op::Narrow { .. } | Op::Reshape { .. } if depth < 4 => {
+                        at.push((r, depth + 1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if until == 0 {
+            continue;
+        }
+        let (root, _) = resolve_view_root(graph, n.inputs[0]);
+        for id in [n.inputs[0], root] {
+            ranges.entry(id).and_modify(|r| r.1 = r.1.max(until));
+        }
+    }
+}
+
 /// Apply [`conv3d_epilogue_folds`] to the live ranges.
 fn extend_conv3d_epilogue_fold_liveness(
     graph: &Graph,
@@ -1052,6 +1109,74 @@ fn extend_conv3d_epilogue_fold_liveness(
             && let Some(r) = ranges.get_mut(&tensor)
         {
             r.1 = r.1.max(cs);
+        }
+    }
+}
+
+/// Apply [`crate::gather_fold::gather_fold_reads`] (all folds) to the live
+/// ranges: each read tensor lives as long as the fused result.
+fn extend_gather_fold_liveness(graph: &Graph, ranges: &mut HashMap<NodeId, (usize, usize)>) {
+    use crate::gather_fold::{GatherFoldOptions, gather_fold_reads, gather_folds};
+    let folds = gather_folds(
+        graph,
+        GatherFoldOptions::ALL,
+        &std::collections::HashSet::new(),
+    );
+    if folds.by_out.is_empty() {
+        return;
+    }
+    let step_of: HashMap<NodeId, usize> = graph
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id, i))
+        .collect();
+    // A step writing through a Transpose fills that slot when it runs.
+    for (o, t) in &folds.write_through {
+        let (root, _) = resolve_view_root(graph, *t);
+        if let (Some(&at), Some(r)) = (step_of.get(o), ranges.get_mut(&root)) {
+            r.0 = r.0.min(at);
+        }
+    }
+    for (tensor, out) in gather_fold_reads(graph, &folds) {
+        let (out_root, _) = resolve_view_root(graph, out);
+        let Some(until) = ranges.get(&out_root).map(|r| r.1) else {
+            continue;
+        };
+        let (root, _) = resolve_view_root(graph, tensor);
+        for id in [tensor, root] {
+            ranges.entry(id).and_modify(|r| r.1 = r.1.max(until));
+        }
+    }
+}
+
+/// Apply [`crate::fft_fold::fft_folds`] (any length) to the live ranges.
+fn extend_fft_fold_liveness(graph: &Graph, ranges: &mut HashMap<NodeId, (usize, usize)>) {
+    let (folds, _) = crate::fft_fold::fft_folds(graph, |_| true);
+    if folds.is_empty() {
+        return;
+    }
+    let step_of: HashMap<NodeId, usize> = graph
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id, i))
+        .collect();
+    for (fft, fold) in folds {
+        let Some(&at) = step_of.get(&fft) else {
+            continue;
+        };
+        if let Some((src, _)) = fold.input {
+            let (root, _) = resolve_view_root(graph, src);
+            for id in [src, root] {
+                ranges.entry(id).and_modify(|r| r.1 = r.1.max(at));
+            }
+        }
+        if let Some(t) = fold.output {
+            let (root, _) = resolve_view_root(graph, t);
+            for id in [t, root] {
+                ranges.entry(id).and_modify(|r| r.0 = r.0.min(at));
+            }
         }
     }
 }
@@ -1799,6 +1924,23 @@ pub struct MemoryPlanOptions {
     /// see [`conv3d_epilogue_folds`]. Off by default: a backend that does not
     /// fold gets the tighter, ordinary liveness.
     pub fold_conv3d_epilogue: bool,
+    /// When true, keep what a fused Gather step reads live until that step
+    /// runs — see [`crate::gather_fold::gather_fold_reads`]. Every fold is
+    /// assumed, so a backend that runs only some still agrees with the plan.
+    /// On by default: rlx-cpu's thunk compiler folds on every plan it is
+    /// handed, and the cost is a little arena for graphs that have such
+    /// folds (their tables and indices are mostly params and constants,
+    /// resident anyway).
+    pub fold_gathers: bool,
+    /// When true, account for FFTs reading and writing through the
+    /// Transposes around them — see [`crate::fft_fold::fft_folds`]: the
+    /// source lives until the FFT, the written Transpose's slot from it.
+    /// Every power-of-two length is assumed. Off by default.
+    pub fold_ffts: bool,
+    /// When true, hold a one-row GGUF matmul's activation until the product or
+    /// residual add a backend may fuse it into — see
+    /// [`extend_decode_mlp_operand_liveness`]. Off by default.
+    pub hold_decode_mlp_operands: bool,
     /// When true, do not reserve arena for the weight transposes a backend
     /// reads in place with a transposed GEMM — see
     /// [`is_foldable_weight_transpose`]. Off by default, for the same reason as
@@ -1824,6 +1966,9 @@ impl MemoryPlanOptions {
             elide_bank_transposes: false,
             elide_weight_transposes: false,
             fold_conv3d_epilogue: false,
+            fold_gathers: true,
+            fold_ffts: false,
+            hold_decode_mlp_operands: false,
             elide_requires_small_m: false,
         }
     }
@@ -1842,6 +1987,9 @@ impl MemoryPlanOptions {
             elide_bank_transposes: false,
             elide_weight_transposes: false,
             fold_conv3d_epilogue: false,
+            fold_gathers: true,
+            fold_ffts: false,
+            hold_decode_mlp_operands: false,
             elide_requires_small_m: false,
         }
     }
@@ -1967,12 +2115,25 @@ pub fn plan_memory_aligned(graph: &Graph, alignment: usize) -> MemoryPlan {
 /// reuse slots that a mid-schedule CPU indexing thunk still needs to read,
 /// which drifts long ODE chains (F5 DiT on a sharded >4 GiB arena).
 pub fn plan_memory_f32_uniform(graph: &Graph, alignment: usize) -> MemoryPlan {
+    plan_memory_f32_uniform_inner(graph, alignment, false)
+}
+
+/// [`plan_memory_f32_uniform`] for a backend that runs the fused Gather steps
+/// of [`crate::gather_fold`] and the mapped FFTs of [`crate::fft_fold`]
+/// ([`MemoryPlanOptions::fold_gathers`], [`MemoryPlanOptions::fold_ffts`]).
+pub fn plan_memory_f32_uniform_folds(graph: &Graph, alignment: usize) -> MemoryPlan {
+    plan_memory_f32_uniform_inner(graph, alignment, true)
+}
+
+fn plan_memory_f32_uniform_inner(graph: &Graph, alignment: usize, folds: bool) -> MemoryPlan {
     let pin = graph_has_host_indexing(graph)
         || rlx_ir::env::var("RLX_PIN_OUTPUT_ANCESTORS").as_deref() == Some("1");
     let opts = MemoryPlanOptions {
         // Default off: deep feed-forward vocoders (HiFi-GAN) need reuse to
         // stay under wgpu's 4 GiB single-buffer / binding limits.
         pin_output_ancestors: pin,
+        fold_gathers: folds,
+        fold_ffts: folds,
         ..MemoryPlanOptions::default()
     };
     plan_memory_aligned_inner(graph, alignment, opts, None, ArenaWidthPolicy::F32Uniform)
@@ -2449,6 +2610,15 @@ fn plan_memory_aligned_inner(
     }
     if opts.fold_conv3d_epilogue {
         extend_conv3d_epilogue_fold_liveness(graph, &mut ranges);
+    }
+    if opts.hold_decode_mlp_operands {
+        extend_decode_mlp_operand_liveness(graph, &mut ranges);
+    }
+    if opts.fold_gathers {
+        extend_gather_fold_liveness(graph, &mut ranges);
+    }
+    if opts.fold_ffts {
+        extend_fft_fold_liveness(graph, &mut ranges);
     }
     let mut opts = opts;
     if graph_exports_onnx_duration(graph) {

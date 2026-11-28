@@ -1229,7 +1229,7 @@ class Group:
 # ── Training (cargo feature `training`, default on) ────────────────
 
 OptimizerKind = Literal[
-    "sgd", "adam", "adamw", "lion", "muon", "muon_adamw", "radam", "nadamw",
+    "sgd", "adam", "adamw", "lion", "muon", "muon_adamw", "radam", "nadamw", "chain", "groups",
     "lamb", "mars", "soap", "sophia", "qhadamw", "adafactor",
 ]
 
@@ -1237,8 +1237,10 @@ class Optimizer:
     """``rlx-optim`` over caller-owned arrays. Options: ``lr``, ``beta1``,
     ``beta2``, ``eps``, ``weight_decay``, ``momentum``, ``nesterov``, ``gamma``,
     ``rho``, ``f32_math``, ``muon_scale``. ``muon_adamw`` is Muon on the 2-D
-    matrices and AdamW on every other param."""
-    def __init__(self, kind: OptimizerKind = "adamw", **opts: float) -> None: ...
+    matrices and AdamW on every other param. ``chain`` is built of ``pieces``,
+    ``groups`` gives parts of the model their own optimizers (``groups``,
+    ``default``)."""
+    def __init__(self, kind: OptimizerKind = "adamw", **opts: Any) -> None: ...
     def step(
         self, params: Mapping[str, tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]],
     ) -> dict[str, npt.NDArray[np.float32]]: ...
@@ -1432,6 +1434,9 @@ class Model:
     def embed(
         self, texts: Sequence[str] | str, options: Mapping[str, Any] | None = None, **kw: Any,
     ) -> npt.NDArray[np.float32]: ...
+    def solve(
+        self, params: Any, options: Mapping[str, Any] | None = None, **kw: Any,
+    ) -> Any: ...
 
 def model_providers() -> list[dict[str, Any]]: ...
 def load_model_plugin(path: str) -> list[str]: ...

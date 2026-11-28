@@ -2973,6 +2973,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "lzma-rust2"
 version = "0.15.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5119,6 +5125,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rlx-arc"
+version = "0.2.20"
+dependencies = [
+ "anyhow",
+ "rlx-agent",
+ "rlx-gguf",
+ "rlx-ir",
+ "rlx-pkg",
+ "rlx-runtime",
+ "rlx-text",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "rlx-autodiff"
 version = "0.2.20"
 dependencies = [
@@ -5220,6 +5243,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rlx-bispectrum"
+version = "0.2.20"
+dependencies = [
+ "rlx-autodiff",
+ "rlx-ir",
+ "rlx-runtime",
+ "serde_json",
+]
+
+[[package]]
 name = "rlx-capi"
 version = "0.2.20"
 dependencies = [
@@ -5252,10 +5285,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rlx-circuit"
+version = "0.2.20"
+dependencies = [
+ "anyhow",
+ "rlx-ir",
+ "rlx-pkg",
+ "rlx-runtime",
+ "rlx-text",
+ "serde_json",
+]
+
+[[package]]
 name = "rlx-collectives"
 version = "0.2.20"
 dependencies = [
  "anyhow",
+ "half",
  "rlx-autodiff",
  "rlx-cpu",
  "rlx-driver",
@@ -5886,6 +5932,8 @@ dependencies = [
  "bincode",
  "chacha20poly1305",
  "criterion",
+ "ed25519-dalek 2.2.0",
+ "lz4_flex",
  "memmap2",
  "rand_core 0.6.4",
  "rayon",
@@ -5901,6 +5949,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "tempfile",
  "xxhash-rust",
  "zip",
@@ -5934,6 +5983,21 @@ dependencies = [
  "rlx-mlx-io",
  "rlx-opt",
  "tempfile",
+]
+
+[[package]]
+name = "rlx-quantc"
+version = "0.2.20"
+dependencies = [
+ "anyhow",
+ "half",
+ "rlx-autodiff",
+ "rlx-cpu",
+ "rlx-gguf",
+ "rlx-ir",
+ "rlx-runtime",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -209,6 +209,7 @@ module C = struct
   external c_rlx_model_transcribe : model_h option -> float array -> int -> int -> string option -> string option = "caml_rlx_model_transcribe"
   external c_rlx_model_synthesize : model_h option -> string option -> string option -> float array * int = "caml_rlx_model_synthesize"
   external c_rlx_model_embed : model_h option -> string array -> int -> string option -> string option = "caml_rlx_model_embed"
+  external c_rlx_model_solve : model_h option -> string option -> string option -> string option = "caml_rlx_model_solve"
   external c_rlx_graph_input : graph_h option -> string option -> int array -> int -> string option -> int = "caml_rlx_graph_input"
   external c_rlx_graph_param : graph_h option -> string option -> int array -> int -> string option -> int = "caml_rlx_graph_param"
   external c_rlx_graph_constant : graph_h option -> float -> string option -> int = "caml_rlx_graph_constant"
@@ -2350,5 +2351,11 @@ module Model = struct
   (* One vector per text ([[f32, …], …]), for an embedding model. *)
   let embed ?options self (texts : string array) =
     let r = c_rlx_model_embed (Some self) texts (Array.length texts) (Option.map Json.to_string options) in
+    (Json.of_string (Option.value r ~default:"null"))
+
+  (* The answer to JSON `params` (any JSON), for a package whose program *)
+  (* answers `solve`. *)
+  let solve ?options self (params : Json.t) =
+    let r = c_rlx_model_solve (Some self) (Some (Json.to_string params)) (Option.map Json.to_string options) in
     (Json.of_string (Option.value r ~default:"null"))
 end

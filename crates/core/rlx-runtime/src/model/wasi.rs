@@ -160,7 +160,9 @@ fn write_u64(caller: &mut Caller<'_, Host>, ptr: i32, v: u64) -> bool {
 fn iovecs(caller: &Caller<'_, Host>, iovs: i32, n: i32) -> Option<Vec<(i32, usize)>> {
     let raw = read_mem(caller, iovs, n as usize * 8)?;
     Some(
-        raw.chunks_exact(8)
+        raw.as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| {
                 (
                     i32::from_le_bytes([c[0], c[1], c[2], c[3]]),

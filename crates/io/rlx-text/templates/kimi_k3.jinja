@@ -2,7 +2,7 @@
     MIT License, Copyright (c) 2023-2026 The ggml authors), which ports
     Moonshot's encoding_k3.py. Changed here: a `developer` message renders as
     `system` (OpenAI's name for it; vLLM maps it the same way). Checked against
-    vLLM's encoding_k3 golden renders (tests/kimi_k3_template.rs). -#}
+    vLLM's encoding_k3 reference renders (tests/kimi_k3_template.rs). -#}
 {%- macro escape_attr(value) -%}
 {{- value|string|replace('&', '&amp;')|replace('"', '&quot;') -}}
 {%- endmacro -%}

@@ -20,7 +20,8 @@
 //!
 //! `RLX_METAL_FUSED_ELEMENTWISE_MIXED=1` also fuses the elementwise regions of
 //! any other graph (the rest stays as is): for graphs that run on thunks
-//! anyway, such as a training step with its optimizer update in the graph.
+//! anyway, such as a training step with its optimizer update in the graph. On
+//! by itself for a packed MoE too large for MPSGraph (`thunk_only_moe`; `=0` off).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -160,6 +161,25 @@ fn source(g: &Graph, members: &[NodeId], externals: &[NodeId]) -> String {
     s
 }
 
+/// A packed MoE past the MPSGraph bind limit: it runs on thunks whatever this
+/// pass does, and its step is thousands of small elementwise dispatches
+/// (Inkling-2-Mini decode: 62 → 55-59 ms). Dense GGUF models stay out, their
+/// SwiGLU / residual peepholes (`fuse_decode_mlp`) match the separate ops.
+fn thunk_only_moe(graph: &Graph) -> bool {
+    let param_bytes: usize = graph
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.op, Op::Param { .. }))
+        .map(|n| n.shape.num_elements().unwrap_or(0) * n.shape.dtype().size_bytes())
+        .sum();
+    rlx_ir::env::var("RLX_METAL_FUSED_ELEMENTWISE_MIXED").as_deref() != Some("0")
+        && param_bytes >= crate::backend::compile::MPS_BIND_CLIFF_BYTES
+        && graph
+            .nodes()
+            .iter()
+            .any(|n| matches!(n.op, Op::DequantGroupedMatMul { .. }))
+}
+
 /// `graph` with its elementwise regions as single custom nodes. The replaced
 /// nodes are left dead for the caller's dead-code pass.
 pub(crate) fn fuse(mut graph: Graph) -> Graph {
@@ -173,7 +193,7 @@ pub(crate) fn fuse(mut graph: Graph) -> Graph {
         ) || fusable(&graph, n)
     });
     let mixed = !pure;
-    if mixed && !rlx_ir::env::flag("RLX_METAL_FUSED_ELEMENTWISE_MIXED") {
+    if mixed && !rlx_ir::env::flag("RLX_METAL_FUSED_ELEMENTWISE_MIXED") && !thunk_only_moe(&graph) {
         return graph;
     }
     // In a mixed graph each region replaces that many dispatches, and a

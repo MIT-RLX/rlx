@@ -410,6 +410,7 @@ is a binding without it (the reason follows the table).
 | `Model.transcribe` | `Model.transcribe` | `Model.transcribe` | `rlx_model_transcribe` | `Model.transcribe` |
 | `Model.synthesize` | `Model.synthesize` | `Model.synthesize` | `rlx_model_synthesize` | `Model.synthesize` |
 | `Model.embed` | `Model.embed` | `Model.embed` | `rlx_model_embed` | `Model.embed` |
+| `Model.solve` | `Model.solve` | `Model.solve` | `rlx_model_solve` | `Model.solve` |
 
 Where a binding lacks a row:
 
