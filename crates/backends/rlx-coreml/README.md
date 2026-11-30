@@ -21,7 +21,7 @@ Engine.
 | `src/host_exec.rs` | host ops (FFT, RNN, sampling, custom kernels, …) |
 | `src/op_registry.rs` | `Op::Custom` kernel registry |
 | `src/chip.rs` | ANE / chip introspection (`ane_available`, `chip_info`) |
-| `csrc/coreml_shim.m` | Objective-C bridge over `CoreML.framework` (compiled by `build.rs`) |
+| `src/ffi.rs` | `CoreML.framework` through objc2: load (compiling and caching the `.mlmodelc`), predict, compute plan |
 | `src/ffi.rs`, `src/backend.rs` | execution (Apple platforms only) |
 
 MIL emission and `.mlpackage` writing are pure Rust and build on every

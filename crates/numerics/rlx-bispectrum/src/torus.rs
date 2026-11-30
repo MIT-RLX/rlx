@@ -104,6 +104,26 @@ impl CnOnCn {
     pub fn with_batch_pairing(self, on: bool) -> Result<Self, BispectrumError> {
         self.0.with_batch_pairing(on).map(Self)
     }
+
+    /// A chosen set of coefficients `β_{k1,k2}`, in the given order — e.g.
+    /// the principal domain of a band-limited signal plus the `(0, k)`
+    /// power terms, instead of all `n(n+1)/2` pairs of the full set. Each
+    /// pair needs `k1, k2 < n`. [`TorusOnTorus::invert`] works when the set
+    /// contains every selective pair (in either order).
+    pub fn with_pairs(n: usize, pairs: Vec<(usize, usize)>) -> Result<Self, BispectrumError> {
+        if n == 0 {
+            return Err(BispectrumError::Invalid("n must be positive".into()));
+        }
+        if pairs.is_empty() {
+            return Err(BispectrumError::Invalid("pairs must be non-empty".into()));
+        }
+        if let Some(&(a, b)) = pairs.iter().find(|&&(a, b)| a >= n || b >= n) {
+            return Err(BispectrumError::Invalid(format!(
+                "pair ({a}, {b}) out of range for n = {n}"
+            )));
+        }
+        TorusOnTorus::with_pairs(vec![n], false, pairs).map(Self)
+    }
 }
 
 impl Deref for CnOnCn {
@@ -265,15 +285,24 @@ impl TorusOnTorus {
         let (sel, at): (Vec<(usize, usize)>, Vec<usize>) = if self.selective {
             (self.pairs.clone(), (0..g).collect())
         } else {
+            // Full or custom set: find each selective pair (β is symmetric).
             let sel = selective_pairs(&self.ns);
-            // Upper-triangle row i starts at Σ_{r<i} (g − r) = i·g − i(i−1)/2.
+            let index: std::collections::HashMap<(usize, usize), usize> = self
+                .pairs
+                .iter()
+                .enumerate()
+                .map(|(i, &(a, b))| ((a.min(b), a.max(b)), i))
+                .collect();
             let at = sel
                 .iter()
                 .map(|&(a, b)| {
-                    let (i, j) = (a.min(b), a.max(b));
-                    i * g - i * i.saturating_sub(1) / 2 + (j - i)
+                    index.get(&(a.min(b), a.max(b))).copied().ok_or_else(|| {
+                        BispectrumError::Invalid(format!(
+                            "coefficient set lacks the selective pair ({a}, {b}) needed to invert"
+                        ))
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             (sel, at)
         };
         if beta.iter().any(|v| !v.is_finite()) {

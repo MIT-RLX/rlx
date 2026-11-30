@@ -454,13 +454,10 @@ fn dequant_gguf(@builtin(global_invocation_id) gid3: vec3<u32>) {
                              | (u32(read_w(qs_rel + base + 2u)) << 16u) | (u32(read_w(qs_rel + base + 3u)) << 24u);
                 let aux32_1 = u32(read_w(qs_rel + base + 4u)) | (u32(read_w(qs_rel + base + 5u)) << 8u)
                              | (u32(read_w(qs_rel + base + 6u)) << 16u) | (u32(read_w(qs_rel + base + 7u)) << 24u);
-                let a0 = u32(aux32_0 & 0xFFu);
-                let a1 = u32((aux32_0 >> 8) & 0xFFu);
-                let a2 = u32((aux32_0 >> 16) & 0xFFu);
-                let a3 = u32((aux32_0 >> 24) & 0xFFu);
                 let db = d * (0.5 + f32(aux32_1 >> 28)) * 0.25;
                 for (var l: u32 = 0u; l < 4u; l = l + 1u) {
-                    let gb = select(a3, select(a2, select(a1, a0, l == 0u), l == 1u), l == 2u);
+                    // grid index = byte l of aux32[0] (llama.cpp's `aux8[l]`)
+                    let gb = (aux32_0 >> (8u * l)) & 0xFFu;
                     let grid_off = IQ_GRID_OFF_IQ2XXS + gb * 8u;
                     let signs = lut_u8( IQ_GRID_OFF_KSIGNS + ((aux32_1 >> (7u * l)) & 127u));
                     for (var j: u32 = 0u; j < 8u; j = j + 1u) {

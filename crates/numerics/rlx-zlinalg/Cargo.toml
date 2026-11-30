@@ -1,0 +1,25 @@
+[package]
+name = "rlx-zlinalg"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description = "Dense complex linear algebra in pure Rust: LU, inverse, SVD, condition number, Schur and eigendecomposition, matrix powers, with LAPACK's algorithms and NumPy's conventions"
+authors.workspace      = true
+license.workspace      = true
+keywords = ["linear-algebra", "complex", "lapack", "svd", "eigenvalues"]
+categories = ["science", "mathematics"]
+readme                 = "README.md"
+repository.workspace   = true
+documentation.workspace = true
+
+[lib]
+name = "rlx_zlinalg"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args   = ["--cfg", "docsrs"]

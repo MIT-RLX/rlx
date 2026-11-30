@@ -51,6 +51,7 @@ pub mod cephes;
 mod cephes_tables;
 pub mod dist;
 pub mod erf;
+pub mod erf_inv;
 mod factorial_table;
 pub mod gamma;
 pub mod lanczos;
@@ -80,4 +81,5 @@ impl Contract for f64 {
 }
 pub use dist::{normal_cdf, students_t_cdf, students_t_sf};
 pub use erf::{erf, erfc};
+pub use erf_inv::{erfcinv, erfinv};
 pub use gamma::{gamma_p, gamma_q, lgamma, log1pmx, powm1, tgamma, tgamma_delta_ratio, tgamma1pm1};

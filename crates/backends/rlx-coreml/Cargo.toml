@@ -39,9 +39,15 @@ prost-build = "0.13"
 # Vendored protoc so the build needs no system install — same crate the
 # rlx-tpu backend uses (macOS aarch64 / linux x86_64 / linux aarch64).
 protoc-bin-vendored = "3"
-# Compiles the Objective-C CoreML shim (csrc/coreml_shim.m) on Apple
-# platforms. No-op elsewhere (the shim is target-gated in build.rs).
-cc = "1"
+
+# CoreML.framework through objc2 (src/ffi.rs), in place of an Objective-C
+# shim to compile. `exception`: a stale compiled-model cache throws an
+# NSException, caught to recompile.
+[target.'cfg(all(target_vendor = "apple", not(target_os = "watchos")))'.dependencies]
+objc2 = { version = "0.6", features = ["exception"] }
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSDictionary", "NSError", "NSFileManager", "NSProcessInfo", "NSString", "NSURL", "NSUUID", "NSValue", "NSEnumerator", "NSObjCRuntime"] }
+objc2-core-ml = { version = "0.3", default-features = false, features = ["std", "block2", "MLModel", "MLModelConfiguration", "MLMultiArray", "MLFeatureValue", "MLFeatureProvider", "MLDictionaryFeatureProvider", "MLComputePlan", "MLComputePlanDeviceUsage", "MLComputePlanCost", "MLComputeDeviceProtocol", "MLCPUComputeDevice", "MLGPUComputeDevice", "MLNeuralEngineComputeDevice", "MLModelStructure", "MLModelStructureProgram", "MLModelStructureProgramFunction", "MLModelStructureProgramBlock", "MLModelStructureProgramOperation", "MLModelStructureProgramNamedValueType", "MLModel_MLModelCompilation"] }
 
 [dev-dependencies]
 # Back-edge: rlx-runtime (tier 7) publishes AFTER rlx-coreml (tier 5).

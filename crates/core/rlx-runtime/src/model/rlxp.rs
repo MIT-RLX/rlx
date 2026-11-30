@@ -1200,11 +1200,19 @@ impl PackageWeights {
         params: &[(String, rlx_ir::DType, Vec<usize>)],
     ) -> Result<()> {
         // Params compiled f32 bind f32 (see `widen_half_weights`).
-        let widened = self.widened.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let widened = self
+            .widened
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let params: Vec<(String, rlx_ir::DType, Vec<usize>)> = params
             .iter()
             .map(|(n, d, dims)| {
-                let d = if widened.contains(n) { rlx_ir::DType::F32 } else { *d };
+                let d = if widened.contains(n) {
+                    rlx_ir::DType::F32
+                } else {
+                    *d
+                };
                 (n.clone(), d, dims.clone())
             })
             .collect();

@@ -122,6 +122,10 @@ extractor is not offered `null`; above 1 it always is. Three things to know:
   taken, and the query is decoded again without it (not with `chat`). A
   model trained on refusals can write `null` for many valid queries at low
   probability: choose the value on held-out valid queries;
+- `settle_named` (false): when the query's names leave every parameter one
+  choice (`Entry::only_value`; numbers never), take it without the model. It
+  then neither writes nor refuses it: measured, a refusal-trained model kept
+  more off-topic queries out than this let valid ones in;
 - `max_examples`: show only the nearest examples (by word overlap; by
   embedding through `RouterConfig::max_examples`);
 - an entry's `params` may carry `x-order` to fix the order parameters are

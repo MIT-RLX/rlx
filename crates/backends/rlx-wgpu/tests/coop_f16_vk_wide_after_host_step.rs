@@ -77,6 +77,13 @@ fn coop_matmul_after_host_steps_on_both_paths() {
     for pre in 0..3 {
         let e = rel_err(pre);
         eprintln!("coop, {pre} host step(s) before: {e:.2e}");
+        if e == 0.0 {
+            // f16 operands cannot be exact: the coop kernel did not run. That
+            // is the F32 fallback for an arena without an f16 shadow (an
+            // adapter whose max buffer is not above 2 GiB, e.g. RADV on a
+            // Radeon 780M); before it, this case was a wgpu validation panic.
+            eprintln!("  (exact: F32 fallback, no f16 shadow on this adapter)");
+        }
         if e.is_nan() || e >= 5e-3 {
             bad.push(format!("coop after {pre}: {e:.2e}"));
         }

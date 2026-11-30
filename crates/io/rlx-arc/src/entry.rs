@@ -166,6 +166,37 @@ impl Entry {
         self.decoding_params_for(query) != self.decoding_params()
     }
 
+    /// The one value `query`'s names leave: every parameter a choice that
+    /// [`Self::decoding_params_for`] keeps to one, by what the query names,
+    /// and the value passing the checks. `None` when any is left open.
+    pub fn only_value(&self, query: &str) -> Option<Value> {
+        if !self.narrows(query) {
+            return None;
+        }
+        // Choices of the schema itself: a stated range is kept to its
+        // numbers too, but numbers are left to the model.
+        let choices = |p: &str| !self.choices_of(p).is_empty();
+        let params = self.decoding_params_for(query);
+        let mut value = serde_json::Map::new();
+        for (p, schema) in params["properties"].as_object()? {
+            if !choices(p) {
+                return None;
+            }
+            match schema
+                .get("enum")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+            {
+                Some([one]) => value.insert(p.clone(), one.clone()),
+                _ => return None,
+            };
+        }
+        let value = Value::Object(value);
+        let fits = self.schema().is_ok_and(|s| s.check(&value).is_ok());
+        let passes = matches!(self.failed_check(&value, query), Ok(None));
+        (fits && passes).then_some(value)
+    }
+
     /// Whether `query` names a choice for each parameter that needs one
     /// named ([`Self::aliases`]): any extraction is otherwise a miss.
     pub fn can_take(&self, query: &str) -> bool {
@@ -980,6 +1011,23 @@ mod tests {
         assert!(!e.names_a_choice(&counted, "some crimson"));
         // Nothing needs naming: anything may be asked.
         assert!(units().can_take("anything"));
+        // One named: the value is settled; none or both: left to the model.
+        assert_eq!(e.only_value("some crimson"), Some(red.clone()));
+        assert_eq!(e.only_value("some green"), None);
+        assert_eq!(e.only_value("crimson or blue"), None);
+        // A number among the parameters is never settled by names, even
+        // a range stated outright.
+        assert_eq!(units().only_value("convert 12 mi to km"), None);
+        let ranged: Entry = serde_json::from_value(serde_json::json!({
+            "id": "power", "template": "power from {low} to {high} Hz at {ch}", "program": "p",
+            "params": {"type": "object", "required": ["ch", "high", "low"],
+                       "properties": {"ch": {"enum": ["C3", "Pz"]},
+                                      "low": {"type": "number"}, "high": {"type": "number"}}},
+            "aliases": {"C3": [], "Pz": []},
+            "joined": [{"first": "low", "then": "high", "by": ["to", "-"]}],
+        }))
+        .unwrap();
+        assert_eq!(ranged.only_value("power from 1 to 30 Hz at C3"), None);
     }
 
     /// A number left out is asked for, a channel's digits are no number,

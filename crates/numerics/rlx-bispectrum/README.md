@@ -51,7 +51,10 @@ both AD modes. No new IR ops.
 
 Every type takes `selective`: the selective set, or a full set (all irrep
 pairs for finite groups; every `a_{n1,k1} a_{n2,k2} conj(a_{n1+n2,k3})` on the
-disk — 8 504 coefficients at `L = 16`, vs 76 selective).
+disk — 8 504 coefficients at `L = 16`, vs 76 selective). `CnOnCn::with_pairs(n, pairs)`
+evaluates any chosen set of `(k1, k2)` instead — e.g. the principal domain of a
+band-limited signal plus the `(0, k)` power terms — and still inverts when the set
+contains the selective pairs.
 
 ## Inversion (host, f64, selective or full)
 

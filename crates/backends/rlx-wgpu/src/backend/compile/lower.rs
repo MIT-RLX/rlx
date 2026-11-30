@@ -1173,7 +1173,24 @@ fn compile_static_with(
     let mut coop_f16_vk_a_off: HashMap<usize, u32> = HashMap::new();
     let mm_w_active_compile = matmul_wide_active_kernel(&dev.device);
 
-    let coop_f16_vk_mirror_acts = collect_coop_f16_vk_mirror_activations(&graph, &dev.device);
+    // CoopF16Vk reads A and B from the f16 shadow. Without one (never built
+    // when the adapter's max buffer is not above 2 GiB: RADV on a Radeon 780M
+    // reports 2^31 − 1) its bind group fell through to the plain matmul layout
+    // while `run` dispatched the coop pipeline — a wgpu validation panic. Such
+    // matmuls take the F32 path, and no activation is mirrored for them.
+    let coop_f16_vk_shadow = arena.f16_buffer.is_some();
+    let coop_f16_vk_mirror_acts = if coop_f16_vk_shadow {
+        collect_coop_f16_vk_mirror_activations(&graph, &dev.device)
+    } else {
+        HashSet::new()
+    };
+    let no_coop_f16_vk_without_shadow = |cp: MatmulCompute| {
+        if cp == MatmulCompute::CoopF16Vk && !coop_f16_vk_shadow {
+            MatmulCompute::F32
+        } else {
+            cp
+        }
+    };
 
     // Detect (FusedMatMulBiasAct → Narrow×3) split-QKV pattern. Returns
     // a map parent_node_id → (q_narrow_id, k_narrow_id, v_narrow_id).
@@ -1240,7 +1257,7 @@ fn compile_static_with(
         } else {
             continue; // unusual shape — let the regular FMB path handle
         };
-        let cp = derive_matmul_compute(
+        let cp = no_coop_f16_vk_without_shadow(derive_matmul_compute(
             &dev.device,
             &graph,
             &coop_f16_vk_mirror_acts,
@@ -1249,7 +1266,7 @@ fn compile_static_with(
             m,
             k,
             n,
-        );
+        ));
         // F32 → matmul_qkv. CoopF32 → matmul_qkv_coop_f32. Both write
         // Q/K/V into the narrow output slots, so the narrows can be
         // elided. Coop16 still falls back to FMB+narrows (kernel
@@ -2011,7 +2028,7 @@ fn compile_static_with(
                 };
                 let b_is_param = tensor_is_graph_param(&graph, &param_offsets, b_id);
                 let b_bytes = arena.len_of(b_id) as u64;
-                let mut compute_precision = derive_matmul_compute(
+                let mut compute_precision = no_coop_f16_vk_without_shadow(derive_matmul_compute(
                     &dev.device,
                     &graph,
                     &coop_f16_vk_mirror_acts,
@@ -2020,7 +2037,7 @@ fn compile_static_with(
                     m,
                     k,
                     n,
-                );
+                ));
                 if b_is_param
                     && b_bytes > arena_stage_cap()
                     && arena.param_fits_f16_mirror(b_id)
@@ -5877,7 +5894,7 @@ fn compile_static_with(
                 };
                 let b_is_param = tensor_is_graph_param(&graph, &param_offsets, b_id);
                 let b_bytes = arena.len_of(b_id) as u64;
-                let mut compute_precision = derive_matmul_compute(
+                let mut compute_precision = no_coop_f16_vk_without_shadow(derive_matmul_compute(
                     &dev.device,
                     &graph,
                     &coop_f16_vk_mirror_acts,
@@ -5886,7 +5903,7 @@ fn compile_static_with(
                     m,
                     k,
                     n,
-                );
+                ));
                 if b_is_param
                     && b_bytes > arena_stage_cap()
                     && arena.param_fits_f16_mirror(b_id)

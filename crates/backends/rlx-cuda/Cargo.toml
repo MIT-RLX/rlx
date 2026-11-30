@@ -43,7 +43,7 @@ libloading = "0.8"
 # because CUDA 13 removed `nvToolsExt.dll` entirely — opting in only
 # when actually profiling with nsight keeps the default build runnable
 # on modern toolkits.
-cudarc = { version = "0.19", default-features = false, features = [
+cudarc = { version = "0.19.10", default-features = false, features = [  # alloc_pinned_with_flags (host_staging.rs)
     "std",
     "driver",
     "nvrtc",

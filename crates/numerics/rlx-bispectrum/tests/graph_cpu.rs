@@ -233,6 +233,64 @@ fn selective_inversion_reproduces_coefficients() {
 }
 
 #[test]
+fn custom_pairs_match_full_set_and_invert() {
+    let n = 12;
+    let full = CnOnCn::new(n, false).unwrap();
+    // Out of upper-triangle order, one pair swapped, plus every selective pair.
+    let mut pairs = vec![(3, 5), (7, 2), (0, 4)];
+    pairs.extend(
+        CnOnCn::new(n, true)
+            .unwrap()
+            .index_map()
+            .iter()
+            .rev()
+            .map(|&(a, b)| (b, a)),
+    );
+    let bsp = CnOnCn::with_pairs(n, pairs.clone()).unwrap();
+    assert_eq!(bsp.output_size(), pairs.len());
+
+    const BATCH: usize = 3;
+    let f = signal(BATCH * n, 17);
+    let (mf, m) = (full.output_size(), bsp.output_size());
+    let want = full.eval(&f);
+    let pick: Vec<f64> = (0..BATCH)
+        .flat_map(|r| {
+            let row = &want[r * 2 * mf..(r + 1) * 2 * mf];
+            let at: Vec<usize> = pairs
+                .iter()
+                .map(|&(a, b)| {
+                    full.index_map()
+                        .iter()
+                        .position(|&p| p == (a.min(b), a.max(b)))
+                        .unwrap()
+                })
+                .collect();
+            let re: Vec<f64> = at.iter().map(|&i| row[i]).collect();
+            let im: Vec<f64> = at.iter().map(|&i| row[mf + i]).collect();
+            re.into_iter().chain(im)
+        })
+        .collect();
+    assert!(rel_err(&bsp.eval(&f), &pick) < 1e-12);
+
+    let mut s = Session::new(Device::Cpu).compile(bsp.graph(BATCH, DType::F64));
+    let got = bytes_f64(&s.run_typed(&[("f", &f64_bytes(&f), DType::F64)])[0].0);
+    assert!(rel_err(&got, &pick) < 1e-12);
+
+    // Inverts like the selective set; a set without the selective pairs refuses.
+    let sel = CnOnCn::new(n, true).unwrap();
+    let a = bsp.invert(&bsp.eval(&f)).unwrap();
+    let b = sel.invert(&sel.eval(&f)).unwrap();
+    assert!(rel_err(&a, &b) < 1e-9);
+    let partial = CnOnCn::with_pairs(n, vec![(0, 0), (2, 3)]).unwrap();
+    assert!(matches!(
+        partial.invert(&partial.eval(&f[..n])),
+        Err(rlx_bispectrum::BispectrumError::Invalid(_))
+    ));
+    assert!(CnOnCn::with_pairs(n, vec![(0, n)]).is_err());
+    assert_eq!(m, pairs.len());
+}
+
+#[test]
 fn inversion_rejects_zero_pivot() {
     let bsp = CnOnCn::new(6, true).unwrap();
     // Constant signal: every non-DC coefficient is zero.

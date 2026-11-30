@@ -44,7 +44,8 @@ const ANNOTATIONS: &[&str] = &[
 ];
 
 /// Most whitespace in a row outside strings: a model that would pad
-/// forever ends instead.
+/// forever ends instead. The whitespace either side of a `,` or `:` is one
+/// run, so a model cannot keep padding around commas when it cannot end.
 const MAX_WHITESPACE: u8 = 32;
 
 #[derive(Debug, Clone)]
@@ -734,7 +735,9 @@ impl SchemaPrefix {
             self.whitespace += 1;
             return self.whitespace <= MAX_WHITESPACE;
         }
-        self.whitespace = 0;
+        if !(outside && matches!(c, ',' | ':')) {
+            self.whitespace = 0;
+        }
         match std::mem::replace(&mut self.at, At::Done) {
             At::Value(node) => self.start(node, c),
             At::Frame => self.frame(c),
@@ -1461,6 +1464,19 @@ mod tests {
         let s = JsonSchema::any();
         assert!(accepts(&s, &" ".repeat(32)));
         assert!(!accepts(&s, &" ".repeat(33)));
+        // Around a comma or colon is one run; after one, a new run.
+        let s = schema(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "array", "items": {"type": "integer"}}},
+            "required": ["a", "b"]
+        }));
+        let pad = " ".repeat(20);
+        assert!(!accepts(&s, &format!("{{\"a\":\"x\"{pad},{pad}")));
+        assert!(!accepts(&s, &format!("{{\"a\"{pad}:{pad}")));
+        assert!(accepts(
+            &s,
+            &format!("{{\"a\": \"x\",\n{pad}\"b\":{pad}[1,\n{pad}2]}}")
+        ));
     }
 
     #[test]

@@ -68,6 +68,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 pub mod fv5_dequant;
 pub mod g8_dequant;
+pub mod grid;
 pub mod i2s_dequant;
 pub mod i8s_dequant;
 pub mod invariants;
@@ -85,7 +86,6 @@ pub mod mx_quantize;
 pub mod ptq1_dequant;
 pub mod q1_dequant;
 pub mod q2_dequant;
-pub mod grid;
 pub mod quantize;
 #[cfg(feature = "ir")]
 mod scheme;

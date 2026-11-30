@@ -72,6 +72,9 @@ pub fn extraction_prompt_with(entry: &Entry, query: &str, examples: &[&Example])
 /// - `abstain_min` (0): a `null` whose probability under the prompt is
 ///   below this is not taken: decoding is redone with `null` not admitted
 ///   (not with `chat`);
+/// - `settle_named` (false): when the query's names leave one value
+///   ([`Entry::only_value`]), it is taken without the model, which then
+///   neither writes nor refuses it;
 /// - `chat` (false): put the instructions and examples through the model's
 ///   chat template as turns, `chat_prefix` written after it (a model's
 ///   no-reasoning marker, say).
@@ -134,6 +137,12 @@ pub fn extract_batch_with(
     );
     let mut out = Vec::with_capacity(entries.len());
     for (asked, text) in entries.iter().zip(&texts) {
+        if option_is(options, "settle_named")
+            && let Some(value) = asked.0.only_value(query)
+        {
+            out.push(Extracted::Params(value));
+            continue;
+        }
         out.push(match settled(asked.0, query, text, options)? {
             Some(got) => got,
             None => alone(&mut *model, asked)?,
@@ -151,6 +160,7 @@ fn batchable(options: &Value) -> bool {
             | "chat_prefix"
             | "abstain"
             | "abstain_min"
+            | "settle_named"
             | "max_tokens"
             | "partial_token_credit"
             | "speculate" => true,
@@ -239,6 +249,11 @@ pub fn extract_with(
     examples: Option<&[&Example]>,
     options: &Value,
 ) -> Result<Extracted> {
+    if option_is(options, "settle_named")
+        && let Some(value) = entry.only_value(query)
+    {
+        return Ok(Extracted::Params(value));
+    }
     let schema = entry.schema()?;
     let get = |k: &str| options.get(k);
     let candidates = candidates(options);
@@ -254,6 +269,7 @@ pub fn extract_with(
                 "chat_prefix",
                 "abstain",
                 "abstain_min",
+                "settle_named",
             ]
             .contains(&k.as_str())
             {
@@ -364,6 +380,26 @@ mod tests {
         assert!(!refused(1.0));
         let o = json!({"abstain": true, "abstain_min": 0.5});
         assert_eq!(settled(&e, "q", "null", &o).unwrap(), None);
+    }
+
+    /// With `settle_named`, a value the names leave is taken however the
+    /// model would refuse it.
+    #[test]
+    fn a_named_value_is_settled_without_the_model() {
+        let e: Entry = serde_json::from_value(json!({
+            "id": "paint", "template": "{colour}", "program": "paint",
+            "params": {"type": "object", "required": ["colour"],
+                       "properties": {"colour": {"enum": ["red", "blue"]}}},
+            "aliases": {"red": ["crimson"], "blue": []},
+        }))
+        .unwrap();
+        let o = |on: bool| json!({"abstain": true, "settle_named": on});
+        let got = extract(writer("null").as_mut(), &e, "some crimson", &o(true)).unwrap();
+        assert_eq!(got, Extracted::Params(json!({"colour": "red"})));
+        let got = extract(writer("null").as_mut(), &e, "some crimson", &o(false)).unwrap();
+        assert!(matches!(got, Extracted::Miss { .. }));
+        let got = extract(writer("null").as_mut(), &e, "some colour", &o(true)).unwrap();
+        assert!(matches!(got, Extracted::Miss { .. }));
     }
 
     /// What the free batch writes is kept when it checks.

@@ -929,7 +929,9 @@ fn cpu_widens_half_matmul_weights_once_with_the_same_values() {
     let dir = std::env::temp_dir().join(format!("rlx-half-weights-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("half.rlxp");
-    let vals = [0.5f32, -1.25, 2.0, 0.125, 3.5, -0.75, 1.0, 0.0, -2.5, 0.25, 1.5, -1.0];
+    let vals = [
+        0.5f32, -1.25, 2.0, 0.125, 3.5, -0.75, 1.0, 0.0, -2.5, 0.25, 1.5, -1.0,
+    ];
     let bytes: Vec<u8> = vals
         .iter()
         .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
@@ -943,8 +945,11 @@ fn cpu_widens_half_matmul_weights_once_with_the_same_values() {
     .unwrap();
     let run = |opts: Value| {
         let mut m = open_source(path.to_str().unwrap(), opts).unwrap();
-        m.run(&[Tensor::f32("x", vec![1, 4], &[1.0, 2.0, -1.0, 0.5])], &json!({}))
-            .unwrap()[0]
+        m.run(
+            &[Tensor::f32("x", vec![1, 4], &[1.0, 2.0, -1.0, 0.5])],
+            &json!({}),
+        )
+        .unwrap()[0]
             .to_f32()
             .unwrap()
     };
@@ -952,7 +957,11 @@ fn cpu_widens_half_matmul_weights_once_with_the_same_values() {
     let kept = run(json!({"device": "cpu", "cpu_half_weights": "keep"}));
     // x · w by hand.
     let want: Vec<f32> = (0..3)
-        .map(|j| (0..4).map(|i| [1.0, 2.0, -1.0, 0.5][i] * vals[i * 3 + j]).sum())
+        .map(|j| {
+            (0..4)
+                .map(|i| [1.0, 2.0, -1.0, 0.5][i] * vals[i * 3 + j])
+                .sum()
+        })
         .collect();
     assert_eq!(widened, want);
     assert_eq!(kept, want);

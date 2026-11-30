@@ -89,6 +89,7 @@ members = [
     "crates/numerics/rlx-sparse",      # Sparse linear algebra (CSR LU/MatVec/CG) — JAX-style downstream
     "crates/numerics/rlx-linux-ref", # NumPy/SciPy Linux x86-64 reference: OpenBLAS Haswell, LAPACK, x86-simd-sort, x87
     "crates/numerics/rlx-linalg",    # Dense linalg (eigh/svd/qr/cholesky/solve_triangular) via LAPACK
+    "crates/numerics/rlx-zlinalg",   # Dense complex linalg (LU/inv/svd/cond/eig/matrix powers), pure Rust
     "crates/numerics/rlx-peft",      # Parameter-efficient adaptation: LoRA/IA3/AdaLoRA/DoRA/OFT
     "crates/numerics/rlx-rng",       # Bit-exact numpy/torch random streams
     "crates/numerics/rlx-numpy",     # Bit-exact numpy host numerics (sum, round, linspace)
@@ -258,6 +259,7 @@ rlx-libm = { path = "crates/numerics/rlx-libm", version = "0.2.20" }
 rlx-fastmath = { path = "crates/numerics/rlx-fastmath", version = "0.2.20" }
 rlx-spectral = { path = "crates/numerics/rlx-spectral", version = "0.2.20" }
 rlx-linux-ref = { path = "crates/numerics/rlx-linux-ref", version = "0.2.20" }
+rlx-zlinalg = { path = "crates/numerics/rlx-zlinalg", version = "0.2.20" }
 rlx-signal = { path = "crates/numerics/rlx-signal", version = "0.2.20" }
 rlx-search = { path = "crates/numerics/rlx-search", version = "0.2.20" }
 rlx-macros = { path = "crates/core/rlx-macros", version = "0.2.20" }

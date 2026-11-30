@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // Chip / Neural Engine introspection. On Apple platforms these probe
-// `sysctl` (via the ObjC shim); everywhere else they report "no ANE".
+// `sysctl`; everywhere else they report "no ANE".
 
 /// Identity of the host SoC and OS, plus whether a Neural Engine is
 /// present. Returned by [`chip_info`].
@@ -21,24 +21,61 @@ pub struct ChipInfo {
 
 #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
 mod sys {
-    use std::os::raw::{c_char, c_int};
+    use std::ffi::{CStr, c_char, c_int, c_void};
 
     unsafe extern "C" {
-        pub fn rlx_coreml_ane_available() -> c_int;
-        pub fn rlx_coreml_chip_brand(buf: *mut c_char, len: c_int);
-        pub fn rlx_coreml_chip_model(buf: *mut c_char, len: c_int);
-        pub fn rlx_coreml_os_version(buf: *mut c_char, len: c_int);
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
     }
 
-    /// Call a shim function that fills a C string buffer and return it as
-    /// an owned `String`.
-    pub fn fill_string(f: unsafe extern "C" fn(*mut c_char, c_int)) -> String {
+    /// The `sysctl` value `name` as a string (empty when there is none).
+    pub fn string(name: &CStr) -> String {
         let mut buf = vec![0u8; 256];
-        // SAFETY: `buf` is 256 bytes; the shim NUL-terminates within len.
-        unsafe { f(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
+        let mut len = buf.len();
+        // SAFETY: `buf` is `len` bytes; the kernel writes at most that.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return String::new();
+        }
+        buf.truncate(len.min(buf.len()));
         let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         buf.truncate(end);
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// The `sysctl` integer `name`, if it has one.
+    pub fn int(name: &CStr) -> Option<c_int> {
+        let mut v: c_int = 0;
+        let mut len = size_of::<c_int>();
+        // SAFETY: `v` is `len` bytes.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                (&raw mut v).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0).then_some(v)
+    }
+
+    pub fn os_version() -> String {
+        let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+        format!("{}.{}.{}", v.majorVersion, v.minorVersion, v.patchVersion)
     }
 }
 
@@ -54,8 +91,13 @@ pub fn is_available() -> bool {
 /// Whether a Neural Engine is present and targetable by CoreML.
 #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
 pub fn ane_available() -> bool {
-    // SAFETY: pure sysctl probe in the shim, no arguments.
-    unsafe { sys::rlx_coreml_ane_available() != 0 }
+    match sys::int(c"hw.optional.neuralengine") {
+        Some(has) => has != 0,
+        // macOS 26 / Darwin 25 stopped reporting that sysctl on some SKUs;
+        // fall back to the CPU brand string (every Apple-silicon SoC ships
+        // an ANE).
+        None => sys::string(c"machdep.cpu.brand_string").contains("Apple"),
+    }
 }
 
 /// Whether a Neural Engine is present and targetable by CoreML.
@@ -68,9 +110,9 @@ pub fn ane_available() -> bool {
 #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
 pub fn chip_info() -> ChipInfo {
     ChipInfo {
-        brand: sys::fill_string(sys::rlx_coreml_chip_brand),
-        model: sys::fill_string(sys::rlx_coreml_chip_model),
-        os_version: sys::fill_string(sys::rlx_coreml_os_version),
+        brand: sys::string(c"machdep.cpu.brand_string"),
+        model: sys::string(c"hw.model"),
+        os_version: sys::os_version(),
         ane: ane_available(),
     }
 }

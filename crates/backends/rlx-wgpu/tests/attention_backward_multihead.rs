@@ -45,7 +45,11 @@ fn wgpu_multihead_attention_backward_matches_cpu() {
         let wave = |k: f32| (0..n).map(|i| ((i as f32) * k).sin()).collect::<Vec<f32>>();
         let (q, k, v, dy) = (wave(0.017), wave(0.013), wave(0.011), wave(0.019));
         let feeds = [("q", &q[..]), ("k", &k[..]), ("v", &v[..]), ("dy", &dy[..])];
-        for wrt in [AttentionBwdWrt::Query, AttentionBwdWrt::Key, AttentionBwdWrt::Value] {
+        for wrt in [
+            AttentionBwdWrt::Query,
+            AttentionBwdWrt::Key,
+            AttentionBwdWrt::Value,
+        ] {
             let cpu = Session::new(Device::Cpu)
                 .compile(build(b, s, nh, dh, wrt))
                 .run(&feeds)

@@ -4927,7 +4927,9 @@ mod bf16_gemm_tests {
     #[test]
     fn sgemm_f16_rhs_equals_per_element_widening() {
         for &(m, k, n) in &[(1usize, 257usize, 130usize), (2, 96, 67), (3, 64, 200)] {
-            let a: Vec<f32> = (0..m * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0).collect();
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0)
+                .collect();
             let b: Vec<u16> = (0..k * n)
                 .map(|i| half::f16::from_f32(((i * 53 % 97) as f32 - 48.0) / 7.0).to_bits())
                 .collect();
@@ -4944,7 +4946,10 @@ mod bf16_gemm_tests {
                     }
                     let g = got[i * n + j];
                     if m == 1 {
-                        assert!((g - want).abs() <= 1e-4 * want.abs().max(1.0), "{m}x{k}x{n} [{i},{j}]: {g} vs {want}");
+                        assert!(
+                            (g - want).abs() <= 1e-4 * want.abs().max(1.0),
+                            "{m}x{k}x{n} [{i},{j}]: {g} vs {want}"
+                        );
                     } else {
                         assert_eq!(g.to_bits(), want.to_bits(), "{m}x{k}x{n} [{i},{j}]");
                     }
