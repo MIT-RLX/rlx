@@ -75,11 +75,18 @@ impl ZMat {
     pub fn as_slice(&self) -> &[C64] {
         &self.data
     }
+    /// Row-major data.
+    pub fn as_mut_slice(&mut self) -> &mut [C64] {
+        &mut self.data
+    }
     pub fn into_vec(self) -> Vec<C64> {
         self.data
     }
     pub fn row(&self, i: usize) -> &[C64] {
         &self.data[i * self.cols..(i + 1) * self.cols]
+    }
+    pub fn row_mut(&mut self, i: usize) -> &mut [C64] {
+        &mut self.data[i * self.cols..(i + 1) * self.cols]
     }
     pub fn column(&self, j: usize) -> Vec<C64> {
         (0..self.rows).map(|i| self[(i, j)]).collect()

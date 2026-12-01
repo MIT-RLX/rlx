@@ -56,14 +56,23 @@ pub fn cond(a: &ZMat) -> Result<f64, LinalgError> {
     }
 }
 
-/// Rotates columns: `a <- c a + s b`, `b <- -s a + c b`.
-fn rot_cols(m: &mut Option<ZMat>, a: usize, b: usize, c: f64, s: f64) {
+/// Rotates rows (columns of the transposed factors): `a <- c a + s b`,
+/// `b <- -s a + c b`.
+fn rot_rows(m: &mut Option<ZMat>, a: usize, b: usize, c: f64, s: f64) {
     let Some(m) = m else { return };
-    for i in 0..m.rows() {
-        let x = m[(i, a)];
-        let y = m[(i, b)];
-        m[(i, a)] = x * c + y * s;
-        m[(i, b)] = y * c - x * s;
+    let n = m.cols();
+    let data = m.as_mut_slice();
+    let (ra, rb) = if a < b {
+        let (head, tail) = data.split_at_mut(b * n);
+        (&mut head[a * n..(a + 1) * n], &mut tail[..n])
+    } else {
+        let (head, tail) = data.split_at_mut(a * n);
+        (&mut tail[..n], &mut head[b * n..(b + 1) * n])
+    };
+    for (x, y) in ra.iter_mut().zip(rb) {
+        let (p, q) = (*x, *y);
+        *x = p * c + q * s;
+        *y = q * c - p * s;
     }
 }
 
@@ -97,34 +106,45 @@ fn decompose(
     for k in 0..n {
         let x: Vec<C64> = (k..m).map(|i| w[(i, k)]).collect();
         let (p, beta) = reflector(k, &x);
-        p.apply_left(&mut w, k + 1);
-        w[(k, k)] = beta;
-        for i in k + 1..m {
-            w[(i, k)] = C64::ZERO;
-        }
-        left.push(p);
+        // P A in one pass over the rows and, from its row k, A Q in the same
+        // pass (a row at a time, so each is read from memory once)
+        let wl = (p.tau != 0.0).then(|| p.left_products(&w, k + 1));
+        let left_row = |i: usize, row: &mut [C64]| {
+            if let Some(wl) = &wl {
+                p.left_row(&mut row[k + 1..], i - k, wl);
+            }
+        };
         if k + 1 < n {
-            let x: Vec<C64> = (k + 1..n).map(|j| w[(k, j)].conj()).collect();
+            let row = w.row_mut(k);
+            left_row(k, row);
+            let x: Vec<C64> = row[k + 1..].iter().map(|v| v.conj()).collect();
             let (q, beta) = reflector(k + 1, &x);
-            q.apply_right(&mut w, k + 1);
+            q.apply_right_after(&mut w, k + 1, left_row);
             w[(k, k + 1)] = beta.conj();
             for j in k + 2..n {
                 w[(k, j)] = C64::ZERO;
             }
             right.push(q);
         }
+        w[(k, k)] = beta;
+        for i in k + 1..m {
+            w[(i, k)] = C64::ZERO;
+        }
+        left.push(p);
     }
     let mut u = vectors.then(|| {
+        // applied last to first, so the columns before a reflector's start
+        // are still those of the identity, which it leaves as they are
         let mut y = ZMat::eye(m, if full { m } else { n });
         for p in left.iter().rev() {
-            p.apply_left(&mut y, 0);
+            p.apply_left(&mut y, p.start);
         }
         y
     });
     let mut v = vectors.then(|| {
         let mut y = ZMat::identity(n);
         for q in right.iter().rev() {
-            q.apply_left(&mut y, 0);
+            q.apply_left(&mut y, q.start);
         }
         y
     });
@@ -161,7 +181,13 @@ fn decompose(
             e[k] = ak;
         }
     }
-    bidiagonal_qr(&mut d, &mut e, &mut u, &mut v)?;
+    // the rotations combine columns of U and V: with the factors transposed
+    // they combine contiguous rows
+    let mut ut = u.map(|u| u.transpose());
+    let mut vt = v.map(|v| v.transpose());
+    bidiagonal_qr(&mut d, &mut e, &mut ut, &mut vt)?;
+    let mut u = ut.map(|u| u.transpose());
+    let mut v = vt.map(|v| v.transpose());
     // nonnegative and sorted
     for k in 0..n {
         if d[k] < 0.0 {
@@ -194,12 +220,13 @@ fn decompose(
 }
 
 /// Diagonalizes a real upper bidiagonal matrix (`d` diagonal, `e`
-/// superdiagonal), accumulating the rotations into `u` and `v`.
+/// superdiagonal), accumulating the rotations into `ut` and `vt`, the
+/// transposes of `U` and `V`.
 fn bidiagonal_qr(
     d: &mut [f64],
     e: &mut [f64],
-    u: &mut Option<ZMat>,
-    v: &mut Option<ZMat>,
+    ut: &mut Option<ZMat>,
+    vt: &mut Option<ZMat>,
 ) -> Result<(), LinalgError> {
     let n = d.len();
     if n < 2 {
@@ -236,7 +263,7 @@ fn bidiagonal_qr(
             for j in i + 1..=hi {
                 let (c, s, r) = givens(d[j], x);
                 d[j] = r;
-                rot_cols(u, j, i, c, s);
+                rot_rows(ut, j, i, c, s);
                 if j < hi {
                     x = -s * e[j];
                     e[j] *= c;
@@ -251,7 +278,7 @@ fn bidiagonal_qr(
             for j in (lo..hi).rev() {
                 let (c, s, r) = givens(d[j], x);
                 d[j] = r;
-                rot_cols(v, j, hi, c, s);
+                rot_rows(vt, j, hi, c, s);
                 if j > lo {
                     x = -s * e[j - 1];
                     e[j - 1] *= c;
@@ -259,7 +286,7 @@ fn bidiagonal_qr(
             }
             continue;
         }
-        golub_kahan_step(d, e, lo, hi, u, v);
+        golub_kahan_step(d, e, lo, hi, ut, vt);
     }
 }
 
@@ -269,8 +296,8 @@ fn golub_kahan_step(
     e: &mut [f64],
     lo: usize,
     hi: usize,
-    u: &mut Option<ZMat>,
-    v: &mut Option<ZMat>,
+    ut: &mut Option<ZMat>,
+    vt: &mut Option<ZMat>,
 ) {
     let m = hi;
     let em2 = if m - 1 > lo { e[m - 2] } else { 0.0 };
@@ -296,7 +323,7 @@ fn golub_kahan_step(
         e[k] = -s * dk + c * ek;
         let low = s * d[k + 1];
         d[k + 1] *= c;
-        rot_cols(v, k, k + 1, c, s);
+        rot_rows(vt, k, k + 1, c, s);
         let (c, s, r) = givens(d[k], low);
         d[k] = r;
         let (ek, dk1) = (e[k], d[k + 1]);
@@ -307,7 +334,7 @@ fn golub_kahan_step(
             bulge = s * e[k + 1];
             e[k + 1] *= c;
         }
-        rot_cols(u, k, k + 1, c, s);
+        rot_rows(ut, k, k + 1, c, s);
         if k + 1 < m {
             y = e[k];
             z = bulge;

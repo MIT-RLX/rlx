@@ -28,6 +28,16 @@ g = 0.01 + 0.3j
 rho = 0.1 + 0.02j
 cases.append(('tline', np.array([[np.exp(g), rho * np.exp(-g)], [-rho * np.exp(g), np.exp(-g)]]) / (1 - rho * rho)))
 cases.append(('real', rng.randn(5, 5) + 0j))
+# defective (a Jordan block), nearly defective (eigenvalues clustered at one,
+# as for the cascading matrix of parallel copies of a two port), a nearly
+# equal eigenvalue pair, and upper triangular
+cases.append(('jordan', np.array([[1.0, 1.0], [0.0, 1.0]]) + 0j))
+q, _ = np.linalg.qr(rng.randn(4, 4) + 1j * rng.randn(4, 4))
+n4 = np.triu(rng.randn(4, 4) + 1j * rng.randn(4, 4), 1)
+n4[1, 2] = 1e-8
+cases.append(('cluster', q @ (np.diag([1 + 1e-9, 1 - 1e-9, 1 + 4e-16, 1 - 1e-16]) + n4) @ q.conj().T))
+cases.append(('nearpair', np.array([[2.0, 3.0], [0.0, 2.0 + 1e-13]]) + 0j))
+cases.append(('triangular', np.triu(rng.randn(4, 4) + 1j * rng.randn(4, 4)) + 2 * np.eye(4)))
 
 
 def cplx(a):
@@ -57,6 +67,6 @@ with open('numpy_reference.txt', 'w') as f:
                     f.write('power %s %d %s\n' % (name, p, cplx(np.linalg.matrix_power(a, p))))
                 except np.linalg.LinAlgError:
                     pass
-            if name in ('tline', 'square2', 'square3'):
-                for p in (0.5, 2.7, 13.25):
+            if name in ('tline', 'square2', 'square3', 'jordan', 'cluster', 'nearpair', 'triangular'):
+                for p in (0.5, 2.7, 13.25, -0.5, 2.5):
                     f.write('fpower %s %.17g %s\n' % (name, p, cplx(scipy.linalg.fractional_matrix_power(a, p))))

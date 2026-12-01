@@ -183,8 +183,14 @@ fn eigenvalues_and_vectors() {
         let mut expected = complex(&r.lines[&("eigvals".to_string(), name.clone())]);
         let e = eig(a).unwrap();
         let anorm = a.norm_fro();
-        // a repeated (defective) eigenvalue is only determined to sqrt(eps)
-        let tol = if name == "singular" { 1e-7 } else { 1e-11 };
+        // a repeated (defective) eigenvalue is only determined to sqrt(eps),
+        // and one in a Jordan chain of length k to eps^(1/k)
+        let defective = matches!(name.as_str(), "jordan" | "cluster");
+        let tol = match name.as_str() {
+            "singular" => 1e-7,
+            _ if defective => 1e-5,
+            _ => 1e-11,
+        };
         for v in &e.values {
             let (k, d) = expected
                 .iter()
@@ -197,7 +203,7 @@ fn eigenvalues_and_vectors() {
             );
             expected.remove(k);
         }
-        if name == "singular" {
+        if name == "singular" || defective {
             continue;
         }
         let av = a.matmul(&e.vectors);
