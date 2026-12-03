@@ -3555,6 +3555,287 @@ fn note_thunk_io_gap(t: &Thunk) {
     }
 }
 
+/// Byte extents for the concurrent-dispatch hazard scan.
+///
+/// `mlp_io` reports base offsets, and a view (`Narrow`, `SplitLastAxis`) lives
+/// at `base + byte_off` inside the range its root occupies — so two thunks can
+/// share bytes without sharing an offset, which an equality test cannot see.
+/// Every thunk whose shapes give an exact extent therefore reports one:
+/// `Copy`, `Cast`, `Sgemm`, `DequantMatMulGguf`, `DequantGroupedMatMulGguf`,
+/// `Gather`, `GatherElements`, `Narrow`, `SplitLastAxis`, `Concat` and
+/// `Transpose` from their own fields. The rest report their base with an
+/// unknown length (`0`), which the scan compares by containment rather than
+/// equality. Unknown length never means "no bytes": `ranges_hazard` treats it
+/// as at least the one byte at the base, so the result is never less
+/// conservative than the offset test it replaces.
+///
+/// Opaque (returns `None`) for the token-grouped MoE GEMM (it writes a
+/// process-wide routing buffer), for a custom GPU op (its kernel may write
+/// beyond its `output` slot), and for every `Thunk` variant `mlp_io` does not
+/// model.
+fn hazard_io(
+    t: &Thunk,
+) -> Option<(
+    Vec<rlx_ir::arena_range::ByteRange>,
+    Vec<rlx_ir::arena_range::ByteRange>,
+)> {
+    use rlx_ir::arena_range::ByteRange;
+    // The two element widths `HalfFlag` distinguishes (BF16 maps to F32: its
+    // arena slot is f32-wide).
+    let hf = |dt: HalfFlag| match dt {
+        HalfFlag::F32 => 4usize,
+        HalfFlag::F16 => 2,
+    };
+    let prod = |dims: &[u32]| dims.iter().map(|d| *d as usize).product::<usize>();
+    if let Thunk::Copy { src, dst, len, dt } = t {
+        let b = *len as usize * hf(*dt);
+        return Some((vec![ByteRange::new(*src, b)], vec![ByteRange::new(*dst, b)]));
+    }
+    if let Thunk::Cast {
+        src,
+        dst,
+        len,
+        src_dt,
+        dst_dt,
+    } = t
+    {
+        return Some((
+            vec![ByteRange::new(*src, *len as usize * hf(*src_dt))],
+            vec![ByteRange::new(*dst, *len as usize * hf(*dst_dt))],
+        ));
+    }
+    // Dense GEMM: `[m,k] · [k,n] → [m,n]`; the weight operand's length is not
+    // known from the thunk, so it stays base-only (weights are never written).
+    if let Thunk::DequantMatMulGguf {
+        x,
+        w_q,
+        dst,
+        m,
+        k,
+        n,
+        x_f16,
+        dst_f16,
+        ..
+    } = t
+    {
+        let ab = *m as usize * *k as usize * if *x_f16 { 2 } else { 4 };
+        let cb = *m as usize * *n as usize * if *dst_f16 { 2 } else { 4 };
+        let mut reads = vec![ByteRange::new(*x, ab)];
+        if !is_weight_off(*w_q) {
+            reads.push(ByteRange::new(*w_q, 0));
+        }
+        return Some((reads, vec![ByteRange::new(*dst, cb)]));
+    }
+    // Routed MoE GEMM: at prefill width the flat `dst` region is written in
+    // place, so the exact extents are what catches a `dst` that overlaps
+    // another thunk's `input` (an offset-equality test cannot).
+    if let Thunk::DequantGroupedMatMulGguf {
+        input,
+        w_q,
+        expert_idx,
+        dst,
+        m,
+        k_dim,
+        n,
+        num_experts,
+        scheme,
+    } = t
+    {
+        // The token-grouped GEMM writes the process-wide routing buffer, which
+        // no arena extent can describe: opaque, so two of them never overlap.
+        if crate::backend::encode::moe_grouped_gemm_ok(
+            *scheme,
+            *m as usize,
+            *k_dim as usize,
+            *n as usize,
+            *num_experts as usize,
+        ) {
+            return None;
+        }
+        let mut reads = vec![
+            ByteRange::new(*input, *m as usize * *k_dim as usize * 4),
+            ByteRange::new(*expert_idx, *m as usize * 4),
+        ];
+        if !is_weight_off(*w_q) {
+            reads.push(ByteRange::new(*w_q, 0));
+        }
+        return Some((
+            reads,
+            vec![ByteRange::new(*dst, *m as usize * *n as usize * 4)],
+        ));
+    }
+    if let Thunk::Sgemm {
+        a,
+        b,
+        c,
+        m,
+        k,
+        n,
+        dt,
+        b_f16,
+        b_bf16,
+        a_f16,
+        ..
+    } = t
+    {
+        let ab = *m as usize * *k as usize * if *a_f16 { 2 } else { hf(*dt) };
+        let bb = *k as usize * *n as usize * if *b_f16 || *b_bf16 { 2 } else { hf(*dt) };
+        let cb = *m as usize * *n as usize * hf(*dt);
+        let mut reads = vec![ByteRange::new(*a, ab)];
+        if !is_weight_off(*b) {
+            reads.push(ByteRange::new(*b, bb));
+        }
+        return Some((reads, vec![ByteRange::new(*c, cb)]));
+    }
+    if let Thunk::Gather {
+        table,
+        idx,
+        dst,
+        num_idx,
+        trailing,
+        dt,
+        idx_dt,
+    } = t
+    {
+        return Some((
+            vec![
+                ByteRange::new(*table, 0),
+                ByteRange::new(*idx, *num_idx as usize * hf(*idx_dt)),
+            ],
+            vec![ByteRange::new(
+                *dst,
+                *num_idx as usize * *trailing as usize * hf(*dt),
+            )],
+        ));
+    }
+    if let Thunk::GatherElements {
+        data,
+        idx,
+        dst,
+        idx_i64,
+        out_dims,
+        ..
+    } = t
+    {
+        let e = prod(out_dims);
+        return Some((
+            vec![
+                ByteRange::new(*data, 0),
+                ByteRange::new(*idx, e * if *idx_i64 { 8 } else { 4 }),
+            ],
+            vec![ByteRange::new(*dst, e * 4)],
+        ));
+    }
+    // A narrow is a *view*: it reads a window of the source row and writes a
+    // packed `[outer, len]`. Its dst starts at a different offset than the
+    // source region it covers, which is exactly the case an offset test drops.
+    if let Thunk::Narrow {
+        src,
+        dst,
+        outer,
+        src_axis,
+        len,
+        dt,
+        ..
+    } = t
+    {
+        let rb = *outer as usize * *src_axis as usize * hf(*dt);
+        let wb = *outer as usize * *len as usize * hf(*dt);
+        return Some((
+            vec![ByteRange::new(*src, rb)],
+            vec![ByteRange::new(*dst, wb)],
+        ));
+    }
+    if let Thunk::SplitLastAxis {
+        src,
+        outer,
+        src_axis,
+        dt,
+        segments,
+    } = t
+    {
+        let rb = *outer as usize * *src_axis as usize * hf(*dt);
+        let mut writes = Vec::with_capacity(segments.len());
+        for (o, _, len) in segments.iter() {
+            writes.push(ByteRange::new(
+                *o,
+                *outer as usize * *len as usize * hf(*dt),
+            ));
+        }
+        return Some((vec![ByteRange::new(*src, rb)], writes));
+    }
+    if let Thunk::Concat {
+        dst,
+        outer,
+        dst_axis,
+        inner,
+        dt,
+        inputs,
+        input_dts,
+        ..
+    } = t
+    {
+        let o = *outer as usize;
+        let inn = *inner as usize;
+        let exact = input_dts.len() == inputs.len();
+        let mut reads = Vec::with_capacity(inputs.len());
+        for (i, (src, len)) in inputs.iter().enumerate() {
+            if is_weight_off(*src) {
+                continue;
+            }
+            let ew = if exact { hf(input_dts[i]) } else { 4 };
+            reads.push(ByteRange::new(*src, o * *len as usize * inn * ew));
+        }
+        return Some((
+            reads,
+            vec![ByteRange::new(*dst, o * *dst_axis as usize * inn * hf(*dt))],
+        ));
+    }
+    if let Thunk::Transpose {
+        src,
+        dst,
+        total,
+        half,
+        ..
+    } = t
+    {
+        let b = *total as usize * if *half { 2 } else { 4 };
+        return Some((vec![ByteRange::new(*src, b)], vec![ByteRange::new(*dst, b)]));
+    }
+    let (reads, writes) = mlp_io(t)?;
+    let at = |o: &usize| ByteRange::new(*o, 0);
+    Some((
+        reads
+            .iter()
+            .filter(|o| !is_weight_off(**o))
+            .map(at)
+            .collect(),
+        writes
+            .iter()
+            .filter(|o| !is_weight_off(**o))
+            .map(at)
+            .collect(),
+    ))
+}
+
+/// Whether any read range touches any write range. A side of unknown length (0)
+/// is treated as its base byte, which keeps the test at least as conservative as
+/// an offset-equality check while still catching a view that starts inside a
+/// known extent.
+fn ranges_hazard(
+    a: &[rlx_ir::arena_range::ByteRange],
+    b: &[rlx_ir::arena_range::ByteRange],
+) -> bool {
+    a.iter().any(|x| {
+        b.iter().any(|y| match (x.len, y.len) {
+            (0, 0) => x.off == y.off,
+            (0, _) => y.off <= x.off && x.off < y.end(),
+            (_, 0) => x.off <= y.off && y.off < x.end(),
+            _ => x.overlaps(y),
+        })
+    })
+}
+
 /// Concurrent-dispatch hazard analysis. Given the thunk slice and the
 /// `[start, end)` range being encoded, return the set of thunk indices that
 /// must be preceded by a `memoryBarrier` when the compute encoder runs in
@@ -3565,16 +3846,15 @@ fn note_thunk_io_gap(t: &Thunk) {
 /// against any thunk dispatched since the last barrier (the current "wave").
 /// Mutually-independent thunks (e.g. the q/k/v projections that all read the
 /// same normed input and write disjoint slots) share a wave and overlap on the
-/// GPU. Opaque thunks (`mlp_io == None`) might touch anything, so they are
+/// GPU. Opaque thunks (`hazard_io == None`) might touch anything, so they are
 /// fenced on both sides (barrier before, and the next op barriers too).
 ///
-/// Sound on base offsets alone: the arena assigns non-overlapping bases and
-/// recycles a freed slot at the *same* base, so an alias always collides on the
-/// exact offset the hazard test compares. Weight offsets are tag-disjoint from
-/// arena offsets and never written, so weight reads never create a false
-/// hazard. Being conservative (an extra barrier) only costs a little overlap;
-/// a missed barrier would be a correctness bug, so every `Some` variant of
-/// `mlp_io` must report a complete read set (already an invariant there).
+/// Extents come from [`hazard_io`]: exact for the thunks whose shapes give
+/// them, base-only for the rest. Weight offsets are tag-disjoint from arena
+/// offsets and never written, so weight reads never create a hazard. Being
+/// conservative (an extra barrier) only costs a little overlap; a missed
+/// barrier would be a correctness bug, so every `Some` variant of `mlp_io`
+/// must report a complete read set (already an invariant there).
 pub(crate) fn concurrent_barrier_set(
     thunks: &[Thunk],
     start: usize,
@@ -3582,8 +3862,8 @@ pub(crate) fn concurrent_barrier_set(
 ) -> std::collections::HashSet<usize> {
     use std::collections::HashSet;
     let mut barriers: HashSet<usize> = HashSet::new();
-    let mut wave_reads: HashSet<usize> = HashSet::new();
-    let mut wave_writes: HashSet<usize> = HashSet::new();
+    let mut wave_reads: Vec<rlx_ir::arena_range::ByteRange> = Vec::new();
+    let mut wave_writes: Vec<rlx_ir::arena_range::ByteRange> = Vec::new();
     let mut prev_opaque = false;
     // ── Debug bisection for the `RLX_METAL_CONCURRENT` correctness bug ──
     // `RLX_METAL_CONCURRENT_FENCE_ALL=1` fences every thunk, degenerating
@@ -3603,7 +3883,7 @@ pub(crate) fn concurrent_barrier_set(
         }
         let forced =
             !force_opaque.is_empty() && force_opaque.iter().any(|n| n == thunk_name(&thunks[i]));
-        match if forced { None } else { mlp_io(&thunks[i]) } {
+        match if forced { None } else { hazard_io(&thunks[i]) } {
             None => {
                 // Opaque: potential reader/writer of anything. Fence before it,
                 // and force the following op to fence too (its wave is empty
@@ -3614,9 +3894,9 @@ pub(crate) fn concurrent_barrier_set(
                 prev_opaque = true;
             }
             Some((reads, writes)) => {
-                let raw = reads.iter().any(|r| wave_writes.contains(r));
-                let war = writes.iter().any(|w| wave_reads.contains(w));
-                let waw = writes.iter().any(|w| wave_writes.contains(w));
+                let raw = ranges_hazard(&reads, &wave_writes);
+                let war = ranges_hazard(&writes, &wave_reads);
+                let waw = ranges_hazard(&writes, &wave_writes);
                 if prev_opaque || raw || war || waw {
                     barriers.insert(i);
                     wave_reads.clear();

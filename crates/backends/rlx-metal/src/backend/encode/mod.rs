@@ -1479,7 +1479,21 @@ impl MetalExecutable {
                 && let Some(range) = seg_iter.peek()
                 && range.start == i
             {
+                // A pending narrow batch is encoded into the live encoder, so it
+                // must be flushed (and therefore ordered) before the segment's
+                // own commands. A Concurrent encoder additionally needs a
+                // buffer-scope barrier on both sides of the indirect dispatch:
+                // the segment's commands are opaque to the encoder.
+                if narrow_batch.is_some() {
+                    flush_pending_narrow_batch(e!(), k, &self.arena.buffer, &mut narrow_batch);
+                }
+                if concurrent {
+                    e!().memory_barrier_buffers();
+                }
                 range.segment.execute_on(e!(), &self.arena.buffer);
+                if concurrent {
+                    e!().memory_barrier_buffers();
+                }
                 i = range.end;
                 seg_iter.next();
                 continue;
@@ -8219,6 +8233,19 @@ impl MetalExecutable {
                         && matches!(scheme, rlx_ir::QuantScheme::GgufQ8_0)
                         && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
                         && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE");
+                    // Native NVFP4 GEMMs: `tm4`/`tm8` for the 2..=8-row verify
+                    // band, and the 64×64 simdgroup tile above it. Both replace
+                    // dequant-to-f32 staging + MPS. Off: RLX_METAL_NVFP4_MM_OFF.
+                    let use_nvfp4_mm_small = use_gpu_dequant
+                        && (2..=8).contains(&m_u)
+                        && k_u.is_multiple_of(64)
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufNVFP4)
+                        && !rlx_ir::env::flag("RLX_METAL_NVFP4_MM_OFF");
+                    let use_nvfp4_mm_sg = use_gpu_dequant
+                        && m_u > 8
+                        && k_u.is_multiple_of(64)
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufNVFP4)
+                        && !rlx_ir::env::flag("RLX_METAL_NVFP4_MM_OFF");
                     let use_fused_q5k_mm_xs = use_gpu_dequant
                         && m_u > 1
                         && m_u <= q4k_gemm_max_m
@@ -8473,6 +8500,39 @@ impl MetalExecutable {
                             encode_qk_mm_f32_xs_wb(
                                 enc,
                                 &k.q8_0_mm_f32_xs,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        } else if use_nvfp4_mm_small {
+                            let enc = e!();
+                            let pipe = if m_u <= 4 {
+                                &k.nvfp4_mm_f32_tm4
+                            } else {
+                                &k.nvfp4_mm_f32_tm8
+                            };
+                            encode_nvfp4_mm_f32_sm(
+                                enc,
+                                pipe,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        } else if use_nvfp4_mm_sg {
+                            let enc = e!();
+                            encode_nvfp4_mm_f32_sg_wb(
+                                enc,
+                                k,
                                 &self.arena.buffer,
                                 w_buf,
                                 *x,
@@ -8811,6 +8871,41 @@ impl MetalExecutable {
                             enc,
                             &k.q8_0_mm_f32_xs,
                             &self.arena.buffer,
+                            *x,
+                            w_chain,
+                            *dst,
+                            m_u,
+                            k_u,
+                            n_u,
+                        );
+                    } else if use_nvfp4_mm_small {
+                        let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
+                        let pipe = if m_u <= 4 {
+                            &k.nvfp4_mm_f32_tm4
+                        } else {
+                            &k.nvfp4_mm_f32_tm8
+                        };
+                        encode_nvfp4_mm_f32_sm(
+                            enc,
+                            pipe,
+                            &self.arena.buffer,
+                            w_chain_buf,
+                            *x,
+                            w_chain,
+                            *dst,
+                            m_u,
+                            k_u,
+                            n_u,
+                        );
+                    } else if use_nvfp4_mm_sg {
+                        let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_nvfp4_mm_f32_sg_wb(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            w_chain_buf,
                             *x,
                             w_chain,
                             *dst,
@@ -9312,7 +9407,16 @@ impl MetalExecutable {
                     // Checked first: the routed GEMV needs neither the dequant
                     // scratch nor a generic dequant kernel (GGUF BF16 has none).
                     let routed = use_gpu_dequant && grouped_mv_routed_ok(*scheme, k_u);
+                    // Prefill width (`m > 64`): three GPU passes over one route
+                    // buffer instead of a GEMV per token band. Checked before
+                    // `routed`, which serves every `m` but re-reads each slab
+                    // per band.
+                    let gpu_gemm = use_gpu_dequant
+                        && crate::backend::encode::ops::moe_grouped_gemm_ok(
+                            *scheme, m_u, k_u, n_u, ne,
+                        );
                     if !routed
+                        && !gpu_gemm
                         && (!use_gpu_dequant
                             || self.dequant_scratch_off == 0
                             || !has_metal_dequant_kernel(*scheme))
@@ -9333,6 +9437,24 @@ impl MetalExecutable {
                             num_experts: ne,
                             scheme: *scheme,
                         });
+                    } else if gpu_gemm {
+                        // Three GPU passes, routing read on the GPU: no flush,
+                        // no host sort, no unpermute.
+                        encode_moe_grouped_mm(
+                            e!(),
+                            k,
+                            &self.arena.buffer,
+                            w_buf,
+                            *input,
+                            w_raw,
+                            *expert_idx,
+                            *dst,
+                            m_u,
+                            k_u,
+                            n_u,
+                            ne,
+                            *scheme,
+                        );
                     } else if routed {
                         // Expert per row read on the GPU: no flush, one dispatch.
                         encode_grouped_mv_routed(

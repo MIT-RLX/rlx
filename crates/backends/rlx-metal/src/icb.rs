@@ -154,6 +154,11 @@ pub struct IcbSegment {
     /// Backing buffer for kernels' inline constants (m, n, len, eps, ...).
     /// Kept alive for the lifetime of the segment.
     pub constants: Buffer,
+    /// Device buffers the recorded commands bind besides the arena and the
+    /// constants buffer (a process-wide buffer a kernel writes). Declared to
+    /// the executing encoder with `useResource:` — without it the GPU is not
+    /// told the ICB will touch them.
+    pub resources: Vec<&'static Buffer>,
 }
 
 unsafe impl Send for IcbSegment {}
@@ -184,7 +189,12 @@ impl IcbSegment {
             let _: () = msg_send![enc, useResource: arena_ref
                 usage: (RESOURCE_USAGE_READ | RESOURCE_USAGE_WRITE)];
             let _: () = msg_send![enc, useResource: const_ref
-                usage: RESOURCE_USAGE_READ];
+                usage: (RESOURCE_USAGE_READ)];
+            for r in &self.resources {
+                let r_ref: &crate::mtl::BufferRef = r;
+                let _: () = msg_send![enc, useResource: r_ref
+                    usage: (RESOURCE_USAGE_READ | RESOURCE_USAGE_WRITE)];
+            }
             let range = NSRange {
                 location: 0,
                 length: self.command_count,
@@ -233,7 +243,7 @@ fn thunk_kind(t: &Thunk) -> &'static str {
 fn is_icb_compatible(t: &Thunk) -> bool {
     use crate::thunk::HalfFlag;
     let f32_dt = |dt: &HalfFlag| matches!(dt, HalfFlag::F32);
-    match t {
+    let kind_ok = match t {
         Thunk::BiasAdd { dt, .. } => f32_dt(dt),
         Thunk::ActivationInPlace { dt, .. } => f32_dt(dt),
         Thunk::BinaryFull { dt, .. } => f32_dt(dt),
@@ -243,6 +253,32 @@ fn is_icb_compatible(t: &Thunk) -> bool {
         Thunk::Narrow { dt, .. } => f32_dt(dt),
         Thunk::Rope { dt, .. } => f32_dt(dt),
         _ => false,
+    };
+    kind_ok && icb_offsets_ok(t)
+}
+
+/// An `MTLIndirectComputeCommand` binds a buffer with a **32-bit** offset, so a
+/// tensor at or past 4 GiB would truncate. Every arm above binds its arena
+/// operands that way, so such a thunk must take the per-op encoder (which
+/// passes `ulong` offsets) instead of being recorded into a segment.
+fn icb_offsets_ok(t: &Thunk) -> bool {
+    let off_ok = |off: &usize| crate::thunk::raw_off(*off) < (1usize << 32);
+    match t {
+        Thunk::BiasAdd { src, dst, .. } => off_ok(src) && off_ok(dst),
+        Thunk::ActivationInPlace { data, .. } => off_ok(data),
+        Thunk::BinaryFull { lhs, rhs, dst, .. } => off_ok(lhs) && off_ok(rhs) && off_ok(dst),
+        Thunk::Copy { src, dst, .. } => off_ok(src) && off_ok(dst),
+        Thunk::LayerNorm { src, g, b, dst, .. } => {
+            off_ok(src) && off_ok(g) && off_ok(b) && off_ok(dst)
+        }
+        Thunk::FusedResidualLN {
+            x, res, g, b, out, ..
+        } => off_ok(x) && off_ok(res) && off_ok(g) && off_ok(b) && off_ok(out),
+        Thunk::Narrow { src, dst, .. } => off_ok(src) && off_ok(dst),
+        Thunk::Rope {
+            src, cos, sin, dst, ..
+        } => off_ok(src) && off_ok(cos) && off_ok(sin) && off_ok(dst),
+        _ => true,
     }
 }
 
@@ -414,6 +450,9 @@ fn build_segment(icb_thunks: &[&Thunk], arena: &Buffer, dev: &Device) -> Option<
         icb,
         command_count: n,
         constants,
+        // A thunk whose kernel writes a process-wide buffer names it here; the
+        // current arms bind only the arena and the constants buffer.
+        resources: Vec::new(),
     })
 }
 
