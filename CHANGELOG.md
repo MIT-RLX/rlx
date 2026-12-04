@@ -373,6 +373,16 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- **ROCm: zero-spawn `gcnArchName` detection, `hipMemset` buffer zeroing, and
+  schedule `.hsaco` / rocBLAS pre-warming (`rlx-rocm`).**
+  `HipRuntime::device_gcn_arch_name` resolves `gcnArchName` via
+  `hipGetDevicePropertiesR0600` (falling back to `rocm_agent_enumerator` /
+  `rocminfo` only when unavailable), `HipBuffer::alloc_zeros` uses `hipMemset`
+  via `HipRuntime::memset_zero` instead of allocating a host zero vector and
+  copying H2D, and `RocmExecutable::compile_with_rng` pre-warms scheduled
+  `.hsaco` modules and once-per-context `hipblasSgemm` state before the first
+  forward (`RLX_ROCM_DISABLE_PREWARM=1` disables pre-warming).
+
 - Vulkan: a reduction over a long range with few outputs runs one workgroup
   per output (`reduce_tree.comp`) instead of one thread: `[66848, 16]`
   summed over axis 0, 18.7 → 0.68 ms (now the input upload); test

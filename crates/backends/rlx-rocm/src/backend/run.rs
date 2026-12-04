@@ -6643,7 +6643,7 @@ impl RocmExecutable {
 /// Whether one-row matmuls on this GPU take the split-K GEMV before the
 /// vendor GEMM: RDNA (`gfx10*`/`gfx11*`/`gfx12*`), unless
 /// `RLX_ROCM_NO_DECODE_GEMV` is set.
-fn rdna_decode_gemv() -> bool {
+pub(super) fn rdna_decode_gemv() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -6661,7 +6661,7 @@ fn wmma_conv3d_available() -> bool {
 
 /// Longest reduced row `reduce_rows` takes (one thread a row); longer
 /// rows take `reduce`, a block a row.
-const REDUCE_ROWS_MAX: u32 = 32;
+pub(super) const REDUCE_ROWS_MAX: u32 = 32;
 
 /// Longest softmax axis `softmax_rows` takes (one thread a vector); longer
 /// axes take `softmax`, a block a vector.

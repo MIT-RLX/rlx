@@ -4512,6 +4512,10 @@ impl RocmExecutable {
         }
         let host_arena = vec![0.0f32; host_total];
 
+        if !rlx_ir::env::flag("RLX_ROCM_DISABLE_PREWARM") {
+            prewarm_schedule(&ctx, blas.as_ref(), &schedule);
+        }
+
         Self {
             ctx,
             blas,
@@ -4594,3 +4598,276 @@ fn group_norm_stats_bytes(graph: &rlx_ir::Graph) -> usize {
 
 /// `GN_CHUNK` in `group_norm.cu`: elements of a group one block reduces.
 pub(crate) const GN_CHUNK: u32 = 8192;
+
+/// Pre-warm all `.hsaco` modules (and once-per-context rocBLAS sgemm state)
+/// needed by `schedule` during `compile`/`bind`, so the first forward avoids
+/// lazy `hipModuleLoadData` stalls.
+fn prewarm_schedule(
+    ctx: &Arc<RocmContext>,
+    blas: Option<&Arc<Mutex<HipblasContext>>>,
+    schedule: &[Step],
+) {
+    use crate::kernels::*;
+    use rlx_gpu_dispatch::indexing::KernelKind as IndexingNdKind;
+
+    let mut did_binary = false;
+    let mut did_binary_bcast = false;
+    let mut did_unary = false;
+    let mut did_compare = false;
+    let mut did_where = false;
+    let mut did_fma = false;
+    let mut did_fbu = false;
+    let mut did_elem_region = false;
+    let mut did_batch_elem_region = false;
+    let mut did_reduce = false;
+    let mut did_reduce_rows = false;
+    let mut did_softmax = false;
+    let mut did_argmax = false;
+    let mut did_topk = false;
+    let mut did_gather = false;
+    let mut did_gather_axis = false;
+    let mut did_kv_append = false;
+    let mut did_narrow = false;
+    let mut did_concat = false;
+    let mut did_transpose = false;
+    let mut did_expand = false;
+    let mut did_rope = false;
+    let mut did_copy_sanitize = false;
+    let mut did_gather_nd = false;
+    let mut did_gather_elements = false;
+    let mut did_scatter_elements = false;
+    let mut did_scatter_nd = false;
+    let mut did_matmul = false;
+    let mut did_gguf_gemv_m1 = false;
+    let mut did_gguf_gemv_rows = false;
+    let mut did_gguf_dequant = false;
+
+    for step in schedule {
+        match step {
+            Step::Binary { .. } if !did_binary => {
+                did_binary = true;
+                let _ = binary_kernel(ctx);
+            }
+            Step::BinaryBroadcast { .. } if !did_binary_bcast => {
+                did_binary_bcast = true;
+                let _ = binary_broadcast_kernel(ctx);
+            }
+            Step::Unary { .. } if !did_unary => {
+                did_unary = true;
+                let _ = unary_kernel(ctx);
+            }
+            Step::Compare { .. } if !did_compare => {
+                did_compare = true;
+                let _ = compare_kernel(ctx);
+            }
+            Step::Where { .. } if !did_where => {
+                did_where = true;
+                let _ = where_kernel(ctx);
+            }
+            Step::Fma { .. } if !did_fma => {
+                did_fma = true;
+                let _ = fma_kernel(ctx);
+            }
+            Step::FusedBinaryUnary { .. } if !did_fbu => {
+                did_fbu = true;
+                let _ = fused_binary_unary_kernel(ctx);
+            }
+            Step::ElementwiseRegion { .. } if !did_elem_region => {
+                did_elem_region = true;
+                let _ = elementwise_region_kernel(ctx);
+            }
+            Step::BatchElementwiseRegion { .. } if !did_batch_elem_region => {
+                did_batch_elem_region = true;
+                let _ = batch_elementwise_region_kernel(ctx);
+            }
+            Step::Reduce { inner, .. } => {
+                if *inner <= super::run::REDUCE_ROWS_MAX {
+                    if !did_reduce_rows {
+                        did_reduce_rows = true;
+                        let _ = reduce_rows_kernel(ctx);
+                    }
+                } else if !did_reduce {
+                    did_reduce = true;
+                    let _ = reduce_kernel(ctx);
+                }
+            }
+            Step::Softmax { .. } if !did_softmax => {
+                did_softmax = true;
+                let _ = softmax_kernel(ctx);
+            }
+            Step::Argmax { .. } if !did_argmax => {
+                did_argmax = true;
+                let _ = argmax_kernel(ctx);
+            }
+            Step::TopK { .. } if !did_topk => {
+                did_topk = true;
+                let _ = topk_kernel(ctx);
+            }
+            Step::Gather { .. } if !did_gather => {
+                did_gather = true;
+                let _ = gather_kernel(ctx);
+            }
+            Step::GatherAxis { .. } if !did_gather_axis => {
+                did_gather_axis = true;
+                let _ = gather_axis_kernel(ctx);
+            }
+            Step::KvAppend { .. } if !did_kv_append => {
+                did_kv_append = true;
+                let _ = kv_append_kernel(ctx);
+            }
+            Step::Narrow { .. } if !did_narrow => {
+                did_narrow = true;
+                let _ = narrow_kernel(ctx);
+            }
+            Step::Concat { .. } if !did_concat => {
+                did_concat = true;
+                let _ = concat_kernel(ctx);
+            }
+            Step::Transpose { .. } if !did_transpose => {
+                did_transpose = true;
+                let _ = transpose_kernel(ctx);
+            }
+            Step::Expand { .. } if !did_expand => {
+                did_expand = true;
+                let _ = expand_kernel(ctx);
+            }
+            Step::Rope { .. } if !did_rope => {
+                did_rope = true;
+                let _ = rope_kernel(ctx);
+            }
+            Step::IndexingNd { kind, prologue, .. } => {
+                if prologue.is_some() && !did_copy_sanitize {
+                    did_copy_sanitize = true;
+                    let _ = copy_sanitize_kernel(ctx);
+                }
+                match kind {
+                    IndexingNdKind::GatherNd { .. } if !did_gather_nd => {
+                        did_gather_nd = true;
+                        let _ = gather_nd_kernel(ctx);
+                    }
+                    IndexingNdKind::GatherElements { .. } if !did_gather_elements => {
+                        did_gather_elements = true;
+                        let _ = gather_elements_kernel(ctx);
+                    }
+                    IndexingNdKind::ScatterElements { .. } if !did_scatter_elements => {
+                        did_scatter_elements = true;
+                        let _ = scatter_elements_kernel(ctx);
+                    }
+                    IndexingNdKind::ScatterNd { .. } if !did_scatter_nd => {
+                        did_scatter_nd = true;
+                        let _ = scatter_nd_reduce_kernel(ctx);
+                    }
+                    _ => {}
+                }
+            }
+            Step::RocmGpuKernel { name, .. } => {
+                if let Some(gk) = crate::rocm_gpu_kernels::lookup(name) {
+                    let _ = crate::rocm_gpu_kernels::get_or_build(ctx, &*gk);
+                }
+            }
+            Step::Matmul {
+                m,
+                has_bias,
+                act_id,
+                ..
+            } => {
+                did_matmul = true;
+                if *has_bias != 0 || *act_id != 0xFFFFu32 {
+                    let _ = matmul_epilogue_kernel(ctx);
+                }
+                if *m == 1 && super::run::rdna_decode_gemv() {
+                    let _ = rms_norm_bwd_zero_kernel(ctx);
+                    let _ = gemv_splitk_kernel(ctx);
+                }
+            }
+            Step::DequantMatmulGguf {
+                m, k, scheme_id, ..
+            } => {
+                if crate::gguf_gpu::gguf_fused_gemv_m1_supported(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                ) && !did_gguf_gemv_m1
+                {
+                    did_gguf_gemv_m1 = true;
+                    let _ = dequant_matmul_gguf_gemv_elem_kernel(ctx);
+                    let _ = dequant_matmul_gguf_q4k_gemv_kernel(ctx);
+                } else if crate::gguf_gpu::gguf_gemv_rows_supported(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                ) && !did_gguf_gemv_rows
+                {
+                    did_gguf_gemv_rows = true;
+                    let _ = dequant_matmul_gguf_gemv_rows_kernel(ctx);
+                } else if !did_gguf_dequant {
+                    did_gguf_dequant = true;
+                    let _ = dequant_gguf_kernel(ctx);
+                    did_matmul = true;
+                }
+            }
+            Step::DequantGroupedMatmulGguf { .. } if !did_gguf_dequant => {
+                did_gguf_dequant = true;
+                let _ = dequant_gguf_kernel(ctx);
+                did_matmul = true;
+            }
+            Step::FusedResidualRmsNorm { .. } => {
+                let _ = fused_residual_rms_norm_kernel(ctx);
+            }
+            Step::FusedSwiGLU { .. } => {
+                let _ = fused_swiglu_kernel(ctx);
+            }
+            Step::LayerNorm { .. } => {
+                let _ = layernorm_kernel(ctx);
+            }
+            Step::GroupedMatmul { .. } => {
+                let _ = grouped_matmul_kernel(ctx);
+            }
+            _ => {}
+        }
+    }
+
+    if did_matmul
+        && let Some(blas_arc) = blas
+        && !rlx_ir::env::flag("RLX_ROCM_NO_VENDOR_GEMM")
+    {
+        static BLAS_WARMED: std::sync::OnceLock<Mutex<std::collections::HashSet<usize>>> =
+            std::sync::OnceLock::new();
+        let set = BLAS_WARMED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        let key = ctx.ctx as usize;
+        if !set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            if let Ok(buf) = HipBuffer::<f32>::alloc_zeros(&ctx.runtime, 16 * 16 * 3) {
+                let a = buf.ptr as *const f32;
+                let b = (buf.ptr + 16 * 16 * 4) as *const f32;
+                let c = (buf.ptr + 2 * 16 * 16 * 4) as *mut f32;
+                let alpha = 1.0f32;
+                let beta = 0.0f32;
+                if let Ok(guard) = blas_arc.lock() {
+                    unsafe {
+                        let _ = guard.set_stream(ctx.default_stream);
+                        let _ = (guard.runtime.sgemm)(
+                            guard.handle,
+                            HipblasOperation::N,
+                            HipblasOperation::N,
+                            16,
+                            16,
+                            16,
+                            &alpha,
+                            a,
+                            16,
+                            b,
+                            16,
+                            &beta,
+                            c,
+                            16,
+                        );
+                    }
+                }
+                unsafe {
+                    let _ = (ctx.runtime.hip_stream_sync)(ctx.default_stream);
+                }
+            }
+            set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
+    }
+}
