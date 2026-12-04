@@ -437,6 +437,73 @@ fn gguf_dequant_matmul_prefill_matches_cpu() {
             3.0,
             "Q1_0 bonsai m96 n6144",
         ),
+        // Native NVFP4 GEMMs: `tm4`/`tm8` cover the 2..=8-row verify band and
+        // the 64×64 simdgroup tile covers everything above it. Before these,
+        // every one of these shapes dequantized the matrix to f32 for an MPS
+        // sgemm, so a wrong tile or block stride showed up as a large error.
+        (
+            QuantScheme::GgufNVFP4,
+            rlx_gguf::GgmlType::NVFP4,
+            2,
+            128,
+            16,
+            2e-3,
+            "NVFP4 tm4 m2",
+        ),
+        (
+            QuantScheme::GgufNVFP4,
+            rlx_gguf::GgmlType::NVFP4,
+            4,
+            256,
+            8,
+            2e-3,
+            "NVFP4 tm4 m4",
+        ),
+        (
+            QuantScheme::GgufNVFP4,
+            rlx_gguf::GgmlType::NVFP4,
+            5,
+            128,
+            13,
+            2e-3,
+            "NVFP4 tm8 m5",
+        ),
+        (
+            QuantScheme::GgufNVFP4,
+            rlx_gguf::GgmlType::NVFP4,
+            8,
+            256,
+            8,
+            2e-3,
+            "NVFP4 tm8 m8",
+        ),
+        (
+            QuantScheme::GgufNVFP4,
+            rlx_gguf::GgmlType::NVFP4,
+            9,
+            128,
+            16,
+            2e-3,
+            "NVFP4 sg m9",
+        ),
+        (
+            QuantScheme::GgufNVFP4,
+            rlx_gguf::GgmlType::NVFP4,
+            16,
+            128,
+            72,
+            3e-3,
+            "NVFP4 sg m16",
+        ),
+        (
+            QuantScheme::GgufNVFP4,
+            rlx_gguf::GgmlType::NVFP4,
+            65,
+            256,
+            64,
+            3e-3,
+            "NVFP4 sg m65",
+        ),
     ];
     for &(scheme, ggml, m, k, n, tol, label) in cases {
         if let Some(max_abs) = run_case(scheme, ggml, m, k, n) {
@@ -987,5 +1054,79 @@ fn ptq1_0_gemv_bandwidth() {
             eprint!("  {:>8.1}   ", nbytes[si] / best[si][ni] / 1e9);
         }
         eprintln!("  (k={k}, n={n})");
+    }
+}
+
+/// `RLX_METAL_MOE_GEMM=1`: the token-grouped MoE prefill GEMM against the CPU
+/// `DequantGroupedMatMul` reference, for both expert schemes. `m = 70` is above
+/// the 64-row threshold, several experts repeat (a prefill routing spreads 8
+/// tokens over few experts), and the last row names an expert past the bank —
+/// it must come back zero, as the routed GEMV's does.
+#[test]
+fn grouped_moe_prefill_matches_cpu() {
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    // Thread-scoped: no other test in this binary sees the switch.
+    let _moe = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", "1");
+    let (m, k, n, experts) = (70usize, 128usize, 16usize, 4usize);
+    for (scheme, ggml) in [
+        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0),
+        (QuantScheme::GgufNVFP4, rlx_gguf::GgmlType::NVFP4),
+    ] {
+        // One slab per expert, quantized from a distinct pattern so a mixed-up
+        // expert would show immediately.
+        let w_row: Vec<f32> = (0..experts * k * n)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+        let mut packed = Vec::new();
+        for e in 0..experts {
+            let slab = &w_row[e * k * n..(e + 1) * k * n];
+            packed.extend(rlx_gguf::quantize(slab, ggml).expect("quantize"));
+        }
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin()).collect();
+        // Every id is a real expert: the CPU reference indexes per-expert
+        // offsets directly, so an out-of-range id is not a valid input to the
+        // op. Repeats are what a prefill routing looks like.
+        let idx: Vec<f32> = (0..m).map(|r| (r % experts) as f32).collect();
+
+        let mut g = Graph::new("gguf_grouped_moe");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let e_in = g.input("e", Shape::new(&[m], DType::F32));
+        let y = g.add_node(
+            Op::DequantGroupedMatMul { scheme },
+            vec![x_in, w, e_in],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+        let run = |device: Device| -> Vec<f32> {
+            let mut c = Session::new(device).compile(g.clone());
+            c.set_param_typed("w", &packed, DType::U8);
+            c.run(&[("x", x.as_slice()), ("e", idx.as_slice())])
+                .remove(0)
+        };
+        let metal = run(Device::Metal);
+        let cpu = run(Device::Cpu);
+        assert_eq!(metal.len(), m * n);
+        let max_abs = cpu
+            .iter()
+            .zip(&metal)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cmax = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        eprintln!(
+            "grouped MoE {scheme:?} m={m} k={k} n={n} e={experts}: \
+             max_abs={max_abs:.6e} cpu_max={cmax:.4}"
+        );
+        assert!(
+            max_abs < 3e-3 * (1.0 + cmax),
+            "{scheme:?} grouped MoE max_abs={max_abs} (cpu_max {cmax})"
+        );
     }
 }

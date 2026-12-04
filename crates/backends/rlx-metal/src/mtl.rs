@@ -911,6 +911,18 @@ impl ComputeCommandEncoderRef {
         }
     }
 
+    /// `memoryBarrierWithScope:` — order buffer accesses between dispatches in
+    /// one encoder. Dispatches in a compute encoder are not guaranteed to see
+    /// each other's buffer writes without it, so a multi-pass kernel (a
+    /// partition pass feeding a gather pass) must issue one between passes.
+    ///
+    /// `MTLBarrierScopeBuffers` = 1.
+    pub fn memory_barrier_buffers(&self) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), memoryBarrierWithScope: 1u64];
+        }
+    }
+
     /// `dispatchThreads:threadsPerThreadgroup:` — non-uniform threadgroups.
     pub fn dispatch_threads(&self, threads_per_grid: MTLSize, threads_per_threadgroup: MTLSize) {
         if bind_validate::enabled() {

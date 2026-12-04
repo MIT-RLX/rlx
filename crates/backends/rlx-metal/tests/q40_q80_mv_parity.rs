@@ -220,7 +220,10 @@ fn run_sg_mv(
     let x_bytes = x.len() * 4;
     let w_bytes = packed.len();
     let out_bytes = n * 4;
-    let arena_bytes = (x_bytes + w_bytes + out_bytes).div_ceil(16) * 16;
+    // `dst` is read as `device float*`; keep its byte offset 16-byte aligned so
+    // the kernel's vector loads on the output never straddle the arena base.
+    let dst_u = (x_bytes + w_bytes).div_ceil(16) * 16;
+    let arena_bytes = (dst_u + out_bytes).div_ceil(16) * 16;
     let arena: Buffer =
         device.new_buffer(arena_bytes as u64, MTLResourceOptions::StorageModeShared);
     unsafe {
@@ -231,7 +234,7 @@ fn run_sg_mv(
     }
     let x_u = 0u64;
     let w_u = x_bytes as u64;
-    let dst_u = (x_bytes + w_bytes) as u64;
+    let dst_u = dst_u as u64;
     let k_u = k as u32;
     let n_u = n as u32;
 
@@ -266,7 +269,7 @@ fn run_sg_mv(
 
     let mut out = vec![0.0f32; n];
     unsafe {
-        let src = (arena.contents() as *const u8).add(x_bytes + w_bytes) as *const f32;
+        let src = (arena.contents() as *const u8).add(dst_u as usize) as *const f32;
         std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
     }
     let mut cpu_out = vec![0f32; n];
@@ -298,22 +301,24 @@ fn pack_q6_k(w: &[f32], k: usize, n: usize) -> Vec<u8> {
 
 #[test]
 fn q8_0_mv_sg_matches_cpu_reference() {
-    // n = 14 (not a multiple of NR0*NSG=8) exercises the row-index guard.
-    let k = 256usize;
-    let n = 14usize;
-    let x: Vec<f32> = (0..k).map(|i| (i as f32 * 0.05).sin()).collect();
-    let w: Vec<f32> = (0..k * n).map(|i| ((i as f32) * 0.017).cos()).collect();
-    let packed = rlx_gguf::quantize::quantize_q8_0(&w).unwrap();
-    run_sg_mv(
-        &kernels().q8_0_mv_f32_sg,
-        QuantScheme::GgufQ8_0,
-        &x,
-        &packed,
-        k,
-        n,
-        2, // Q8_0_NSG
-        4, // Q8_0_NR0
-    );
+    // Q8_0_NSG = 4, Q8_0_NR0 = 2 (8 columns per 128-thread group). Each `n`
+    // leaves a partial final group so the row-index guard is exercised, and
+    // k = 2304 is a real projection width.
+    for (k, n) in [(32usize, 13usize), (64, 21), (256, 14), (2304, 13)] {
+        let x: Vec<f32> = (0..k).map(|i| (i as f32 * 0.05).sin()).collect();
+        let w: Vec<f32> = (0..k * n).map(|i| ((i as f32) * 0.017).cos()).collect();
+        let packed = rlx_gguf::quantize::quantize_q8_0(&w).unwrap();
+        run_sg_mv(
+            &kernels().q8_0_mv_f32_sg,
+            QuantScheme::GgufQ8_0,
+            &x,
+            &packed,
+            k,
+            n,
+            4, // Q8_0_NSG
+            2, // Q8_0_NR0
+        );
+    }
 }
 
 /// Pack `[n, k]` f32 (row-major) as Q3_K (256-elem super-blocks, 110 B each).

@@ -15646,7 +15646,7 @@ pub struct Kernels {
     pub iq1_m_mv_routed_f32: ComputePipelineState,
     pub bf16_mv_routed_f32: ComputePipelineState,
     /// Fused Q1_0 (Bonsai-27B 1-bit) GEMV (decode) + GEMM (prefill): read the
-    /// packed weight directly, skipping the dequant-to-f32 scratch + MPS sgemm
+    /// packed weight directly, skipping the dequant-to-f32 staging + MPS sgemm
     /// path (whose shared scratch raced and zeroed large-n Q1_0 projections).
     pub q1_0_mv_f32: ComputePipelineState,
     /// Simdgroup-cooperative Q1_0 GEMV: 32 threads → 8 outputs via `simd_sum`
@@ -15706,6 +15706,20 @@ pub struct Kernels {
     /// RLX_METAL_Q8_0_SG_DISABLE.
     pub q6k_mv_f32_sg: ComputePipelineState,
     pub q8_0_mv_f32_sg: ComputePipelineState,
+    /// Native NVFP4 GEMMs: a small-M tile for 2..=8 rows (`tm4` / `tm8`, 64
+    /// threads, 8 columns per group) and a 64×64 `simdgroup_float8x8` tile
+    /// above 8 rows. Replaces dequant-to-f32 staging + MPS for those matmuls.
+    /// Off: `RLX_METAL_NVFP4_MM_OFF`.
+    pub nvfp4_mm_f32_tm4: ComputePipelineState,
+    pub nvfp4_mm_f32_tm8: ComputePipelineState,
+    pub nvfp4_mm_f32_sg: ComputePipelineState,
+    /// Token-grouped MoE prefill GEMM (`RLX_METAL_MOE_GEMM=1`): a routing count
+    /// pass, a scatter pass, then one 64×64 tile per (expert group, column
+    /// band) over a shared route buffer.
+    pub moe_route_count_u32: ComputePipelineState,
+    pub moe_route_scatter_u32: ComputePipelineState,
+    pub q8_0_mm_grouped_f32_sg: ComputePipelineState,
+    pub nvfp4_mm_grouped_f32_sg: ComputePipelineState,
     /// Simdgroup-cooperative `Fp8E4m3B128` decode GEMV (HF fp8 blocks).
     pub fp8b128_mv_f32_sg: ComputePipelineState,
     /// Simdgroup-cooperative Q4_0 / Q4_1 (32 threads → 4 rows) and Q3_K (one
@@ -16443,6 +16457,13 @@ impl Kernels {
             q6k_mv_f32: pipeline("q6k_mv_f32"),
             q6k_mv_f32_sg: pipeline("q6k_mv_f32_sg"),
             q8_0_mv_f32_sg: pipeline("q8_0_mv_f32_sg"),
+            nvfp4_mm_f32_tm4: pipeline("nvfp4_mm_f32_tm4"),
+            nvfp4_mm_f32_tm8: pipeline("nvfp4_mm_f32_tm8"),
+            nvfp4_mm_f32_sg: pipeline("nvfp4_mm_f32_sg"),
+            moe_route_count_u32: pipeline("moe_route_count_u32"),
+            moe_route_scatter_u32: pipeline("moe_route_scatter_u32"),
+            q8_0_mm_grouped_f32_sg: pipeline("q8_0_mm_grouped_f32_sg"),
+            nvfp4_mm_grouped_f32_sg: pipeline("nvfp4_mm_grouped_f32_sg"),
             fp8b128_mv_f32_sg: pipeline("fp8b128_mv_f32_sg"),
             q4_0_mv_f32_sg: pipeline("q4_0_mv_f32_sg"),
             q4_1_mv_f32_sg: pipeline("q4_1_mv_f32_sg"),

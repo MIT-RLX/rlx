@@ -193,3 +193,50 @@ fn icb_copy_and_bias_add_match_cpu() {
     }
     assert!(max_err < 1e-5, "copy+bias_add vs CPU max_err {max_err:e}");
 }
+
+/// An `MTLIndirectComputeCommand` binds with a 32-bit offset, so a thunk whose
+/// operand sits at or past 4 GiB must not be recorded into a segment — it takes
+/// the per-op encoder, which passes `ulong` offsets. A view below 4 GiB is
+/// still recordable, so the guard is a threshold and not a blanket refusal.
+#[test]
+fn icb_refuses_operands_past_4gib() {
+    let Some(dev) = metal_device() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let buf = dev
+        .device
+        .new_buffer((off(4)) as u64, MTLResourceOptions::StorageModeShared);
+    let past = 1usize << 32;
+
+    let near = Thunk::Narrow {
+        src: off(0),
+        dst: off(1),
+        outer: 1,
+        src_axis: 8,
+        start: 0,
+        len: 8,
+        dt: HalfFlag::F32,
+    };
+    let far = Thunk::Narrow {
+        src: past + off(0),
+        dst: off(1),
+        outer: 1,
+        src_axis: 8,
+        start: 0,
+        len: 8,
+        dt: HalfFlag::F32,
+    };
+    // Two thunks is the minimum run; `compile_segments` splits on
+    // compatibility, so a refused thunk yields no segment covering it.
+    let small = icb::compile_segments(&[near.clone(), near], &buf, &dev.device);
+    assert!(
+        !small.is_empty(),
+        "two addressable narrows must be recorded into a segment"
+    );
+    let large = icb::compile_segments(&[far.clone(), far], &buf, &dev.device);
+    assert!(
+        large.is_empty(),
+        "an operand past 4 GiB must not be recorded into a segment"
+    );
+}

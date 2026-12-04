@@ -687,7 +687,7 @@ mod tests {
 mod bind;
 pub(crate) mod compile;
 pub(crate) use compile::fold_weight_transposes;
-mod encode;
+pub(crate) mod encode;
 mod output;
 mod read;
 mod run;

@@ -25,6 +25,22 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **Metal: native NVFP4 GEMMs and an opt-in grouped MoE prefill GEMM.** NVFP4
+  matmuls at `m = 2..=8` take a small-M simdgroup tile (`nvfp4_mm_f32_tm4` /
+  `tm8`, 64-thread groups) and above 8 rows a 64×64 `simdgroup_float8x8` tile
+  (`nvfp4_mm_f32_sg`), so they no longer dequantize the whole matrix to an f32
+  staging for an MPS sgemm; `RLX_METAL_NVFP4_MM_OFF=1` restores that path.
+  `RLX_METAL_MOE_GEMM=1` routes a grouped MoE prefill (`m > 64`, Q8_0 or
+  NVFP4 experts) through three GPU passes — a routing count with prefix sums, a
+  scatter into per-expert row bands, then one 64×64 tile per (expert group,
+  column band) — reading the routing on the GPU, with no host sort and no
+  unpermute. Both are ICB-recordable (the grouped form records three commands
+  with a fence between each pass) and pinned against a CPU reference by
+  `metal_gguf_dequant_matmul_prefill_parity` and `icb_parity`.
+- **Metal: `ComputeCommandEncoderRef::memory_barrier_buffers`** for
+  `memoryBarrierWithScope:MTLBarrierScopeBuffers`, the order a multi-pass
+  dispatch needs between its passes inside one compute encoder.
+
 - **rlx-cpu `spin-pool` feature** (rlx-runtime `cpu-spin-pool`, opt-in): a
   worker pool for small graphs (arena ≤ 64 MiB) that a run wakes once; its
   workers spin on a job slot for the run (and `RLX_CPU_SPIN_LINGER_US`,
@@ -161,6 +177,20 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- Metal ICB: an indirect command binds with a 32-bit buffer offset, so a thunk
+  whose operand sits at or past 4 GiB now falls back to the per-op encoder
+  (which passes `ulong` offsets) instead of silently reading the wrong bytes.
+  The guard covers every arm that binds a nonzero offset, including `Gather`'s
+  index and destination views.
+- Metal concurrent dispatch: hazard detection compares byte ranges rather than
+  base offsets, so a view (`Narrow`, `SplitLastAxis`) or a reused grouped-MoE
+  destination that starts inside another thunk's range now forces its barrier.
+  Extents are exact where the thunk's shapes give them and base-only elsewhere,
+  which is never less conservative than the offset test it replaces.
+- Metal ICB: `IcbSegment` declares the device buffers its commands bind besides
+  the arena and constants (`useResource:`) — the shared routing buffer of the
+  grouped MoE GEMM among them — so the GPU does not read or write nothing when
+  a segment executes.
 - Vulkan, wgpu: an exclusive `CumMax` started from `-f32::MAX`, not `-inf` as
   the CPU and CUDA do, so its first element differed.
 - wgpu on a discrete Vulkan / DX12 GPU: every f32 graph kept the f16 shadow
