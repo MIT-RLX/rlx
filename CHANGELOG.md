@@ -23,6 +23,24 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ## [Unreleased]
 
+### Fixed
+
+- **CUDA (`rlx-cuda`): mark `DequantGroupedMatmulGguf` and
+  `DequantGroupedMatmulMlxHost` non-capture-safe and retain uploaded GPU handle
+  residency.** Prevents `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` when segmented
+  CUDA graph capture runs around host-synced grouped GGUF MoE steps, and
+  inserts staged handle names into `gpu_handle_resident` inside
+  `stage_gpu_handle_inputs` so Chunk 0 does not re-upload already-bound KV
+  handles (`~49 ms` / `302 MiB` saved on multi-chunk prefill).
+
+### Performance
+
+- **CUDA (`rlx-cuda`): hoist GGUF weights above the 16 GiB 32-bit element index
+  reach.** `gguf_weight_params`, `place_gguf_params_high`, and `u32_reach_ok`
+  pack eligible `>= 64 MiB` GGUF params above the activation arena and enforce
+  the 32-bit element ceiling on all remaining slots, fitting `18.645 GiB` arenas
+  (e.g. Qwen4-35B-A3B `UD-IQ4_XS` with 20 GiB weights + KV) on 24 GiB GPUs.
+
 ### Added
 
 - **Metal: native NVFP4 GEMMs and an opt-in grouped MoE prefill GEMM.** NVFP4
