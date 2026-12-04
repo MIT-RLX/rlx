@@ -896,6 +896,7 @@ impl CudaExecutable {
         stream: &Arc<cudarc::driver::CudaStream>,
         inputs: &[(&str, &[f32])],
     ) {
+        let mut staged = Vec::new();
         for (name, data) in &self.gpu_handles {
             if self.gpu_handle_resident.contains(name) || inputs.iter().any(|(n, _)| n == name) {
                 continue;
@@ -908,13 +909,19 @@ impl CudaExecutable {
                     .arena
                     .f32_buf_mut()
                     .slice_mut(off_f32..off_f32 + data.len());
-                if let Some(host) = self.input_staging.get_mut(name.as_str()) {
+                let ok = if let Some(host) = self.input_staging.get_mut(name.as_str()) {
                     host.copy_from_host(data);
-                    let _ = host.htod(stream, &mut slot, data.len());
+                    host.htod(stream, &mut slot, data.len()).is_ok()
                 } else {
-                    let _ = stream.memcpy_htod(data.as_slice(), &mut slot);
+                    stream.memcpy_htod(data.as_slice(), &mut slot).is_ok()
+                };
+                if ok {
+                    staged.push(name.clone());
                 }
             }
+        }
+        for name in staged {
+            self.gpu_handle_resident.insert(name);
         }
     }
 

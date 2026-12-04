@@ -580,6 +580,117 @@ pub fn matmul_only_half_params(graph: &Graph) -> HashMap<NodeId, HalfDtype> {
     out
 }
 
+/// Packed GGUF weight params that every reader addresses through a **64-bit
+/// byte offset**, so their slot may sit anywhere in the arena — including past
+/// the 16 GiB (2^32 f32-element) ceiling that every *other* kernel's 32-bit
+/// index cannot reach.
+pub fn gguf_weight_params(graph: &Graph, min_bytes: usize) -> HashSet<NodeId> {
+    let outputs: HashSet<NodeId> = graph.outputs.iter().copied().collect();
+    let mut out = HashSet::new();
+    for node in graph.nodes() {
+        if !matches!(node.op, Op::Param { .. }) || outputs.contains(&node.id) {
+            continue;
+        }
+        let bytes = node
+            .shape
+            .size_bytes()
+            .unwrap_or_else(|| node.shape.num_elements().unwrap_or(0) * 4);
+        if bytes < min_bytes {
+            continue;
+        }
+        out.insert(node.id);
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let u64_reader = |op: &Op| {
+        matches!(
+            op,
+            Op::DequantMatMul { scheme } | Op::DequantGroupedMatMul { scheme }
+                if scheme.is_gguf()
+        )
+    };
+    let is_view = |op: &Op| matches!(op, Op::Reshape { .. } | Op::StopGradient | Op::Cast { .. });
+    let mut ok: HashSet<NodeId> = graph
+        .nodes()
+        .iter()
+        .filter(|n| u64_reader(&n.op))
+        .map(|n| n.id)
+        .collect();
+    loop {
+        let mut grew = false;
+        for node in graph.nodes() {
+            if ok.contains(&node.id) || !is_view(&node.op) {
+                continue;
+            }
+            let mut consumers = 0usize;
+            let mut all_ok = true;
+            for c in graph.nodes() {
+                if c.inputs.contains(&node.id) {
+                    consumers += 1;
+                    all_ok &= ok.contains(&c.id);
+                }
+            }
+            if consumers > 0 && all_ok {
+                ok.insert(node.id);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for node in graph.nodes() {
+        for &inp in &node.inputs {
+            if out.contains(&inp) && !ok.contains(&node.id) {
+                out.remove(&inp);
+            }
+        }
+    }
+    out
+}
+
+/// Place `hi` params after the planned arena and scratch regions.
+pub fn place_gguf_params_high(
+    plan: &mut MemoryPlan,
+    graph: &Graph,
+    hi: &HashSet<NodeId>,
+    align: usize,
+) {
+    let align = align.max(1);
+    let mut off = plan.arena_size.div_ceil(align) * align;
+    let mut ids: Vec<NodeId> = hi.iter().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let size = arena_slot_bytes(graph.node(id), align).max(align);
+        off = off.div_ceil(align) * align;
+        plan.assignments
+            .insert(id, BufferSlot { offset: off, size });
+        off += size;
+    }
+    if !hi.is_empty() {
+        plan.arena_size = off;
+    }
+}
+
+/// Verify every remaining `u32`-addressed slot ends within `u32::MAX` f32 elements (16 GiB).
+pub fn u32_reach_ok(
+    plan: &MemoryPlan,
+    graph: &Graph,
+    hi: &HashSet<NodeId>,
+) -> Result<(), (NodeId, usize, usize, usize)> {
+    for (id, slot) in &plan.assignments {
+        if hi.contains(id) {
+            continue;
+        }
+        if (slot.offset + slot.size) / 4 > u32::MAX as usize {
+            return Err((*id, slot.offset, slot.offset + slot.size, slot.size));
+        }
+        let _ = graph;
+    }
+    Ok(())
+}
+
 /// [`plan_f32_uniform_excluding`], with the `native_half` params (see
 /// [`matmul_only_half_params`]) given 2-B slots instead of f32-wide ones.
 pub fn plan_f32_uniform_with_half(
@@ -1321,5 +1432,115 @@ impl Drop for Arena {
         }
         let cap_f32 = self.size.div_ceil(4).max(4);
         pool_release_f32(cap_f32, buffer);
+    }
+}
+
+#[cfg(test)]
+mod u64_hoist_tests {
+    use super::*;
+    use rlx_ir::{Dim, Shape, quant::QuantScheme};
+
+    fn f32_shape(a: usize, b: usize) -> Shape {
+        Shape::from_dims(&[Dim::Static(a), Dim::Static(b)], DType::F32)
+    }
+
+    #[test]
+    fn gguf_weight_params_filters_u64_readers_and_views() {
+        let mut g = Graph::new("u64_hoist");
+        let x = g.input("x", f32_shape(1, 64));
+        // Eligible GGUF weight (>= 4096 bytes) read through StopGradient + DequantMatMul.
+        let w_gguf = g.add_node(
+            Op::Param {
+                name: "w_gguf".into(),
+            },
+            vec![],
+            f32_shape(64, 64),
+        );
+        let w_sg = g.add_node(Op::StopGradient, vec![w_gguf], f32_shape(64, 64));
+        let y_gguf = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![x, w_sg],
+            f32_shape(1, 64),
+        );
+        // Plain F32 Param read by MatMul uses u32 indexing and must stay excluded.
+        let w_f32 = g.add_node(
+            Op::Param {
+                name: "w_f32".into(),
+            },
+            vec![],
+            f32_shape(64, 64),
+        );
+        let y_f32 = g.add_node(Op::MatMul, vec![y_gguf, w_f32], f32_shape(1, 64));
+        // Tiny GGUF param below min_bytes threshold (8*8*4 = 256 B < 4096 B) must stay excluded.
+        let w_small = g.add_node(
+            Op::Param {
+                name: "w_small".into(),
+            },
+            vec![],
+            f32_shape(8, 8),
+        );
+        let _y_small = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![y_f32, w_small],
+            f32_shape(1, 64),
+        );
+
+        let hoisted = gguf_weight_params(&g, 4096);
+        assert!(hoisted.contains(&w_gguf));
+        assert!(!hoisted.contains(&w_f32));
+        assert!(!hoisted.contains(&w_small));
+    }
+
+    #[test]
+    fn u32_reach_ok_allows_hoisted_past_16gib_and_rejects_unhoisted() {
+        let mut g = Graph::new("u32_reach");
+        let w_hi = g.add_node(
+            Op::Param {
+                name: "w_hi".into(),
+            },
+            vec![],
+            f32_shape(64, 64),
+        );
+        let w_lo = g.add_node(
+            Op::Param {
+                name: "w_lo".into(),
+            },
+            vec![],
+            f32_shape(64, 64),
+        );
+        let over_16gib = (u32::MAX as usize + 8) * 4;
+        let mut plan = MemoryPlan {
+            arena_size: over_16gib,
+            assignments: HashMap::new(),
+            schedule: vec![],
+        };
+        plan.assignments.insert(
+            w_lo,
+            BufferSlot {
+                offset: 0,
+                size: 16384,
+            },
+        );
+
+        let hi: HashSet<NodeId> = [w_hi].into_iter().collect();
+        place_gguf_params_high(&mut plan, &g, &hi, 16);
+        let hi_slot = plan.assignments[&w_hi].clone();
+        assert!(hi_slot.offset >= over_16gib);
+        assert!(u32_reach_ok(&plan, &g, &hi).is_ok());
+
+        let empty = HashSet::new();
+        assert_eq!(
+            u32_reach_ok(&plan, &g, &empty),
+            Err((
+                w_hi,
+                hi_slot.offset,
+                hi_slot.offset + hi_slot.size,
+                hi_slot.size
+            ))
+        );
     }
 }

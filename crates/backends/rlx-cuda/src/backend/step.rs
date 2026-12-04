@@ -2146,6 +2146,10 @@ impl Step {
             // replays a stale seed (eager re-reads the policy every run).
             Step::RngNormal { .. } | Step::RngUniform { .. } => rng_on_device,
             Step::Llada2GroupLimitedGate { .. }
+            // `gguf_gpu::run_dequant_grouped_matmul_gguf_gpu` syncs the stream
+            // and reads `x`/`idx` D2H for host expert sorting; `MlxHost` runs on CPU.
+            | Step::DequantGroupedMatmulGguf { .. }
+            | Step::DequantGroupedMatmulMlxHost { .. }
             | Step::MsDeformAttnHost { .. }
             | Step::CustomHost { .. }
             | Step::CollectiveHost { .. }
@@ -4182,6 +4186,23 @@ mod graph_capture_tests {
                 CaptureSegment::Gpu { start: 2, end: 3 },
             ]
         );
+    }
+
+    #[test]
+    fn grouped_gguf_is_not_capture_safe() {
+        let step = Step::DequantGroupedMatmulGguf {
+            m: 8,
+            k: 2048,
+            n: 512,
+            num_experts: 256,
+            scheme_id: 23,
+            x_byte_off: 0,
+            w_byte_off: 0,
+            idx_byte_off: 0,
+            out_byte_off: 0,
+        };
+        assert!(!step.graph_capture_safe(true));
+        assert!(!step.graph_capture_safe(false));
     }
 
     #[test]

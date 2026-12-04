@@ -182,8 +182,19 @@ impl CudaExecutable {
             .map(|&id| graph.node(id).shape.num_elements().unwrap_or(0) * 4)
             .max()
             .unwrap_or(0);
+        let mut hoisted = if shared_ids.is_empty() {
+            let min_bytes = rlx_ir::env::var("RLX_CUDA_HOIST_MIN_BYTES")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(64 << 20);
+            crate::arena::gguf_weight_params(&graph, min_bytes)
+        } else {
+            std::collections::HashSet::new()
+        };
+        hoisted.retain(|id| !native_half.contains_key(id));
+        let mut low_exclude = shared_ids.clone();
+        low_exclude.extend(hoisted.iter().copied());
         let mut plan =
-            crate::arena::plan_f32_uniform_with_half(&graph, 16, &shared_ids, &native_half);
+            crate::arena::plan_f32_uniform_with_half(&graph, 16, &low_exclude, &native_half);
         t = mark("arena_plan", t);
         let half_widen_scratch_off = if half_widen_scratch > 0 {
             let aligned = plan.arena_size.div_ceil(16) * 16;
@@ -220,6 +231,26 @@ impl CudaExecutable {
         } else {
             0
         };
+
+        crate::arena::place_gguf_params_high(&mut plan, &graph, &hoisted, 16);
+        if let Err((id, off, end, size)) = crate::arena::u32_reach_ok(&plan, &graph, &hoisted) {
+            panic!(
+                "rlx-cuda: node {id:?} occupies bytes {off}..{end} ({size} bytes) of a {:.3} GiB arena, \
+                 past the 16 GiB a 32-bit f32 element index reaches.",
+                plan.arena_size as f64 / (1u64 << 30) as f64,
+            );
+        }
+        if !hoisted.is_empty() && rlx_ir::env::flag("RLX_CUDA_ARENA_DEBUG") {
+            let bytes: usize = hoisted
+                .iter()
+                .map(|id| plan.assignments.get(id).map_or(0, |s| s.size))
+                .sum();
+            eprintln!(
+                "[cuda-arena] {} packed weight params ({:.3} GiB) placed above the 32-bit reach",
+                hoisted.len(),
+                bytes as f64 / (1u64 << 30) as f64
+            );
+        }
 
         if rlx_ir::env::flag("RLX_CUDA_ARENA_DEBUG") {
             eprintln!(
