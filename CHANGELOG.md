@@ -25,6 +25,9 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- **rlx-libm: `exp2`, `powf` and `hypotf` no longer panic on some negative
+  inputs in debug builds.** With `rust-libm`, `f64::exp2`, `f32::powf` and
+  `f32::hypot` aborted. Release output is unchanged.
 - **CUDA (`rlx-cuda`): mark `DequantGroupedMatmulGguf` and
   `DequantGroupedMatmulMlxHost` non-capture-safe and retain uploaded GPU handle
   residency.** Prevents `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` when segmented

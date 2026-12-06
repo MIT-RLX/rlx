@@ -1126,4 +1126,10 @@ mod tests {
         assert_eq!(super::log(1.0), 0.0);
         assert!((super::log(std::f64::consts::E) - 1.0).abs() < 1e-15);
     }
+
+    #[test]
+    fn issignaling_ignores_the_sign() {
+        assert_eq!(super::hypotf(f32::INFINITY, -1.0), f32::INFINITY);
+        assert!(super::hypotf(f32::INFINITY, f32::from_bits(0xff80_0001)).is_nan()); // -sNaN
+    }
 }

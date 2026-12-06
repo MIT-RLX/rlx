@@ -253,7 +253,7 @@ pub(crate) fn exp2_impl<const FMA: bool>(x: f64) -> f64 {
                 return crate::uflow(false);
             }
         }
-        if 2 * x.to_bits() > 2 * 928.0f64.to_bits() {
+        if 2u64.wrapping_mul(x.to_bits()) > 2 * 928.0f64.to_bits() {
             abstop = 0;
         }
     }

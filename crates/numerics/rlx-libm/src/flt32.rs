@@ -212,7 +212,7 @@ fn zeroinfnan(ix: u32) -> bool {
 }
 
 fn issignaling(x: f32) -> bool {
-    2 * (x.to_bits() ^ 0x0040_0000) > 2 * 0x7fc0_0000
+    (x.to_bits() ^ 0x0040_0000).wrapping_mul(2) > 2 * 0x7fc0_0000
 }
 
 /// glibc `powf` (`e_powf.c`, x86-64 `-mfma`).
