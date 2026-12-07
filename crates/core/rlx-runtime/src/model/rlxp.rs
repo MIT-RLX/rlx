@@ -485,31 +485,15 @@ impl Opened {
             .context("adapter.base names the base package")?;
         let mut base = Self::open_merged(&beside(path, base_rel))?;
         let mut held = adapter.weights;
-        for l in spec
-            .get("lora")
-            .and_then(Value::as_array)
-            .context("adapter.lora lists the updates")?
-        {
-            let field = |k: &str| {
-                l.get(k)
-                    .and_then(Value::as_str)
-                    .with_context(|| format!("an adapter update names its `{k}`"))
-            };
-            let (tensor, a_name, b_name) = (field("tensor")?, field("a")?, field("b")?);
-            let rank = l
-                .get("rank")
-                .and_then(Value::as_u64)
-                .context("an adapter update gives its `rank`")? as usize;
-            let scale = l.get("scale").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-            let a = held.take_table(a_name)?;
-            let b = held.take_table(b_name)?;
-            if rank == 0 || a.len() % rank != 0 || b.len() % rank != 0 {
-                bail!(
-                    "adapter update of '{tensor}': A {} and B {} values at rank {rank}",
-                    a.len(),
-                    b.len()
-                );
-            }
+        for u in adapter_updates(&spec, &mut held)? {
+            let LoraUpdate {
+                tensor,
+                rank,
+                a,
+                b,
+                scale,
+            } = u;
+            let tensor = tensor.as_str();
             // A [rank, in], B [out, rank]: B·A is [out, in].
             let (inner, outer) = (a.len() / rank, b.len() / rank);
             let mut delta = vec![0f32; outer * inner];
@@ -2015,6 +1999,62 @@ pub fn save_adapter(path: &Path, name: &str, base: &str, updates: &[LoraUpdate])
     }
     let model = json!({"name": name, "task": "adapter", "adapter": {"base": base, "lora": lora}});
     save_module(path, &[g], &tensors, &model)
+}
+
+/// The adapter package at `path` read back: the base it names (relative
+/// to `path`'s directory) and its updates, as [`save_adapter`] wrote them.
+pub fn load_adapter(path: &Path) -> Result<(String, Vec<LoraUpdate>)> {
+    let mut opened = Opened::open(path)?;
+    let spec = opened
+        .meta
+        .get("adapter")
+        .cloned()
+        .with_context(|| format!("{} is not an adapter package", path.display()))?;
+    let base = spec
+        .get("base")
+        .and_then(Value::as_str)
+        .context("adapter.base names the base package")?
+        .to_string();
+    Ok((base, adapter_updates(&spec, &mut opened.weights)?))
+}
+
+/// The updates an adapter's `spec` lists, their factors taken from `held`.
+fn adapter_updates(spec: &Value, held: &mut PackageWeights) -> Result<Vec<LoraUpdate>> {
+    let mut out = Vec::new();
+    for l in spec
+        .get("lora")
+        .and_then(Value::as_array)
+        .context("adapter.lora lists the updates")?
+    {
+        let field = |k: &str| {
+            l.get(k)
+                .and_then(Value::as_str)
+                .with_context(|| format!("an adapter update names its `{k}`"))
+        };
+        let (tensor, a_name, b_name) = (field("tensor")?, field("a")?, field("b")?);
+        let rank = l
+            .get("rank")
+            .and_then(Value::as_u64)
+            .context("an adapter update gives its `rank`")? as usize;
+        let scale = l.get("scale").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        let a = held.take_table(a_name)?;
+        let b = held.take_table(b_name)?;
+        if rank == 0 || a.len() % rank != 0 || b.len() % rank != 0 {
+            bail!(
+                "adapter update of '{tensor}': A {} and B {} values at rank {rank}",
+                a.len(),
+                b.len()
+            );
+        }
+        out.push(LoraUpdate {
+            tensor: tensor.to_string(),
+            rank,
+            a,
+            b,
+            scale,
+        });
+    }
+    Ok(out)
 }
 
 /// The Hugging Face `pipeline_tag` of an rlx task, for a model card.

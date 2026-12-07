@@ -714,7 +714,11 @@ impl CudaExecutable {
                     // and need a real conversion via the unary kernel; the value
                     // is stored back as an f32 lane on the f32-uniform arena.
                     let src_dtype = graph.node(node.inputs[0]).shape.dtype();
-                    match classify_cast(src_dtype, *to) {
+                    let lower = match crate::arena::packed_param_cast(&graph, node) {
+                        Some(op) => CastLower::Kernel(op),
+                        None => classify_cast(src_dtype, *to),
+                    };
+                    match lower {
                         CastLower::Identity => {}
                         CastLower::Kernel(op) => {
                             schedule.push(Step::Unary {

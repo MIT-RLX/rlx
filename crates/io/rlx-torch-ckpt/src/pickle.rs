@@ -555,6 +555,12 @@ impl<'a> Machine<'a> {
         match (module, name) {
             ("collections", "OrderedDict") => Ok(Value::Dict(Rc::new(RefCell::new(Vec::new())))),
             (_, "_rebuild_tensor_v2") | (_, "_rebuild_tensor") => self.rebuild_tensor(&argv),
+            // torch._tensor._rebuild_from_type_v2(func, new_type, args, state):
+            // the tensor `func(*args)`; the subclass and its state are dropped.
+            (_, "_rebuild_from_type_v2") => match argv.as_slice() {
+                [inner, _, inner_args, ..] => self.reduce(inner, inner_args),
+                _ => bail!("pickle: _rebuild_from_type_v2 needs (func, type, args, state)"),
+            },
             (_, "_rebuild_parameter") => {
                 // (data, requires_grad, backward_hooks) → the tensor.
                 argv.into_iter()
@@ -699,6 +705,32 @@ mod tests {
                 assert!(matches!(args.as_slice(), [Value::Int(2)]));
             }
             other => panic!("expected Object, got {other:?}"),
+        }
+    }
+
+    /// Older `torch.save` streams wrap every tensor in
+    /// `_rebuild_from_type_v2(_rebuild_tensor_v2, Tensor, args, state)`.
+    #[test]
+    fn rebuild_from_type_v2_unwraps_the_tensor() {
+        let mut p: Vec<u8> = vec![0x80, 0x02, b'c'];
+        p.extend_from_slice(b"torch._tensor\n_rebuild_from_type_v2\n(c");
+        p.extend_from_slice(b"torch._utils\n_rebuild_tensor_v2\nc");
+        p.extend_from_slice(b"torch\nTensor\n((X");
+        p.extend_from_slice(&7u32.to_le_bytes());
+        p.extend_from_slice(b"storagec");
+        p.extend_from_slice(b"torch\nFloatStorage\nX");
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(b"0X");
+        p.extend_from_slice(&3u32.to_le_bytes());
+        p.extend_from_slice(b"cpuK\x06tQK\x00K\x02K\x03\x86K\x03K\x01\x86\x89tc");
+        p.extend_from_slice(b"collections\nOrderedDict\n)RtR.");
+        match unpickle(&p).unwrap() {
+            Value::Tensor(t) => {
+                assert_eq!(t.shape, vec![2, 3]);
+                assert_eq!(t.stride, vec![3, 1]);
+                assert_eq!(t.storage_key, "0");
+            }
+            other => panic!("expected Tensor, got {other:?}"),
         }
     }
 }

@@ -23,7 +23,67 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ## [Unreleased]
 
+### Added
+
+- **`Op::DynQuantMatMul`: dynamically quantized int8 matmul** (ONNX Runtime's
+  `DynamicQuantizeLinear` → `MatMulInteger` → scale, per row so batched streams
+  stay independent). Inputs are f32 `x [.., K]`, int8 `w [N, K]`, f32 per-output
+  scales, and an optional f32 bias. Builders: `Graph::dyn_quant_matmul` and
+  `dyn_quant_matmul_with`.
+  - **rlx-cpu** computes the integer products with NEON `SDOT`, or with SME2 `SMOPA`
+    outer products for several rows on chips that have them (`apple_amx::sme_dq`).
+    `sme_dq` compiles on every Apple aarch64 build and is chosen at run time;
+    `RLX_CPU_SME_DQ=0` turns it off.
+  - **Every other backend** gets the same arithmetic in f32 primitives, as a logical
+    kernel (`rlx_fusion::LowerDynQuantMatMul`). It is exact while the integer sums
+    stay below 2²⁴.
+  - **Tests:** `dyn_quant_matmul` (the CPU kernels, the lowering, a `Scan` body and
+    every available backend against the integer contract) and
+    `sme_dq::gemm_matches_integer_dots`.
+  - **Speed:** on an M4 Pro, one thread, 10×256×768 takes 6.0 µs against 14 µs for
+    `SDOT` alone. 480×64×192 takes 21 µs against 53 µs.
+
 ### Fixed
+
+- **ROCm: executables used from several threads compute what they compute
+  alone.** Every `RocmExecutable` shares one HIP context and stream. Their host-side
+  calls (compile, `set_param*`, `run*`) could interleave, and on a Radeon 780M that
+  gave wrong numbers: a `dpdfnet` stream stepped one hop per call while another
+  thread built and ran other models came out at 25–77 dB where alone it reaches
+  122–136, and a network built during the overlap stayed wrong. A re-entrant
+  process-wide `device_lock` now serializes those calls and buffer frees. The GPU
+  already ran sessions one at a time on the shared stream, so this costs no GPU
+  overlap. Locking `run` alone was not enough; which HIP call races was not
+  isolated. Check: the `rlx-dpdfnet` parity suite run with its tests in parallel.
+- **CUDA / ROCm: an `I8` / `U8` param cast to a float reads its values.**
+  Both backends upload such params as raw bytes, but the cast aliased the slot as
+  an identity relabel, so the f32 reader got the packed bytes as f32 bits (NaN in
+  the `Op::DynQuantMatMul` lowering). The shared `unary` kernel gains selectors
+  107 / 108 that unpack i8 / u8 bytes, used for a float cast of an I8 / U8 `Param`
+  (`packed_param_cast` in each backend's `arena.rs`). Checked by
+  `dyn_quant_matmul::every_available_backend_matches` on an RTX GPU and a
+  Radeon 780M.
+- **A `Scan` that a backend runs on the host reads int8 body inputs as their
+  values.** `run_scan_packed_f32` writes every input to the body's arena as f32.
+  MLX uses it for long scans. A body input the CPU keeps as bytes (I8 / U8) was
+  therefore read as f32 bits; it is now written as bytes. Test
+  `scan::tests::packed_scan_writes_int8_inputs_as_bytes`.
+- **Ops a backend gets by decomposition now run inside `Op::Scan` / `While` / `If`
+  bodies.** The backend rewrite (`rewrite_for_backend_with_config`) only looked at
+  the outer graph, so a body's `Op::Clamp`, strided `Op::Slice` and other ops the
+  CPU lowers rather than implements reached its thunks unlowered and read zeros. It
+  now rewrites every control-flow body first (`rlx-compile`; test
+  `cpu_control_flow::scan_body_lowers_decomposed_ops`).
+- **Two `Op::Param` nodes with one name are one tensor.** Each got its own arena
+  slot and `set_param` filled one; the rest stayed zero. The rewrite now merges
+  same-name, same-shape params (`merge_duplicate_params`; test
+  `duplicate_param_names`).
+- **wgpu: an `I8` / `U8` param cast to a float reads its values.** The arena keeps
+  such params as raw bytes for the quantized kernels; `cast.wgsl` read them as
+  f32s. Casts from them now unpack the bytes (test `wgpu_int8_param_cast`).
+- **rlx-pkg: held `i8` and `bf16` tensors keep their dtype.**
+  `dtype_for_weight_scheme` returned `U8` for `i8` (MLX then refused the bind
+  against an `I8` param) and `F16` for `bf16`.
 
 - **rlx-libm: `exp2`, `powf` and `hypotf` no longer panic on some negative
   inputs in debug builds.** With `rust-libm`, `f64::exp2`, `f32::powf` and

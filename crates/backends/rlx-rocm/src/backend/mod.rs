@@ -199,12 +199,14 @@ impl RocmExecutable {
     /// Install a per-MoE-layer GPU residency table (hot experts). Enables the
     /// hot-on-GPU / cold-on-CPU split in the plain `GroupedMatmul` step.
     pub fn set_moe_resident_experts_per_layer(&mut self, masks: &[&[bool]]) {
+        let _device = crate::device::device_lock();
         self.moe_resident_merged = None;
         self.moe_resident_layers = Some(masks.iter().map(|m| std::sync::Arc::from(*m)).collect());
     }
 
     /// Install a merged (union) residency mask applied to every MoE layer.
     pub fn set_moe_resident_experts(&mut self, mask: &[bool]) {
+        let _device = crate::device::device_lock();
         self.moe_resident_layers = None;
         self.moe_resident_merged = Some(std::sync::Arc::from(mask));
     }
@@ -321,6 +323,7 @@ impl RocmExecutable {
     }
 
     pub fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
+        let _device = crate::device::device_lock();
         if !self.input_offsets.contains_key(name) {
             return false;
         }
@@ -342,6 +345,7 @@ impl RocmExecutable {
     /// `stage_gpu_handle_inputs` won't re-upload a stale host mirror over it. This
     /// is the ROCm twin of rlx-cuda's `feed_kv_row`.
     pub fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) {
+        let _device = crate::device::device_lock();
         if row_elems == 0 {
             return;
         }
@@ -401,6 +405,7 @@ impl RocmExecutable {
         row: usize,
         row_inner: usize,
     ) -> Option<Vec<f32>> {
+        let _device = crate::device::device_lock();
         if row_inner == 0 || out_idx >= self.graph.outputs.len() {
             return None;
         }
@@ -431,6 +436,7 @@ impl RocmExecutable {
     }
 
     pub fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
+        let _device = crate::device::device_lock();
         // `feed_kv_row` wrote a resident handle in the arena only: its host
         // mirror is empty.
         if self.gpu_handle_resident.contains(name)
@@ -450,6 +456,7 @@ impl RocmExecutable {
 
     /// Clone into an independent executable (recompiles from the stored graph).
     pub fn clone_for_cache(&self) -> Self {
+        let _device = crate::device::device_lock();
         let mut exe = Self::compile_with_rng(
             self.graph.clone(),
             CompileMode::Jit,

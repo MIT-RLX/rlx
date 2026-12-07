@@ -99,3 +99,49 @@ fn cpu_runs_op_while_via_lower_control_flow() {
         outs[0]
     );
 }
+
+/// Ops the CPU gets only by decomposition (`Clamp`, a strided `Slice`) inside a scan body
+/// run as they do outside one. They used to reach the body's thunks unlowered and read zeros.
+#[test]
+fn scan_body_lowers_decomposed_ops() {
+    use rlx_ir::infer::GraphExt;
+    use rlx_ir::{DType, Graph, Op, Shape};
+    let f = |d: &[usize]| Shape::new(d, DType::F32);
+    let mut body = Graph::new("body");
+    let carry = body.input("carry", f(&[4]));
+    let x = body.input("x", f(&[4]));
+    let c = body.clamp_(x, -1.0, 2.0);
+    let s = body.slice_(x, 0, 0, 2, 2);
+    let s = body.concat_(vec![s, s], 0);
+    let y = body.add(c, s);
+    let y = body.add(y, carry);
+    body.set_outputs(vec![y]);
+    let mut g = Graph::new("outer");
+    let init = g.input("init", f(&[4]));
+    let xs = g.input("xs", f(&[2, 4]));
+    let t = g.add_node(
+        Op::Scan {
+            body: Box::new(body),
+            length: 2,
+            save_trajectory: true,
+            num_bcast: 0,
+            num_xs: 1,
+            num_checkpoints: 0,
+        },
+        vec![init, xs],
+        f(&[2, 4]),
+    );
+    g.set_outputs(vec![t]);
+    let mut c = rlx_runtime::Session::new(rlx_runtime::Device::Cpu).compile(g);
+    let xs = [0.4f32, -2.6, 3.5, 1.5, 9.0, 2.5, -0.5, -7.0];
+    let got = c.run(&[("init", &[0.0; 4]), ("xs", &xs)]).remove(0);
+    let mut carry = [0f32; 4];
+    let mut want = Vec::new();
+    for row in xs.chunks(4) {
+        for i in 0..4 {
+            carry[i] += row[i].clamp(-1.0, 2.0) + row[2 * (i % 2)];
+        }
+        want.extend(carry);
+    }
+    assert_eq!(got, want);
+}

@@ -12,6 +12,11 @@
 //                            Matches rlx-cpu (`x as iN`, which saturates).
 //                            The int-valued result is stored back as f32.
 //   mode 2 = → Bool        — store `1.0` when `value != 0`, else `0.0`.
+//   mode 3 = packed i8 → f32 — the input is an I8 param stored as raw bytes (the
+//                            arena keeps int8 params packed for the quantized
+//                            kernels): byte `i` of the words at `in_off`,
+//                            sign-extended.
+//   mode 4 = packed u8 → f32 — the same, zero-extended.
 //
 // lo_bits / hi_bits carry the f32 clamp bounds for mode 1 (bit-reinterpreted
 // so the host can pass exact endpoints such as i32::MIN).
@@ -34,6 +39,16 @@ struct Params {
 fn cast_main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ngs: vec3<u32>) {
     let i = gid.x + gid.y * ngs.x * 64u;
     if (i >= params.n) { return; }
+    if (params.mode >= 3u) {
+        let word = bitcast<u32>(arena[params.in_off + i / 4u]);
+        let b = (word >> ((i % 4u) * 8u)) & 0xffu;
+        var v: f32 = f32(b);
+        if (params.mode == 3u) {
+            v = f32(bitcast<i32>(b << 24u) >> 24u);
+        }
+        arena[params.out_off + i] = v;
+        return;
+    }
     let x = arena[params.in_off + i];
     var y: f32 = x;
     if (params.mode == 1u) {

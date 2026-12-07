@@ -9,6 +9,8 @@
 //! The flag is read from the process environment, so everything runs in one
 //! test function.
 
+mod common;
+
 use rlx_ir::{DType, Graph, Op, Shape, op::Activation, op::BinaryOp};
 use rlx_runtime::{Device, Session};
 
@@ -83,13 +85,18 @@ fn assert_close(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn merged_region_matches_unfused_ops() {
+    let _gpu = common::serialize_gpu();
     let want = run(Device::Cpu);
     rlx_ir::env::set("RLX_KEEP_ELEMENTWISE_REGIONS", "1");
     let cpu = run(Device::Cpu);
+    // Metal only where a device is present (`skip_unless` fails instead under
+    // `RLX_REQUIRE_DEVICE`); the CPU comparison runs regardless.
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    let metal = run(Device::Metal);
+    let metal = (!common::skip_unless(Device::Metal)).then(|| run(Device::Metal));
     rlx_ir::env::remove("RLX_KEEP_ELEMENTWISE_REGIONS");
     assert_close(&cpu, &want, "cpu, regions kept");
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    assert_close(&metal, &want, "metal, regions kept");
+    if let Some(metal) = metal {
+        assert_close(&metal, &want, "metal, regions kept");
+    }
 }

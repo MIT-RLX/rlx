@@ -44,7 +44,7 @@ use rlx_fusion::lower_vae_ops::{LowerBatchNormInference, LowerGroupNorm, LowerRe
 use rlx_fusion::pass::Pass;
 use rlx_fusion::unfuse::unfuse_fused_for_autodiff;
 use rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPolicy};
-use rlx_ir::{Graph, LowerContext, Node, NodeId, Op, OpKind, lookup_op};
+use rlx_ir::{Graph, LowerContext, Node, NodeId, Op, OpKind, Shape, lookup_op};
 
 use crate::legalize::legalize_for_backend;
 
@@ -221,6 +221,8 @@ pub fn rewrite_for_backend_with_config(
     supported: &[OpKind],
     config: KernelDispatchConfig,
 ) -> Graph {
+    graph = merge_duplicate_params(graph);
+    graph = rewrite_bodies(graph, supported, &config);
     graph = lower_logical_kernels(graph, supported, config);
 
     // Lower f32 SPD spectral ops (ReEig/LogEig) to the graph-primitive Jacobi
@@ -518,6 +520,105 @@ pub fn legalize_or_rewrite_for_backend_with_config(
     legalize_for_backend(&graph, supported).map(|()| graph)
 }
 
+/// One `Op::Param` node per name: later nodes with the name (and the same shape) are
+/// replaced by the first.
+///
+/// A param is bound by name (`set_param`), but each node got its own arena slot, so a
+/// graph that declared the same weight twice — a builder reading it in several places —
+/// had one slot filled and the others left zero, silently. Same-name params whose shapes
+/// differ are left alone.
+pub fn merge_duplicate_params(graph: Graph) -> Graph {
+    let mut first: HashMap<&str, (NodeId, &Shape)> = HashMap::new();
+    let mut dup: HashMap<NodeId, NodeId> = HashMap::new();
+    for n in graph.nodes() {
+        if let Op::Param { name } = &n.op {
+            match first.get(name.as_str()) {
+                Some(&(id, shape)) if *shape == n.shape => {
+                    dup.insert(n.id, id);
+                }
+                Some(_) => {}
+                None => {
+                    first.insert(name, (n.id, &n.shape));
+                }
+            }
+        }
+    }
+    if dup.is_empty() {
+        return graph;
+    }
+    let mut out = Graph::new(&graph.name);
+    let mut map: HashMap<NodeId, NodeId> = HashMap::new();
+    for n in graph.nodes() {
+        if let Some(keep) = dup.get(&n.id) {
+            map.insert(n.id, map[keep]);
+            continue;
+        }
+        let inputs: Vec<NodeId> = n.inputs.iter().map(|i| map[i]).collect();
+        let id = out.add_node(n.op.clone(), inputs, n.shape.clone());
+        let m = out.node_mut(id);
+        m.name = n.name.clone();
+        m.origin = n.origin.clone();
+        map.insert(n.id, id);
+    }
+    let outputs: Vec<NodeId> = graph.outputs.iter().map(|o| map[o]).collect();
+    out.set_outputs(outputs);
+    out
+}
+
+/// Apply [`rewrite_for_backend_with_config`] inside every control-flow body the backend
+/// runs (`Scan`, `While`, `If`, and the scan backward ops), recursively.
+///
+/// The passes only look at the outer graph's op kinds, so an op a backend has no kernel
+/// for and gets by decomposition (`Clamp` → max/min, a strided `Slice` → narrow/gather, …)
+/// used to reach the backend unlowered inside a body — on CPU, where a scan body is
+/// compiled straight to thunks, it ran as nothing and read zeros.
+fn rewrite_bodies(mut graph: Graph, supported: &[OpKind], config: &KernelDispatchConfig) -> Graph {
+    // Recursive through `rewrite_for_backend_with_config`, which calls this first.
+    let rw = |g: &mut Box<Graph>| {
+        let inner = std::mem::replace(g.as_mut(), Graph::new(""));
+        **g = rewrite_for_backend_with_config(inner, supported, *config);
+    };
+    for node in graph.nodes_mut() {
+        match &mut node.op {
+            Op::Scan { body, .. } => rw(body),
+            Op::While { cond, body, .. } => {
+                rw(cond);
+                rw(body);
+            }
+            Op::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                rw(then_branch);
+                rw(else_branch);
+            }
+            Op::ScanBackward {
+                body_vjp,
+                forward_body,
+                ..
+            } => {
+                rw(body_vjp);
+                if let Some(f) = forward_body {
+                    rw(f);
+                }
+            }
+            Op::ScanBackwardXs {
+                body_vjp,
+                forward_body,
+                ..
+            } => {
+                rw(body_vjp);
+                if let Some(f) = forward_body {
+                    rw(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    graph
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +684,60 @@ mod tests {
                 .any(|n| matches!(n.op, Op::Binary(BinaryOp::Add))),
             "expected the decomposed Add primitive"
         );
+    }
+
+    #[test]
+    fn rewrite_lowers_ops_inside_scan_bodies() {
+        let f = DType::F32;
+        let mut body = Graph::new("body");
+        let carry = body.input("carry", Shape::new(&[4], f));
+        let x = body.input("x", Shape::new(&[4], f));
+        let y = body.clamp_(x, -1.0, 2.0);
+        let y = body.add(carry, y);
+        body.set_outputs(vec![y]);
+        let mut g = Graph::new("outer");
+        let init = g.param("init", Shape::new(&[4], f));
+        let xs = g.input("xs", Shape::new(&[3, 4], f));
+        let s = g.add_node(
+            Op::Scan {
+                body: Box::new(body),
+                length: 3,
+                save_trajectory: false,
+                num_bcast: 0,
+                num_xs: 1,
+                num_checkpoints: 0,
+            },
+            vec![init, xs],
+            Shape::new(&[4], f),
+        );
+        g.set_outputs(vec![s]);
+        let supported = &[
+            OpKind::Input,
+            OpKind::Param,
+            OpKind::Constant,
+            OpKind::Binary,
+            OpKind::Scan,
+        ];
+        let out = legalize_or_rewrite_for_backend(g, supported).expect("legal");
+        let Op::Scan { body, .. } = &out.node(out.outputs[0]).op else {
+            panic!("scan gone")
+        };
+        assert!(
+            !body
+                .nodes()
+                .iter()
+                .any(|n| matches!(n.op, Op::Clamp { .. })),
+            "the body's Clamp must be lowered"
+        );
+        let inputs: Vec<String> = body
+            .nodes()
+            .iter()
+            .filter_map(|n| match &n.op {
+                Op::Input { name } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inputs, ["carry", "x"], "body inputs keep their order");
     }
 
     #[test]

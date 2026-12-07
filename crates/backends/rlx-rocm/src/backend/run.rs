@@ -28,6 +28,7 @@ use super::*;
 impl RocmExecutable {
     /// Fast path: positional inputs, D2H into `Self::host_arena`, no per-output `Vec`.
     pub fn run_slots(&mut self, inputs: &[&[f32]]) -> &[(usize, usize)] {
+        let _device = crate::device::device_lock();
         self.upload_slot_inputs(inputs);
         let _ = self.run_inner(&[]);
         self.pack_host_arena();
@@ -56,6 +57,7 @@ impl RocmExecutable {
         inputs: &[(&str, &[f32])],
         read_indices: Option<&[usize]>,
     ) -> Vec<Vec<f32>> {
+        let _device = crate::device::device_lock();
         self.pending_read_indices = read_indices.map(|s| s.to_vec());
         let outs = self.run_inner(inputs);
         self.pending_read_indices = None;

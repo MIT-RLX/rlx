@@ -393,20 +393,39 @@ pub fn run_scan_packed_f32(
     assert_eq!(bcasts.len(), num_bcast);
     assert_eq!(xs.len(), num_xs);
     let plan = compile_scan_body(body, num_bcast, num_xs);
+    // Values arrive as f32; a body input the CPU arena keeps as bytes (I8 / U8:
+    // the integer matmul weights) is written as bytes, as `set_param_typed`
+    // would, or its kernel reads the f32 bits.
+    let input_dtypes: Vec<rlx_ir::DType> = body
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.op, Op::Input { .. }))
+        .map(|n| n.shape.dtype())
+        .collect();
+    let encode = |arena: &mut Vec<u8>, v: &[f32], input: usize| -> usize {
+        match input_dtypes.get(input) {
+            Some(rlx_ir::DType::I8) => arena.extend(v.iter().map(|&f| f as i8 as u8)),
+            Some(rlx_ir::DType::U8) => arena.extend(v.iter().map(|&f| f as u8)),
+            _ => {
+                arena.extend(v.iter().flat_map(|f| f.to_le_bytes()));
+                return v.len() * 4;
+            }
+        }
+        v.len()
+    };
     let mut arena: Vec<u8> = Vec::new();
     let init_off = arena.len();
     arena.extend(init.iter().flat_map(|f| f.to_le_bytes()));
     let mut bcast_outer: Vec<(usize, usize)> = Vec::with_capacity(num_bcast);
-    for v in bcasts {
+    for (i, v) in bcasts.iter().enumerate() {
         let off = arena.len();
-        arena.extend(v.iter().flat_map(|f| f.to_le_bytes()));
-        bcast_outer.push((off, v.len() * 4));
+        let bytes = encode(&mut arena, v, 1 + i);
+        bcast_outer.push((off, bytes));
     }
     let mut xs_outer: Vec<(usize, usize)> = Vec::with_capacity(num_xs);
-    for v in xs {
-        let total = v.len() * 4;
+    for (i, v) in xs.iter().enumerate() {
         let off = arena.len();
-        arena.extend(v.iter().flat_map(|f| f.to_le_bytes()));
+        let total = encode(&mut arena, v, 1 + num_bcast + i);
         xs_outer.push((off, total / length as usize));
     }
     let final_off = arena.len();
@@ -511,6 +530,46 @@ macro_rules! rlx_maybe_unroll_scans {
 #[cfg(test)]
 mod tests {
     use super::eval_single_op_f32;
+
+    /// An int8 body input given as f32 values (a GPU backend's host scan) is
+    /// stored as bytes, so the body's int8 kernel reads its values.
+    #[test]
+    fn packed_scan_writes_int8_inputs_as_bytes() {
+        use rlx_ir::infer::GraphExt;
+        let f = |d: &[usize]| Shape::new(d, DType::F32);
+        let mut body = rlx_ir::Graph::new("step");
+        let h = body.input("h", f(&[2]));
+        let w = body.input("w", Shape::new(&[2, 16], DType::I8));
+        let s = body.input("s", f(&[2]));
+        let x = body.input("x", f(&[16]));
+        let x = body.reshape_(x, vec![1, 16]);
+        let y = body.dyn_quant_matmul(x, w, s);
+        let y = body.reshape_(y, vec![2]);
+        let y = body.add(y, h);
+        body.set_outputs(vec![y]);
+        let w: Vec<f32> = (0..32).map(|i| (i as f32 * 7.0) % 255.0 - 127.0).collect();
+        let x: Vec<f32> = (0..32).map(|i| (i as f32 * 0.7).sin()).collect();
+        let got = super::run_scan_packed_f32(
+            &body,
+            2,
+            false,
+            2,
+            1,
+            &[0.0, 0.0],
+            &[w.clone(), vec![0.5, 0.25]],
+            std::slice::from_ref(&x),
+            2,
+        );
+        let wq: Vec<i8> = w.iter().map(|&v| v as i8).collect();
+        let mut want = [0f32; 2];
+        for step in x.chunks(16) {
+            let mut out = [0f32; 2];
+            crate::thunk::dyn_quant_matmul(step, &wq, &[0.5, 0.25], None, &mut out, 1, 16, 2);
+            want[0] += out[0];
+            want[1] += out[1];
+        }
+        assert_eq!(got, want);
+    }
     use rlx_ir::op::BinaryOp;
     use rlx_ir::{DType, Op, Shape};
 

@@ -412,6 +412,17 @@ fn infer_output_shape_inner(
             shape::matmul_shape(in_shape(0), in_shape(1)).sink(rejected)
         }
 
+        // x [.., k] · w[n, k]ᵀ → [.., n], f32.
+        Op::DynQuantMatMul { .. } => {
+            let (x, w) = (in_shape(0), in_shape(1));
+            if x.rank() < 1 || w.rank() != 2 {
+                return None;
+            }
+            let mut dims = x.dims().to_vec();
+            *dims.last_mut().unwrap() = w.dim(0);
+            Some(Shape::from_dims(&dims, crate::DType::F32))
+        }
+
         // x [m, k] · Wᵀ → [m, n]; `n` is the row count of the `indices`
         // tensor ([n, k/entry_dim]). The weight is synthesized in-loop,
         // so its shape is derived from the operands, not a stored [k,n].

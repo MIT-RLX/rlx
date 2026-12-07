@@ -76,6 +76,7 @@ impl RocmExecutable {
         // launches into a single graph launch: the big win for launch-overhead-bound
         // (memory-bound) inference. Capture-unsafe schedules fall back automatically.
         let exec_mode = resolve_rocm_exec_mode(exec_mode);
+        let _device = crate::device::device_lock();
         let ctx = rocm_context().expect("rlx-rocm: no HIP runtime available");
 
         if compile_mode == CompileMode::Aot {
@@ -353,7 +354,11 @@ impl RocmExecutable {
                     // conversion via the unary kernel (value stored as an f32
                     // lane on the f32-uniform arena).
                     let src_dtype = graph.node(node.inputs[0]).shape.dtype();
-                    match classify_cast(src_dtype, *to) {
+                    let lower = match crate::arena::packed_param_cast(&graph, node) {
+                        Some(op) => CastLower::Kernel(op),
+                        None => classify_cast(src_dtype, *to),
+                    };
+                    match lower {
                         CastLower::Identity => {}
                         CastLower::Kernel(op) => {
                             schedule.push(Step::Unary {

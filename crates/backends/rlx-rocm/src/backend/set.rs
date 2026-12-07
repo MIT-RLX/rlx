@@ -46,6 +46,7 @@ impl RocmExecutable {
     }
 
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
+        let _device = crate::device::device_lock();
         self.invalidate_static_weight_packs();
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
@@ -60,6 +61,7 @@ impl RocmExecutable {
     }
 
     pub fn set_param_bytes(&mut self, name: &str, data: &[u8]) {
+        let _device = crate::device::device_lock();
         self.invalidate_static_weight_packs();
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
@@ -83,6 +85,7 @@ impl RocmExecutable {
     }
 
     pub fn set_param_half(&mut self, name: &str, dtype: HalfDtype, bits: &[u16]) {
+        let _device = crate::device::device_lock();
         self.invalidate_static_weight_packs();
         let id = match self.param_offsets.get(name) {
             Some(&id) if self.arena.has(id) => id,

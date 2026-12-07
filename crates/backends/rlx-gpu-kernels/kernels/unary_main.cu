@@ -16,8 +16,11 @@
 // in the CUDA/ROCm backends and unary.comp / unary.cl:
 //   100=f32->i8  101=f32->i16 102=f32->i32 103=f32->i64
 //   104=f32->u8  105=f32->u32 106=(x!=0)->bool
+//   107=packed i8 bytes->f32  108=packed u8 bytes->f32
 // float->int truncates toward zero and saturates to the dst range (matches
-// Rust `as`, i.e. rlx-cpu); NaN maps to 0.
+// Rust `as`, i.e. rlx-cpu); NaN maps to 0. 107/108 read an I8 / U8 param, which
+// the backends upload as raw bytes (one per element) at its slot's start, so
+// `in_off` (f32 lanes) is a byte offset of `in_off * 4`.
 
 extern "C" __global__ void unary(
     float* arena,
@@ -28,6 +31,11 @@ extern "C" __global__ void unary(
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (op == 107u || op == 108u) {
+        const unsigned char b = ((const unsigned char*)arena)[(size_t)in_off * 4u + i];
+        arena[out_off + i] = op == 107u ? (float)(signed char)b : (float)b;
+        return;
+    }
     float x = arena[in_off + i];
     float y;
     if (op < 100u) {

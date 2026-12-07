@@ -1597,6 +1597,8 @@ pub fn build_hir_from_parts(
             if node_inputs_ready(node, &ctx, &init_names) {
                 lower_node(&mut m, &mut ctx, node, &init_names)
                     .with_context(|| format!("lowering node {}", node.name))?;
+                    }
+                }
             } else {
                 next.push(*node);
             }

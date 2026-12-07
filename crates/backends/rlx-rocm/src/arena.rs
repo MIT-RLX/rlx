@@ -45,6 +45,27 @@ pub(crate) const CAST_F32_TO_I64: u32 = 103;
 pub(crate) const CAST_F32_TO_U8: u32 = 104;
 pub(crate) const CAST_F32_TO_U32: u32 = 105;
 pub(crate) const CAST_TO_BOOL: u32 = 106;
+/// Unpack an I8 / U8 param, held as raw bytes (`set_param_bytes`), to f32.
+pub(crate) const CAST_I8_BYTES_TO_F32: u32 = 107;
+pub(crate) const CAST_U8_BYTES_TO_F32: u32 = 108;
+
+/// The unpack selector for a float cast of an I8 / U8 `Param`. Those params are
+/// uploaded as raw bytes, one per element, so [`classify_cast`]'s identity
+/// relabel would make the consumer read the packed bytes as f32 bits.
+pub(crate) fn packed_param_cast(graph: &Graph, node: &rlx_ir::Node) -> Option<u32> {
+    let Op::Cast { to } = &node.op else {
+        return None;
+    };
+    let src = graph.node(node.inputs[0]);
+    if !matches!(src.op, Op::Param { .. }) || !to.is_float() {
+        return None;
+    }
+    match src.shape.dtype() {
+        DType::I8 => Some(CAST_I8_BYTES_TO_F32),
+        DType::U8 => Some(CAST_U8_BYTES_TO_F32),
+        _ => None,
+    }
+}
 
 /// Number of f32 lanes a node occupies in the f32-uniform arena's host-readback
 /// view. Complex is simulated on f32 lanes (C64 = 2 lanes/elem, C128 = 4); every
@@ -127,10 +148,13 @@ pub(crate) fn classify_cast(src: DType, dst: DType) -> CastLower {
 /// →Bool) or must be rejected — i.e. not an identity relabel.
 pub(crate) fn cast_is_kernel(graph: &Graph, node: &rlx_ir::Node) -> bool {
     match &node.op {
-        Op::Cast { to } => !matches!(
-            classify_cast(graph.node(node.inputs[0]).shape.dtype(), *to),
-            CastLower::Identity
-        ),
+        Op::Cast { to } => {
+            packed_param_cast(graph, node).is_some()
+                || !matches!(
+                    classify_cast(graph.node(node.inputs[0]).shape.dtype(), *to),
+                    CastLower::Identity
+                )
+        }
         _ => false,
     }
 }

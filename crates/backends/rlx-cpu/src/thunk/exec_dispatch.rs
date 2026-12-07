@@ -4439,6 +4439,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             Thunk::ReluBackward { .. } => exec_relu_backward(thunk, base),
             Thunk::ReluBackwardF64 { .. } => exec_relu_backward_f64(thunk, base),
             Thunk::QMatMul { .. } => exec_q_mat_mul(thunk, base),
+            Thunk::DynQuantMatMul { .. } => exec_dyn_quant_mat_mul(thunk, base),
             Thunk::QConv2d {
                 x,
                 w,

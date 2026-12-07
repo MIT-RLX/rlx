@@ -72,6 +72,55 @@ static BLAS: OnceLock<Option<Arc<Mutex<HipblasContext>>>> = OnceLock::new();
 static BLAS_LT: OnceLock<Option<Arc<HipblasLtContext>>> = OnceLock::new();
 static DNN: OnceLock<Option<Arc<MiopenContext>>> = OnceLock::new();
 
+/// Serializes device work across executables in a process.
+///
+/// Every `RocmExecutable` shares one context and one stream (`CTX`), so the GPU
+/// already runs sessions one after another; what this adds is that their
+/// *host-side* calls into HIP — compile (allocations, module loads, constant
+/// and weight uploads), `set_param*` and `run*` (uploads, launches, readback) —
+/// do not interleave either. Without it, two threads each driving their own
+/// executable got wrong numbers on a Radeon 780M: a `dpdfnet` stream stepped one
+/// hop per call while another thread built and ran other models came out at
+/// 25–77 dB where alone it is 122–136, and a network built during the overlap
+/// stayed wrong after the other thread stopped. Locking `run` alone did not
+/// help; locking compile, uploads and runs together did (every run passed).
+///
+/// Re-entrant on one thread: compile and run call into upload helpers that
+/// take it again.
+static DEVICE: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static DEVICE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEVICE_HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Holds [`device_lock`] until dropped.
+pub struct DeviceGuard(());
+
+/// Take the process-wide device lock (see `DEVICE`) for the caller's scope.
+pub fn device_lock() -> DeviceGuard {
+    DEVICE_DEPTH.with(|depth| {
+        if depth.get() == 0 {
+            let held = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            DEVICE_HELD.with(|h| *h.borrow_mut() = Some(held));
+        }
+        depth.set(depth.get() + 1);
+    });
+    DeviceGuard(())
+}
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        DEVICE_DEPTH.with(|depth| {
+            depth.set(depth.get() - 1);
+            if depth.get() == 0 {
+                DEVICE_HELD.with(|h| *h.borrow_mut() = None);
+            }
+        });
+    }
+}
+
 /// Initialise the HIP runtime + create a context on device 0 + create
 /// a default stream. Returns `None` cleanly on hosts without HIP
 /// (libloading fails to find `libamdhip64`) or when device 0 isn't

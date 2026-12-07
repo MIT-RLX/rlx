@@ -925,7 +925,8 @@ pub struct BatchElementwiseRegionParams {
 
 /// Layout for a numeric `Op::Cast` (`cast.wgsl`). 32 bytes. `mode`:
 /// 0 identity, 1 float→int (trunc + saturate to `[lo_bits, hi_bits]`, NaN→0),
-/// 2 →Bool (`value != 0`). `lo_bits`/`hi_bits` are f32-as-u32 clamp bounds.
+/// 2 →Bool (`value != 0`), 3 / 4 packed i8 / u8 param bytes → f32 (sign- / zero-extended).
+/// `lo_bits`/`hi_bits` are f32-as-u32 clamp bounds.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct CastParams {

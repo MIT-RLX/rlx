@@ -101,6 +101,7 @@ pub const SUPPORTED_OPS: &[rlx_ir::OpKind] = {
         Dequantize,
         QMatMul,
         QConv2d,
+        DynQuantMatMul,
         SelectiveScan,
         GatedDeltaNet,
         GatedDeltaNetBackward,

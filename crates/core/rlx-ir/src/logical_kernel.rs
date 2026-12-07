@@ -70,6 +70,10 @@ pub fn registered_logical_kernels() -> &'static [LogicalKernelEntry] {
             kind: OpKind::GaussianSplatRenderBackward,
             name: "gaussian_splat_render_backward",
         },
+        LogicalKernelEntry {
+            kind: OpKind::DynQuantMatMul,
+            name: "dyn_quant_matmul",
+        },
     ]
 }
 

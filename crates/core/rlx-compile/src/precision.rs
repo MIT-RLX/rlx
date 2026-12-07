@@ -111,6 +111,7 @@ fn op_kind(op: &Op) -> OpKind {
         | Op::ScaledMatMul { .. }
         | Op::QMatMul { .. }
         | Op::QConv2d { .. }
+        | Op::DynQuantMatMul { .. }
         | Op::Conv2dBackwardInput { .. }
         | Op::Conv2dBackwardWeight { .. }
         | Op::AttentionBackward { .. } => OpKind::Compute,

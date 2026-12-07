@@ -2330,6 +2330,19 @@ pub enum Thunk {
         mult: f32,
     },
 
+    /// `Op::DynQuantMatMul`: f32 `x [m, k]`, i8 `w [n, k]`, f32 `ws [n]` (and
+    /// f32 `bias [n]` when `bias` is `Some`) → f32 `out [m, n]`.
+    DynQuantMatMul {
+        x: usize,
+        w: usize,
+        ws: usize,
+        bias: Option<usize>,
+        out: usize,
+        m: u32,
+        k: u32,
+        n: u32,
+    },
+
     /// Real INT8 conv2d, NCHW layout. Same loop shape as `Thunk::Conv2D`
     /// but with i8 reads, i32 accumulation, and per-output requantize
     /// to i8. Bias is i32 in the accumulator scale.

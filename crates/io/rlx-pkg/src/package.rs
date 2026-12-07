@@ -678,11 +678,16 @@ pub fn dtype_for_weight_scheme(scheme: &str) -> rlx_ir::DType {
     if scheme == "f32" || scheme.starts_with("f32") {
         return DType::F32;
     }
-    if scheme == "f16" || scheme == "bf16" {
-        return DType::F16;
+    // A held tensor's scheme is its dtype's name. `bf16` used to come back as `F16` (its
+    // bytes then widened as half floats) and `i8` as `U8` (refused by MLX against an `I8`
+    // param, read unsigned by anything that converts).
+    match scheme {
+        "f16" => return DType::F16,
+        "bf16" => return DType::BF16,
+        "i8" => return DType::I8,
+        _ => {}
     }
-    if scheme == "u8" || scheme.starts_with("mlx_") || scheme.starts_with("gguf_") || scheme == "i8"
-    {
+    if scheme == "u8" || scheme.starts_with("mlx_") || scheme.starts_with("gguf_") {
         return DType::U8;
     }
     DType::F32
@@ -785,5 +790,22 @@ fn decode_graph(encoding: &str, bytes: &[u8]) -> Result<rlx_ir::rlxmodel::Module
             Ok(rlx_ir::rlxmodel::Module::new(vec![g]))
         }
         other => bail!("unsupported graph encoding {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod scheme_dtype_tests {
+    use super::dtype_for_weight_scheme;
+    use rlx_ir::DType;
+
+    #[test]
+    fn held_tensor_schemes_keep_their_dtype() {
+        assert_eq!(dtype_for_weight_scheme("f32"), DType::F32);
+        assert_eq!(dtype_for_weight_scheme("f16"), DType::F16);
+        assert_eq!(dtype_for_weight_scheme("bf16"), DType::BF16);
+        assert_eq!(dtype_for_weight_scheme("i8"), DType::I8);
+        assert_eq!(dtype_for_weight_scheme("u8"), DType::U8);
+        assert_eq!(dtype_for_weight_scheme("gguf_q4_k"), DType::U8);
+        assert_eq!(dtype_for_weight_scheme("mlx_affine"), DType::U8);
     }
 }

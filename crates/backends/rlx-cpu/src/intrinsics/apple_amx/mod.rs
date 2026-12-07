@@ -30,3 +30,8 @@ pub mod dense;
 
 #[cfg(rlx_cpu_amx_sme)]
 pub mod sme;
+
+/// SME2 int8 GEMM for `Op::DynQuantMatMul` — compiled on every Apple aarch64
+/// build (no vendor int8 matmul exists to prefer), dispatched at run time.
+#[cfg(target_arch = "aarch64")]
+pub mod sme_dq;

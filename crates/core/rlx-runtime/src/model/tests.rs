@@ -2782,6 +2782,13 @@ fn an_adapter_package_merges_its_updates_into_its_base() {
     rlxp::save_adapter(&adapter, "held-lora", "held.rlxp", &[update("w")]).unwrap();
     assert_eq!(run(&base), vec![1.0, 1.0]);
     assert_eq!(run(&adapter), vec![3.0, 1.0]);
+    // Read back as written.
+    let (named, read) = rlxp::load_adapter(&adapter).unwrap();
+    assert_eq!(named, "held.rlxp");
+    let [u] = &read[..] else { panic!("one update") };
+    assert_eq!((u.tensor.as_str(), u.rank, u.scale), ("w", 1, 2.0));
+    assert_eq!((u.a.clone(), u.b.clone()), (vec![1.0, 0.0], vec![0.0, 1.0]));
+    assert!(rlxp::load_adapter(&base).is_err());
     // Two adapters on one base add up.
     let twice = dir.join("twice.rlxp");
     rlxp::save_adapter(&twice, "twice", "held-lora.rlxp", &[update("w")]).unwrap();

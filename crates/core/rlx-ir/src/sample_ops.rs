@@ -453,6 +453,7 @@ pub fn sample(kind: OpKind) -> Op {
             out_zp: 1,
             mult: 1.0,
         },
+        OpKind::DynQuantMatMul => Op::DynQuantMatMul { has_bias: false },
         OpKind::QConv2d => Op::QConv2d {
             kernel_size: Vec::new(),
             stride: Vec::new(),
@@ -839,6 +840,7 @@ pub const ALL_KINDS: &[OpKind] = &[
     OpKind::SplineActivationBackwardCoeff,
     OpKind::QMatMul,
     OpKind::QConv2d,
+    OpKind::DynQuantMatMul,
     OpKind::ScaledMatMul,
     OpKind::ScaledQuantize,
     OpKind::ScaledQuantScale,

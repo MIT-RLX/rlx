@@ -661,6 +661,8 @@ impl<T> HipBuffer<T> {
 impl<T> Drop for HipBuffer<T> {
     fn drop(&mut self) {
         if self.ptr != 0 {
+            // A free is device work like any other (see `device_lock`).
+            let _device = crate::device::device_lock();
             unsafe {
                 let _ = (self.rt.hip_mem_free)(self.ptr);
             }

@@ -511,6 +511,31 @@ impl Graph {
         )
     }
 
+    /// Dynamically quantized INT8 matmul ([`Op::DynQuantMatMul`]): `x [.., k]`
+    /// f32, `w [n, k]` i8 levels, `w_scale [n]` f32 → `[.., n]` f32.
+    pub fn dyn_quant_matmul(&mut self, x: NodeId, w: NodeId, w_scale: NodeId) -> NodeId {
+        self.dyn_quant_matmul_with(x, w, w_scale, None)
+    }
+
+    /// [`Self::dyn_quant_matmul`] with an optional f32 `bias [n]` added.
+    pub fn dyn_quant_matmul_with(
+        &mut self,
+        x: NodeId,
+        w: NodeId,
+        w_scale: NodeId,
+        bias: Option<NodeId>,
+    ) -> NodeId {
+        let mut dims = self.node(x).shape.dims().to_vec();
+        *dims
+            .last_mut()
+            .expect("dyn_quant_matmul: x must have rank ≥ 1") = self.node(w).shape.dim(0);
+        let shape = Shape::from_dims(&dims, crate::DType::F32);
+        let mut inputs = vec![x, w, w_scale];
+        inputs.extend(bias);
+        let has_bias = bias.is_some();
+        self.push(Op::DynQuantMatMul { has_bias }, inputs, shape, None)
+    }
+
     /// Real INT8-arithmetic 2-D convolution. NCHW layout matching
     /// `Op::Conv`. `mult = x_scale · w_scale / out_scale`.
     #[allow(clippy::too_many_arguments)]

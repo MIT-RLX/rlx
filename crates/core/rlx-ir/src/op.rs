@@ -460,6 +460,7 @@ pub enum OpKind {
     SplineActivationBackwardCoeff,
     QMatMul,
     QConv2d,
+    DynQuantMatMul,
     ScaledMatMul,
     ScaledQuantize,
     ScaledQuantScale,
@@ -1612,6 +1613,29 @@ pub enum Op {
         out_zp: i32,
         mult: f32,
     },
+
+    /// Dynamically quantized INT8 matrix multiply: ONNX Runtime's dynamic
+    /// quantization (`DynamicQuantizeLinear` → `MatMulInteger` → scale), with
+    /// the activation quantized per row instead of per tensor so rows (batch
+    /// streams) stay independent.
+    ///
+    /// Inputs:
+    ///   `x       [.., K]` f32 activations (every leading axis is a row)
+    ///   `w       [N, K]`  i8 weight levels, symmetric (zero point 0); row `n`
+    ///                     is output `n` (the transposed, "bt" layout)
+    ///   `w_scale [N]`     f32 per-output scale
+    ///   `bias    [N]`     f32, with `has_bias`
+    /// Output: `[.., N]` f32.
+    ///
+    /// Per row, in f32 with ties-to-even rounding (`DynamicQuantizeLinear`'s
+    /// uint8 form):
+    ///   `s  = max((max(x, 0) − min(x, 0)) / 255, f32::MIN_POSITIVE)`
+    ///   `zp = round(clamp(−min(x, 0) / s, 0, 255))`
+    ///   `q  = clamp(round(x / s) + zp, 0, 255)`
+    ///   `out[n] = f32(Σₖ (q[k] − zp)·w[n, k]) · (s · w_scale[n]) [+ bias[n]]`
+    /// The integer sum is exact; backends without a native kernel lower the op
+    /// to that arithmetic in f32 (exact while `|Σ| < 2²⁴`).
+    DynQuantMatMul { has_bias: bool },
 
     /// Real INT8-arithmetic 2-D convolution with i32 accumulation.
     /// Inputs:
@@ -3263,6 +3287,7 @@ impl Op {
             Op::SplineActivationBackwardCoeff { .. } => OpKind::SplineActivationBackwardCoeff,
             Op::QMatMul { .. } => OpKind::QMatMul,
             Op::QConv2d { .. } => OpKind::QConv2d,
+            Op::DynQuantMatMul { .. } => OpKind::DynQuantMatMul,
             Op::ScaledMatMul { .. } => OpKind::ScaledMatMul,
             Op::ScaledQuantize { .. } => OpKind::ScaledQuantize,
             Op::ScaledQuantScale { .. } => OpKind::ScaledQuantScale,
@@ -3475,6 +3500,7 @@ impl Op {
             Op::SplineActivationBackwardCoeff { .. } => 2, // x, upstream
             Op::QMatMul { .. } => 3,             // x, w, bias
             Op::QConv2d { .. } => 3,             // x, w, bias
+            Op::DynQuantMatMul { has_bias } => 3 + usize::from(*has_bias), // x, w, w_scale (+ bias)
             // lhs_codes, rhs_codes, lhs_scale, rhs_scale (+ bias)
             Op::ScaledMatMul { has_bias, .. } => 4 + usize::from(*has_bias),
             Op::ScaledQuantize { .. } => 2,   // x, scale
@@ -3920,6 +3946,7 @@ impl core::fmt::Display for Op {
                 "q_matmul(x_zp={x_zp},w_zp={w_zp},out_zp={out_zp},mult={mult})"
             ),
             Op::QConv2d { kernel_size, .. } => write!(f, "q_conv2d({kernel_size:?})"),
+            Op::DynQuantMatMul { has_bias } => write!(f, "dyn_quant_matmul(bias={has_bias})"),
             Op::ScaledMatMul {
                 lhs_format,
                 rhs_format,

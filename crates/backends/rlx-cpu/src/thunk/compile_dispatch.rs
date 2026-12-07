@@ -893,6 +893,7 @@ pub fn compile_thunks_with_rng(
                 out_zp,
                 mult,
             } => compile_q_mat_mul(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            Op::DynQuantMatMul { .. } => compile_dyn_quant_mat_mul(node, graph, arena),
             Op::QConv2d {
                 kernel_size,
                 stride,

@@ -39,6 +39,7 @@ pub fn lower_logical_kernels(
             OpKind::ResizeNearest2x => LowerResizeNearest2x.run(g),
             OpKind::GaussianSplatRender => lower_gaussian_splat_render_pass(g),
             OpKind::GaussianSplatRenderBackward => lower_gaussian_splat_backward_pass(g),
+            OpKind::DynQuantMatMul => crate::LowerDynQuantMatMul.run(g),
             _ => g,
         };
     }
