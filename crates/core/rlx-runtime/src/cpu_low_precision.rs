@@ -265,6 +265,7 @@ pub fn prepare_f32_exec_graph_keeping_half_matmul_weights(
         // Metal has no BF16 storage: those widen as before.
         only_f16: true,
         only_bf16: false,
+        fused_matmul: false,
     };
     (promote(graph, keep), manifest)
 }
@@ -287,6 +288,24 @@ pub fn prepare_f32_exec_graph_keeping_bf16_matmul_weights(
     (promote(graph, keep), manifest)
 }
 
+/// [`prepare_f32_exec_graph`] keeping an F16 / BF16 `Param` whose every
+/// consumer is a `MatMul`'s weight at half width (MLX: its matmul promotes a
+/// half weight against f32 activations itself, so the product is the widened
+/// weight's — but the array stays 2 B/elem instead of 4, half the device
+/// memory, and the host copy the backend keeps for rebinding shrinks with it).
+#[cfg(feature = "mlx")]
+pub fn prepare_f32_exec_graph_keeping_half_matmul_weights_mlx(
+    graph: Graph,
+) -> (Graph, IoDtypeManifest) {
+    let manifest = IoDtypeManifest::from_graph(&graph);
+    let keep = Keep {
+        weights: true,
+        fused_matmul: true,
+        ..Keep::NOTHING
+    };
+    (promote(graph, keep), manifest)
+}
+
 /// Which half params [`promote`] leaves half.
 #[derive(Clone, Copy)]
 struct Keep {
@@ -302,6 +321,9 @@ struct Keep {
     only_f16: bool,
     /// Only BF16 params, not F16.
     only_bf16: bool,
+    /// Also the weight (input 1) of a `FusedMatMulBiasAct` (MLX lowers it
+    /// through the same promoting matmul).
+    fused_matmul: bool,
 }
 
 impl Keep {
@@ -311,6 +333,7 @@ impl Keep {
         gathers: false,
         only_f16: false,
         only_bf16: false,
+        fused_matmul: false,
     };
 }
 
@@ -355,9 +378,11 @@ fn promote(graph: Graph, keep: Keep) -> Graph {
             && consumers.get(&id).is_some_and(|cs| {
                 cs.iter().all(|&c| {
                     let cn = graph.node(c);
-                    let matmul_weight = matches!(cn.op, Op::MatMul)
+                    let matmul_weight = (matches!(cn.op, Op::MatMul)
+                        || (keep.fused_matmul && matches!(cn.op, Op::FusedMatMulBiasAct { .. })))
                         && cn.inputs.get(1) == Some(&id)
-                        && cn.inputs.first() != Some(&id);
+                        && cn.inputs.first() != Some(&id)
+                        && cn.inputs.get(2) != Some(&id);
                     // An embedding table: the CPU gather widens its rows.
                     let table = keep.tables
                         && matches!(cn.op, Op::Gather { axis: 0 })
@@ -590,6 +615,47 @@ mod tests {
             DType::F32
         );
         assert_eq!(param(&promote_to_f32(build(false))), DType::F32);
+    }
+
+    /// MLX keeps a half weight read by a plain or a fused (bias + activation)
+    /// matmul, of either half type, and nothing else: the bias of the same
+    /// fused matmul, and a weight with any other reader, still promote.
+    #[cfg(feature = "mlx")]
+    #[test]
+    fn mlx_keeps_half_weights_of_plain_and_fused_matmuls() {
+        for dt in [DType::F16, DType::BF16] {
+            let mut g = Graph::new("mlx_mm");
+            let x = g.input("x", Shape::new(&[2, 4], DType::F32));
+            let w1 = g.param("w1", Shape::new(&[4, 3], dt));
+            let w2 = g.param("w2", Shape::new(&[3, 5], dt));
+            let b2 = g.param("b2", Shape::new(&[5], dt));
+            let w3 = g.param("w3", Shape::new(&[5, 2], dt));
+            let y = g.add_node(Op::MatMul, vec![x, w1], Shape::new(&[2, 3], DType::F32));
+            let z = g.add_node(
+                Op::FusedMatMulBiasAct { activation: None },
+                vec![y, w2, b2],
+                Shape::new(&[2, 5], DType::F32),
+            );
+            let o = g.add_node(Op::MatMul, vec![z, w3], Shape::new(&[2, 2], DType::F32));
+            let r = g.add_node(
+                Op::Activation(rlx_ir::op::Activation::Relu),
+                vec![w3],
+                Shape::new(&[5, 2], dt),
+            );
+            g.set_outputs(vec![o, r]);
+            let (out, _) = prepare_f32_exec_graph_keeping_half_matmul_weights_mlx(g);
+            let param = |name: &str| {
+                out.nodes()
+                    .iter()
+                    .find(|n| matches!(&n.op, Op::Param { name: m } if m == name))
+                    .map(|n| n.shape.dtype())
+                    .unwrap()
+            };
+            assert_eq!(param("w1"), dt, "plain matmul weight");
+            assert_eq!(param("w2"), dt, "fused matmul weight");
+            assert_eq!(param("b2"), DType::F32, "fused matmul bias");
+            assert_eq!(param("w3"), DType::F32, "weight with another reader");
+        }
     }
 
     /// The other half: a genuinely computed operand still promotes, so this

@@ -99,7 +99,16 @@ pub(super) fn lower_reduce(
             // only surfaces once the node is inlined out of a subgraph (e.g. a
             // While cond) and reaches the shape verifier.
             let xr_dt = m.shape(xr).dtype();
-            let out_s = output_shape(ctx, node, m, xr).with_dtype(xr_dt);
+            // A static input fixes the reduced shape; the declared meta can be a
+            // mis-resolved symbolic shape (ALIKED: `[1,K,25]` max → meta `[128]`).
+            let xs = m.shape(xr).clone();
+            let out_s = if xs.is_static() {
+                rlx_ir::shape::reduce_shape(&xs, &axes, keep)
+                    .unwrap_or_else(|_| output_shape(ctx, node, m, xr))
+                    .with_dtype(xr_dt)
+            } else {
+                output_shape(ctx, node, m, xr).with_dtype(xr_dt)
+            };
             m.add_node(
                 Op::Reduce {
                     op: rop,
@@ -299,7 +308,11 @@ pub(super) fn lower_topk(
     // 1024). Indices are i64 (ONNX TopK output[1]); the Op::TopK kernel writes
     // per-row argmax indices.
     let idx_shape = {
-        let base = output_shape(ctx, node, m, x);
+        // TopK preserves the input rank. A declared meta of another rank (ALIKED's
+        // resolved to rank 1 for a `[1, H*W]` score row) is unusable — fall back
+        // to the input's own dims.
+        let meta = output_shape(ctx, node, m, x);
+        let base = if meta.rank() == m.shape(x).rank() { meta } else { m.shape(x).clone() };
         let mut dims: Vec<Dim> = (0..base.rank()).map(|d| base.dim(d)).collect();
         if axis < dims.len() {
             dims[axis] = Dim::Static(k);

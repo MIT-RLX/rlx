@@ -90,6 +90,7 @@ macro_rules! op {
 /// Static registry of ONNX ops implemented by `rlx-onnx-import`.
 pub const OP_REGISTRY: &[OpEntry] = &[
     op!("Add", 1, Mir, Arithmetic),
+    op!("Sum", 1, Mir, Arithmetic),
     op!("Sub", 1, Mir, Arithmetic),
     op!("Mul", 1, Mir, Arithmetic),
     op!("Div", 1, Mir, Arithmetic),
@@ -105,6 +106,7 @@ pub const OP_REGISTRY: &[OpEntry] = &[
     op!("Relu", 1, Mir, Unary),
     op!("LeakyRelu", 1, Mir, Unary),
     op!("Elu", 6, Mir, Unary),
+    op!("Selu", 6, Mir, Unary),
     op!("Tanh", 1, Mir, Unary),
     op!("Sigmoid", 1, Mir, Unary),
     op!("Sqrt", 1, Mir, Unary),
@@ -135,7 +137,9 @@ pub const OP_REGISTRY: &[OpEntry] = &[
     op!("Range", 11, Mir, Shape),
     op!("STFT", 17, Mir, NeuralNet),
     op!("Resize", 10, Mir, Shape),
+    op!("GridSample", 16, Mir, Indexing),
     op!("Softmax", 1, Mir, NeuralNet),
+    op!("LogSoftmax", 1, Mir, NeuralNet),
     op!("LayerNormalization", 1, Mir, NeuralNet),
     op!("SimplifiedLayerNormalization", 1, Mir, NeuralNet),
     op!("SkipSimplifiedLayerNormalization", 1, Mir, NeuralNet),

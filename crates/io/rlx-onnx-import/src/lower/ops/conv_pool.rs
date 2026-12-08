@@ -1219,6 +1219,26 @@ pub(super) fn lower_pool(
         ctx.env.insert(node.outputs[0].clone(), id);
         return Ok(true);
     }
+    // A static NCHW input fixes the pooled shape; the declared `output_meta`
+    // can be a mis-resolved symbolic shape (ALIKED's `pool2` resolved to `[128]`
+    // and collapsed the rest of the network).
+    let s = if in_s.rank() == 4 && in_s.is_static() {
+        let d = |i: usize| in_s.dim(i).unwrap_static();
+        if op == "GlobalAveragePool" {
+            Shape::new(&[d(0), d(1), 1, 1], in_s.dtype())
+        } else {
+            let ceil = pool_ceil_mode(node);
+            let k = |i: usize| kernel_size.get(i).copied().unwrap_or(1).max(1);
+            let st = |i: usize| stride.get(i).copied().unwrap_or(1).max(1);
+            // `onnx_pads` yields symmetric per-axis begin pads.
+            let pd = |i: usize| 2 * padding.get(i).copied().unwrap_or(0);
+            let oh = pool_out_len(d(2), pd(0), k(0), st(0), ceil).max(1);
+            let ow = pool_out_len(d(3), pd(1), k(1), st(1), ceil).max(1);
+            Shape::new(&[d(0), d(1), oh, ow], in_s.dtype())
+        }
+    } else {
+        s
+    };
     let id = m.add_node(
         Op::Pool {
             kind,

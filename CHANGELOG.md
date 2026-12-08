@@ -98,6 +98,25 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- **rlx-metal: nested weight concats lost the inner weights.** The weight-pack
+  pass turns a concat of weight params into one pack param; for
+  `Concat(router, Concat(shared_gate, shared_up))` the inner pack's parts kept
+  writing a pack nothing read, so the shared expert's columns of the fused
+  matmul stayed zero — at f32/f16, every MoE layer of the DeepSeek-OCR family
+  (Unlimited-OCR/-SVG, jina-ocr) on Metal. Inner packs on the same axis now
+  compose into the outer one (`backend/weight_packs.rs`, two new tests).
+
+- **rlx-cpu: wrong values from an f32 `Add` whose operands both broadcast
+  across a rank difference** (`[1, T, 1, c] + [s, c]` → `[1, T, s, c]`),
+  silently. The `BiasAdd` fast path checked that the rhs was a trailing bias
+  of the output but not that the lhs *was* the output's shape, and read the
+  broadcasting lhs as `out_len` contiguous values. It now also requires
+  `lhs_len == out_len`; anything else takes the general broadcast kernel.
+  Same-rank spellings (`[1, 1, s, c]`) were never affected, nor were Metal,
+  MLX or wgpu. Found porting Cohere Transcribe 2's word boundary head (0.88
+  relative error). `rlx-runtime/tests/binary_broadcast_rank_mismatch.rs`
+  checks ten shape pairs against a NumPy-style reference on CPU, Metal, MLX,
+  wgpu and CUDA.
 - **`rlx_umap::pairwise_euclidean_graph` produced NaN on the diagonal** (21 of
   64 on CPU, 10 on Metal, n = 64): `‖x‖² + ‖x‖² − 2 x·x` rounds slightly
   negative and was passed to `sqrt` unclamped. It is now clamped at 0 like
@@ -177,6 +196,17 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- **MLX keeps F16 / BF16 matmul weights at half width.** The f32 execution
+  rewrite (`prepare_f32_exec_graph`) widened every half param for MLX, though
+  MLX's matmul promotes a half weight against f32 activations itself (same
+  products). MLX now uses
+  `prepare_f32_exec_graph_keeping_half_matmul_weights_mlx`: a param read only
+  as the weight of a `MatMul` or a `FusedMatMulBiasAct` stays half (that
+  op's bias, and a weight with any other reader, still promote). In Cohere
+  Transcribe 2's encoder (`rlx-models` `rlx-cohere-asr`) all 298 weights
+  stay BF16, tokens identical. The resident arrays halve; the peak footprint
+  of a run barely moves (11.5 → 11.3 GB there), because MLX allocates the
+  promoted f32 copies while it runs.
 - **HNSW (`rlx-runtime::hnsw`) search and build, Apple M4 Pro, 64-dim Gaussian
   mixture (1024 overlapping centres), 1000 queries, k = 10.** Same recall at each
   `ef`; queries 4.9–6.6× faster, inserts 4.4–5.5× faster:

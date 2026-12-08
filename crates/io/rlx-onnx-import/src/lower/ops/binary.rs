@@ -335,7 +335,14 @@ pub(super) fn lower_mod(
     let a = ctx.tensor(&node.inputs[0])?;
     let b = ctx.tensor(&node.inputs[1])?;
     let fmod = node.attrs.get("fmod").and_then(|v| v.as_i64()).unwrap_or(0);
-    let s = output_shape(ctx, node, m, a);
+    // Element-wise: the broadcast of the lowered operands is authoritative; the
+    // declared meta can be a mis-resolved symbolic shape (ALIKED's keypoint
+    // `indices % W` came back `[128]` instead of `[1, K]`).
+    let (sa, sb) = (m.shape(a).clone(), m.shape(b).clone());
+    let s = match rlx_ir::shape::binary_shape(&sa, &sb) {
+        Ok(bs) if sa.is_static() && sb.is_static() => bs.with_dtype(sa.dtype()),
+        _ => output_shape(ctx, node, m, a),
+    };
     let attrs = fmod.to_le_bytes().to_vec();
     let id = m.add_node(
         Op::Custom {

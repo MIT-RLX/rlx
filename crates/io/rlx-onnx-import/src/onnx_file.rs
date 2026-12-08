@@ -146,6 +146,17 @@ fn tensor_to_f32(name: &str, t: &TensorProto) -> Result<Vec<f32>> {
                     .collect());
             }
         }
+        _ if raw_dtype(t) == 11 => {
+            // DOUBLE: narrowed to f32 (e.g. scalar constants of exported
+            // PyTorch graphs that compute in float64).
+            if !t.double_data.is_empty() {
+                return Ok(t.double_data.iter().map(|&x| x as f32).collect());
+            }
+            let raw = t.raw_data();
+            if raw.len() == n * 8 {
+                return Ok(raw.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c) as f32).collect());
+            }
+        }
         _ => {}
     }
     anyhow::bail!("initializer {name}: unsupported dtype for native import")

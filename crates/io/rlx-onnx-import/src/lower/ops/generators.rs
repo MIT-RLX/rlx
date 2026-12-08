@@ -844,6 +844,85 @@ pub(super) fn lower_resize(
         ctx.env.insert(node.outputs[0].clone(), id);
         return Ok(true);
     }
+    // General static rank-4 (bi)linear resize as two separable passes: blend
+    // gathered columns along W, then gathered rows along H. Source coordinates
+    // follow `coordinate_transformation_mode` (align_corners, half_pixel /
+    // pytorch_half_pixel, asymmetric). ALIKED's feature-pyramid upsampling is
+    // `align_corners` bilinear.
+    if (mode == "linear" || mode == "bilinear")
+        && in_s.rank() == 4
+        && out_s.rank() == 4
+        && in_s.is_static()
+        && out_s.is_static()
+    {
+        let d = |s: &Shape, i: usize| s.dim(i).unwrap_static();
+        let (n, c, h_in, w_in) = (d(&in_s, 0), d(&in_s, 1), d(&in_s, 2), d(&in_s, 3));
+        let (h_out, w_out) = (d(&out_s, 2), d(&out_s, 3));
+        let ctm = node
+            .attrs
+            .get("coordinate_transformation_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("half_pixel")
+            .to_string();
+        // (lo, hi, w_lo, w_hi) per output index.
+        let taps = |len_in: usize, len_out: usize| -> (Vec<i64>, Vec<i64>, Vec<f32>, Vec<f32>) {
+            let mut t = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for o in 0..len_out {
+                let (fi, fo) = (len_in as f64, len_out as f64);
+                let src = match ctm.as_str() {
+                    "align_corners" => {
+                        if len_out > 1 { o as f64 * (fi - 1.0) / (fo - 1.0) } else { 0.0 }
+                    }
+                    "asymmetric" => o as f64 * fi / fo,
+                    "pytorch_half_pixel" if len_out == 1 => 0.0,
+                    _ => (o as f64 + 0.5) * fi / fo - 0.5,
+                }
+                .clamp(0.0, (len_in - 1) as f64);
+                let lo = src.floor() as i64;
+                let hi = (lo + 1).min(len_in as i64 - 1);
+                let f = (src - lo as f64) as f32;
+                t.0.push(lo);
+                t.1.push(hi);
+                t.2.push(1.0 - f);
+                t.3.push(f);
+            }
+            t
+        };
+        let i64c = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let f32c = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        // Pass 1: along W on [N*C*H_in, W_in].
+        let rows = (n * c * h_in) as i64;
+        let flat = m.reshape_(x, vec![rows, w_in as i64]);
+        let (lo, hi, wlo, whi) = taps(w_in, w_out);
+        let s1 = Shape::new(&[rows as usize, w_out], DType::F32);
+        let lo_id = m.add_node(Op::Constant { data: i64c(&lo) }, vec![], Shape::new(&[w_out], DType::I64));
+        let hi_id = m.add_node(Op::Constant { data: i64c(&hi) }, vec![], Shape::new(&[w_out], DType::I64));
+        let wlo_id = m.add_node(Op::Constant { data: f32c(&wlo) }, vec![], Shape::new(&[1, w_out], DType::F32));
+        let whi_id = m.add_node(Op::Constant { data: f32c(&whi) }, vec![], Shape::new(&[1, w_out], DType::F32));
+        let glo = m.add_node(Op::Gather { axis: 1 }, vec![flat, lo_id], s1.clone());
+        let ghi = m.add_node(Op::Gather { axis: 1 }, vec![flat, hi_id], s1.clone());
+        let plo = m.add_node(Op::Binary(BinaryOp::Mul), vec![glo, wlo_id], s1.clone());
+        let phi = m.add_node(Op::Binary(BinaryOp::Mul), vec![ghi, whi_id], s1.clone());
+        let wpass = m.add_node(Op::Binary(BinaryOp::Add), vec![plo, phi], s1);
+        // Pass 2: along H on [N*C, H_in, W_out].
+        let nc = (n * c) as i64;
+        let cube = m.reshape_(wpass, vec![nc, h_in as i64, w_out as i64]);
+        let (lo, hi, wlo, whi) = taps(h_in, h_out);
+        let s2 = Shape::new(&[nc as usize, h_out, w_out], DType::F32);
+        let lo_id = m.add_node(Op::Constant { data: i64c(&lo) }, vec![], Shape::new(&[h_out], DType::I64));
+        let hi_id = m.add_node(Op::Constant { data: i64c(&hi) }, vec![], Shape::new(&[h_out], DType::I64));
+        let wlo_id = m.add_node(Op::Constant { data: f32c(&wlo) }, vec![], Shape::new(&[1, h_out, 1], DType::F32));
+        let whi_id = m.add_node(Op::Constant { data: f32c(&whi) }, vec![], Shape::new(&[1, h_out, 1], DType::F32));
+        let glo = m.add_node(Op::Gather { axis: 1 }, vec![cube, lo_id], s2.clone());
+        let ghi = m.add_node(Op::Gather { axis: 1 }, vec![cube, hi_id], s2.clone());
+        let plo = m.add_node(Op::Binary(BinaryOp::Mul), vec![glo, wlo_id], s2.clone());
+        let phi = m.add_node(Op::Binary(BinaryOp::Mul), vec![ghi, whi_id], s2.clone());
+        let hpass = m.add_node(Op::Binary(BinaryOp::Add), vec![plo, phi], s2);
+        let up = m.reshape_(hpass, vec![n as i64, c as i64, h_out as i64, w_out as i64]);
+        let id = nchw_to_ncl_if_needed(m, up, &out_s_final);
+        ctx.env.insert(node.outputs[0].clone(), id);
+        return Ok(true);
+    }
     if mode == "nearest" && in_s.rank() == 4 && out_s.rank() == 4 {
         let h_in = in_s.dim(2).unwrap_static();
         let w_in = in_s.dim(3).unwrap_static();

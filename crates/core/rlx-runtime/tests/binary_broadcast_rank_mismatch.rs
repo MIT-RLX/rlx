@@ -43,9 +43,8 @@ fn reference(a: &[usize], av: &[f32], b: &[usize], bv: &[f32]) -> Vec<f32> {
                 idx[d] = rem % out[d];
                 rem /= out[d];
             }
-            let flat = |p: &[usize]| {
-                (0..r).fold(0, |f, d| f * p[d] + if p[d] == 1 { 0 } else { idx[d] })
-            };
+            let flat =
+                |p: &[usize]| (0..r).fold(0, |f, d| f * p[d] + if p[d] == 1 { 0 } else { idx[d] });
             av[flat(&pa)] + bv[flat(&pb)]
         })
         .collect()

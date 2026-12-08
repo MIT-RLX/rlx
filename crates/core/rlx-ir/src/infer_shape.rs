@@ -214,8 +214,9 @@ fn infer_output_shape_inner(
         Op::Gather { axis } => shape::gather_shape(in_shape(0), in_shape(1), *axis).sink(rejected),
         // ScatterND / ScatterElements output matches `data` (input 0).
         Op::ScatterNd { .. } | Op::ScatterElements { .. } => Some(shape::unary_shape(in_shape(0))),
-        // GatherElements output matches `indices` (input 1).
-        Op::GatherElements { .. } => Some(in_shape(1).clone()),
+        // GatherElements output has the dims of `indices` (input 1) and the
+        // dtype of `data` (input 0).
+        Op::GatherElements { .. } => Some(in_shape(1).clone().with_dtype(in_shape(0).dtype())),
         // GatherND: indices[:-1] + data[batch+k:] — fall back to declared shape.
         Op::GatherNd { .. } => Some(node.shape.clone()),
         // Reverse flips element order along axes; shape is unchanged.

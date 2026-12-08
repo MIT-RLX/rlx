@@ -404,7 +404,9 @@ pub(super) fn lower_gather_elements(
         ctx.passthrough_stub(m, node)?;
         return Ok(true);
     }
-    let gathered = m.add_node(Op::GatherElements { axis }, vec![data, idx], is.clone());
+    // Output has the index tensor's dims but the DATA's dtype (declaring the
+    // i64 index dtype made f32 gathers read back as integer garbage).
+    let gathered = m.add_node(Op::GatherElements { axis }, vec![data, idx], is.clone().with_dtype(ds.dtype()));
     let out = if orig_out_dims.len() != is.rank() {
         m.reshape_(gathered, orig_out_dims)
     } else {

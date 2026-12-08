@@ -33,7 +33,8 @@ impl Backend for MlxBackend {
 }
 
 fn build_mlx_executable(graph: Graph, options: &CompileOptions) -> MlxExecutableWrapper {
-    let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
+    let (graph, io_manifest) =
+        cpu_low_precision::prepare_f32_exec_graph_keeping_half_matmul_weights_mlx(graph);
     // Integer control params (Kitten duration carry, masks) must live as F32
     // so `set_param_typed` can widen values — raw i64 bytes are read as
     // denormals by f32 Where/Expand and break alignment (same as Metal).

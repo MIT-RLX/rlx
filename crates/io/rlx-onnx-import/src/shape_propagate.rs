@@ -511,6 +511,22 @@ fn infer_output(
             let dims = broadcast_dims(&a.0, &b.0)?;
             Some((dims, dtype))
         }
+        // Variadic broadcasting sum.
+        "Sum" => {
+            let mut dims = inp0.0.clone();
+            for input in node.inputs.iter().skip(1).filter(|s| !s.is_empty()) {
+                dims = broadcast_dims(&dims, &get(env, input)?.0)?;
+            }
+            Some((dims, dtype))
+        }
+        // X[N, C, H, W] sampled at grid[N, Ho, Wo, 2] -> [N, C, Ho, Wo].
+        "GridSample" => {
+            let g = get(env, node.inputs.get(1).filter(|s| !s.is_empty())?)?;
+            if inp0.0.len() != 4 || g.0.len() != 4 {
+                return None;
+            }
+            Some((vec![inp0.0[0].clone(), inp0.0[1].clone(), g.0[1].clone(), g.0[2].clone()], dtype))
+        }
         "MatMul" | "Gemm" | "MatMulInteger" => {
             let a = get(env, &node.inputs[0])?;
             let w_in = node.inputs.get(1).filter(|s| !s.is_empty())?;
@@ -842,6 +858,9 @@ fn infer_output(
         | "LeakyRelu"
         | "Clip"
         | "Softmax"
+        | "LogSoftmax"
+        | "Selu"
+        | "Elu"
         | "LayerNormalization"
         | "InstanceNormalization"
         | "ReduceMean"
