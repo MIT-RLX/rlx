@@ -10,6 +10,7 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{compile_thunks, execute_thunks};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{DType, Graph, Shape};
 
 fn build_cumsum_graph(rows: usize, cols: usize) -> Graph {
@@ -46,7 +47,7 @@ fn bench_cumsum(c: &mut Criterion) {
         let in_off = arena.byte_offset(in_id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(in_off) as *mut f32;
+            let p = buf.as_mut_ptr().add(in_off).aligned_cast::<f32>();
             let mut rng = rlx_ir::Philox4x32::new(11);
             for i in 0..(rows * cols) {
                 *p.add(i) = rng.next_f32();

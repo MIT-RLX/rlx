@@ -38,6 +38,7 @@
 //! [`rlx_ir::Graph::custom_op_packed`] when registry-driven shape
 //! inference isn't sufficient.
 
+use rlx_ir::bytes::AlignedCast;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -238,13 +239,7 @@ pub fn run_f32_custom_op_host(
         .ok_or_else(|| format!("no CpuKernel registered for custom op '{name}'"))?;
 
     fn as_f32<'a>(bytes: &'a [u8], role: &str) -> Result<&'a [f32], String> {
-        if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>())
-            || !bytes.len().is_multiple_of(4)
-        {
-            return Err(format!("{role}: host buffer not f32-aligned/sized"));
-        }
-        // SAFETY: alignment + length checked; every bit pattern is a valid f32.
-        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4) })
+        rlx_ir::bytes::try_cast_slice(bytes).map_err(|e| format!("{role}: host buffer: {e}"))
     }
 
     let refs: Vec<CpuTensorRef<'_>> = inputs
@@ -264,8 +259,9 @@ pub fn run_f32_custom_op_host(
     }
     let out_len = out_bytes.len() / 4;
     // SAFETY: alignment + length checked above.
-    let out_data =
-        unsafe { std::slice::from_raw_parts_mut(out_bytes.as_mut_ptr() as *mut f32, out_len) };
+    let out_data = unsafe {
+        std::slice::from_raw_parts_mut(out_bytes.as_mut_ptr().aligned_cast::<f32>(), out_len)
+    };
     let out_view = CpuTensorMut::F32 {
         data: out_data,
         shape: out_shape,

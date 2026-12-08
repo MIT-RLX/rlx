@@ -11,6 +11,7 @@
 
 use rlx_ir::NodeId;
 use rlx_ir::bytes::AlignedBytes;
+use rlx_ir::bytes::AlignedCast;
 use rlx_opt::memory::MemoryPlan;
 
 /// Arenas at least this large are page mappings (see
@@ -44,17 +45,7 @@ impl Store {
     fn slice_of<T: rlx_ir::bytes::LeBytes>(&self, offset: usize, len_bytes: usize) -> &[T] {
         match self {
             Store::Heap(b) => b.slice_of(offset, len_bytes),
-            Store::Mapped(m) => {
-                let bytes = &m.as_slice()[offset..offset + len_bytes];
-                assert_eq!(
-                    offset % std::mem::align_of::<T>(),
-                    0,
-                    "offset {offset} misaligned"
-                );
-                // SAFETY: the mapping is page-aligned, `offset` is aligned for
-                // `T` (asserted), the range is in bounds, `T: LeBytes`.
-                unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), len_bytes / T::SIZE) }
-            }
+            Store::Mapped(m) => rlx_ir::bytes::slice_at(m.as_slice(), offset, len_bytes),
         }
     }
 
@@ -65,18 +56,7 @@ impl Store {
     ) -> &mut [T] {
         match self {
             Store::Heap(b) => b.slice_of_mut(offset, len_bytes),
-            Store::Mapped(m) => {
-                assert_eq!(
-                    offset % std::mem::align_of::<T>(),
-                    0,
-                    "offset {offset} misaligned"
-                );
-                let bytes = &mut m.as_mut_slice()[offset..offset + len_bytes];
-                // SAFETY: as `slice_of`, and `&mut self` makes it exclusive.
-                unsafe {
-                    std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), len_bytes / T::SIZE)
-                }
-            }
+            Store::Mapped(m) => rlx_ir::bytes::slice_at_mut(m.as_mut_slice(), offset, len_bytes),
         }
     }
 }
@@ -297,7 +277,13 @@ impl Arena {
         // SAFETY: the arena base is 64-byte aligned and `offset` is 4-aligned
         // (asserted), so the result is a valid, f32-aligned pointer into the
         // allocation. Aliasing is the caller's obligation, as documented.
-        let ptr = unsafe { self.buf.as_ptr().add(slot.offset) as *mut f32 };
+        let ptr = unsafe {
+            self.buf
+                .as_ptr()
+                .add(slot.offset)
+                .aligned_cast::<f32>()
+                .cast_mut()
+        };
         (ptr, slot.size / 4)
     }
 

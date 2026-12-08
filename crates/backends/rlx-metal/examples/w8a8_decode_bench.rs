@@ -17,6 +17,8 @@
 // allow in `src/lib.rs`.
 #![allow(unexpected_cfgs)]
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
@@ -167,12 +169,12 @@ kernel void attn_w8a8(
         }
         // Fill K/V f32 + quantize to int8 (per-row) + Q int8 (per-head).
         unsafe {
-            let kfp = base.add(kf) as *mut f32;
-            let vfp = base.add(vf) as *mut f32;
+            let kfp = base.add(kf).aligned_cast::<f32>();
+            let vfp = base.add(vf).aligned_cast::<f32>();
             let kip = base.add(ki8) as *mut i8;
             let vip = base.add(vi8) as *mut i8;
-            let ksp = base.add(ksc) as *mut f32;
-            let vsp = base.add(vsc) as *mut f32;
+            let ksp = base.add(ksc).aligned_cast::<f32>();
+            let vsp = base.add(vsc).aligned_cast::<f32>();
             for r in 0..(kv_heads * seq) as usize {
                 let (mut ka, mut va) = (0f32, 0f32);
                 for d in 0..dh as usize {
@@ -198,8 +200,8 @@ kernel void attn_w8a8(
                 }
             }
             let qip = base.add(qi8) as *mut i8;
-            let qsp = base.add(qsc) as *mut f32;
-            let qfp = base.add(a_q) as *mut f32;
+            let qsp = base.add(qsc).aligned_cast::<f32>();
+            let qfp = base.add(a_q).aligned_cast::<f32>();
             for h in 0..heads as usize {
                 let mut a = 0f32;
                 for d in 0..dh as usize {

@@ -10,6 +10,7 @@ use crate::arena::Arena;
 use crate::device::metal_device;
 use crate::kernels::kernels;
 use crate::thunk::{Thunk, ThunkSchedule};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId, Op};
 use rlx_opt::memory;
 use std::collections::{HashMap, HashSet};
@@ -1205,7 +1206,7 @@ impl MetalExecutable {
                         DeferredHostOp::ActivationHost { data, len, act } => unsafe {
                             let len = len as usize;
                             let d = std::slice::from_raw_parts_mut(
-                                arena_ptr.add(data) as *mut f32,
+                                arena_ptr.add(data).aligned_cast::<f32>(),
                                 len,
                             );
                             use rlx_ir::op::Activation;
@@ -1220,10 +1221,14 @@ impl MetalExecutable {
                         },
                         DeferredHostOp::GeluApproxHost { src, dst, len } => unsafe {
                             let len = len as usize;
-                            let s =
-                                std::slice::from_raw_parts(arena_ptr.add(src) as *const f32, len);
-                            let d =
-                                std::slice::from_raw_parts_mut(arena_ptr.add(dst) as *mut f32, len);
+                            let s = std::slice::from_raw_parts(
+                                arena_ptr.add(src).aligned_cast::<f32>(),
+                                len,
+                            );
+                            let d = std::slice::from_raw_parts_mut(
+                                arena_ptr.add(dst).aligned_cast::<f32>(),
+                                len,
+                            );
                             rlx_cpu::kernels::par_gelu_approx_out(s, d);
                         },
                         DeferredHostOp::BinaryHost {
@@ -1234,12 +1239,18 @@ impl MetalExecutable {
                             op,
                         } => unsafe {
                             let len = len as usize;
-                            let a =
-                                std::slice::from_raw_parts(arena_ptr.add(lhs) as *const f32, len);
-                            let b =
-                                std::slice::from_raw_parts(arena_ptr.add(rhs) as *const f32, len);
-                            let c =
-                                std::slice::from_raw_parts_mut(arena_ptr.add(dst) as *mut f32, len);
+                            let a = std::slice::from_raw_parts(
+                                arena_ptr.add(lhs).aligned_cast::<f32>(),
+                                len,
+                            );
+                            let b = std::slice::from_raw_parts(
+                                arena_ptr.add(rhs).aligned_cast::<f32>(),
+                                len,
+                            );
+                            let c = std::slice::from_raw_parts_mut(
+                                arena_ptr.add(dst).aligned_cast::<f32>(),
+                                len,
+                            );
                             use rlx_ir::op::BinaryOp;
                             for i in 0..len {
                                 c[i] = match op {
@@ -1299,8 +1310,8 @@ impl MetalExecutable {
                             rows,
                             cols,
                         } => unsafe {
-                            let src_base = arena_ptr.add(src) as *const f32;
-                            let dst_base = arena_ptr.add(dst) as *mut f32;
+                            let src_base = arena_ptr.add(src).aligned_cast::<f32>();
+                            let dst_base = arena_ptr.add(dst).aligned_cast::<f32>();
                             let rows = rows as usize;
                             let cols = cols as usize;
                             for r in 0..rows {
@@ -1652,11 +1663,14 @@ impl MetalExecutable {
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     let s = unsafe {
-                        std::slice::from_raw_parts(arena_ptr.add(*src) as *const f32, len as usize)
+                        std::slice::from_raw_parts(
+                            arena_ptr.add(*src).aligned_cast::<f32>(),
+                            len as usize,
+                        )
                     };
                     let d = unsafe {
                         std::slice::from_raw_parts_mut(
-                            arena_ptr.add(*dst) as *mut f32,
+                            arena_ptr.add(*dst).aligned_cast::<f32>(),
                             len as usize,
                         )
                     };
@@ -3025,6 +3039,14 @@ impl MetalExecutable {
                     if total_out == 0 {
                         continue;
                     }
+                    // Size-1 axes carry no data but give the full operand a 0
+                    // stride, which hid `[1, N, C] op scalar` and `[1, N, C] op
+                    // [1, 1, C]` from the scalar/row fast paths below (LightGlue
+                    // spent ~45% of its GPU time in the general strided kernel).
+                    let (sq_rank, sq_dims, sq_l, sq_r) =
+                        squeeze_unit_broadcast_axes(*rank, out_dims, lhs_strides, rhs_strides);
+                    let (rank, out_dims, lhs_strides, rhs_strides) =
+                        (&sq_rank, &sq_dims, &sq_l, &sq_r);
                     // f32 has fast paths for common broadcast shapes; f16
                     // takes the general kernel.
                     if matches!(dt, HalfFlag::F32) {
@@ -3883,10 +3905,16 @@ impl MetalExecutable {
                         unsafe {
                             let base = self.arena.buffer.contents() as *mut u8;
                             let f32_at = |byte_off: usize, len: usize| -> &[f32] {
-                                std::slice::from_raw_parts(base.add(byte_off) as *const f32, len)
+                                std::slice::from_raw_parts(
+                                    base.add(byte_off).aligned_cast::<f32>(),
+                                    len,
+                                )
                             };
                             let f32_at_mut = |byte_off: usize, len: usize| -> &mut [f32] {
-                                std::slice::from_raw_parts_mut(base.add(byte_off) as *mut f32, len)
+                                std::slice::from_raw_parts_mut(
+                                    base.add(byte_off).aligned_cast::<f32>(),
+                                    len,
+                                )
                             };
                             let q_data = f32_at(*q, q_len);
                             let k_data = f32_at(*kk, k_len);
@@ -5629,6 +5657,37 @@ impl MetalExecutable {
                     if outer == 0 {
                         continue;
                     }
+                    // The kernel makes `k` passes over each row with one
+                    // threadgroup: O(k * axis_dim / 256) per row. For large
+                    // selections (keypoint detectors: 4096 of 640k scores
+                    // took 1.5 s) a partial selection on the host over the
+                    // unified-memory arena is far cheaper than the GPU drain
+                    // it costs (same sync pattern as ScanHost).
+                    if (*kk as u64) * (*axis_dim as u64) > (1 << 22) {
+                        end_msl!();
+                        cmd_buf.commit();
+                        cmd_buf.wait_until_completed();
+                        let arena_ptr = self.arena.buffer.contents() as *mut u8;
+                        let (n, kv) = (*axis_dim as usize, *kk as usize);
+                        unsafe {
+                            let inp = std::slice::from_raw_parts(
+                                arena_ptr.add(*src).aligned_cast::<f32>(),
+                                outer as usize * n,
+                            );
+                            let out = std::slice::from_raw_parts_mut(
+                                arena_ptr.add(*dst).aligned_cast::<f32>(),
+                                outer as usize * kv,
+                            );
+                            for o in 0..outer as usize {
+                                let idx = topk_desc_indices_host(&inp[o * n..(o + 1) * n], kv);
+                                for (j, &i) in idx.iter().enumerate() {
+                                    out[o * kv + j] = i as f32;
+                                }
+                            }
+                        }
+                        cmd_buf = dev.queue.new_command_buffer().to_owned();
+                        continue;
+                    }
                     encode_topk(
                         e!(),
                         k,
@@ -6198,8 +6257,11 @@ impl MetalExecutable {
                         .map(|(off, len, shape)| {
                             let n = *len as usize;
                             let vals = unsafe {
-                                std::slice::from_raw_parts(arena_ptr.add(*off) as *const f32, n)
-                                    .to_vec()
+                                std::slice::from_raw_parts(
+                                    arena_ptr.add(*off).aligned_cast::<f32>(),
+                                    n,
+                                )
+                                .to_vec()
                             };
                             (shape.clone(), vals)
                         })
@@ -6208,8 +6270,13 @@ impl MetalExecutable {
                     let y = crate::spd::eval(op, out_shape, &in_specs);
                     let m = (*out_len as usize).min(y.len());
                     unsafe {
-                        let dst =
-                            (self.arena.buffer.contents() as *mut u8).add(*out_off) as *mut f32;
+                        let dst = self
+                            .arena
+                            .buffer
+                            .contents()
+                            .cast::<u8>()
+                            .add(*out_off)
+                            .aligned_cast::<f32>();
                         std::ptr::copy_nonoverlapping(y.as_ptr(), dst, m);
                     }
 
@@ -10289,4 +10356,63 @@ fn gpu_zero_pad_axis(
         inner as u32,
         before[axis],
     ))
+}
+
+/// Indices of the `k` largest values of `row`, largest first, ties in
+/// ascending index order (the order `topk_lastax` produces); NaN ranks below
+/// every number. Host path of `Thunk::TopK` for large selections.
+fn topk_desc_indices_host(row: &[f32], k: usize) -> Vec<usize> {
+    let key = |i: usize| {
+        if row[i].is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            row[i]
+        }
+    };
+    let cmp = |a: &usize, b: &usize| key(*b).partial_cmp(&key(*a)).unwrap().then(a.cmp(b));
+    let mut idx: Vec<usize> = (0..row.len()).collect();
+    let take = k.min(idx.len());
+    if take > 0 && take < idx.len() {
+        idx.select_nth_unstable_by(take - 1, cmp);
+        idx.truncate(take);
+    }
+    idx.sort_unstable_by(cmp);
+    idx.resize(k, 0);
+    idx
+}
+
+/// Drop size-1 output axes from a broadcast description (they index nothing),
+/// keeping at least one axis.
+fn squeeze_unit_broadcast_axes(
+    rank: u32,
+    out_dims: &[u32],
+    lhs_strides: &[u32],
+    rhs_strides: &[u32],
+) -> (u32, Vec<u32>, Vec<u32>, Vec<u32>) {
+    let rank = rank as usize;
+    let keep: Vec<usize> = (0..rank.min(out_dims.len()))
+        .filter(|&i| out_dims[i] != 1)
+        .collect();
+    if keep.len() == rank {
+        return (
+            rank as u32,
+            out_dims.to_vec(),
+            lhs_strides.to_vec(),
+            rhs_strides.to_vec(),
+        );
+    }
+    if keep.is_empty() {
+        return (1, vec![1], vec![0], vec![0]);
+    }
+    let pick = |v: &[u32]| {
+        keep.iter()
+            .map(|&i| v.get(i).copied().unwrap_or(0))
+            .collect::<Vec<u32>>()
+    };
+    (
+        keep.len() as u32,
+        pick(out_dims),
+        pick(lhs_strides),
+        pick(rhs_strides),
+    )
 }

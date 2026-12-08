@@ -55,8 +55,9 @@ fn freed_large_blocks_leave_the_footprint() {
                 task_info(mach_task_self_, 22, info.as_mut_ptr(), &mut count),
                 0
             );
-            std::ptr::read_unaligned((info.as_ptr() as *const u64).add(18))
         }
+        let b = rlx_ir::bytes::as_bytes(&info);
+        u64::from_ne_bytes(b[18 * 8..19 * 8].try_into().unwrap())
     }
     let before = footprint();
     let blocks: Vec<Vec<u8>> = (0..16).map(|_| vec![1u8; MIN]).collect();

@@ -14,10 +14,16 @@
 //! cargo run -p rlx-runtime --release --features rccl --example device_collectives_one_rank
 //! ```
 
-use rlx_ir::{DType, Graph, GraphExt, Op, Shape};
-use rlx_runtime::{Device, Session};
-
+#[cfg(not(any(feature = "nccl", feature = "rccl")))]
 fn main() {
+    eprintln!("build with --features nccl or rccl");
+}
+
+#[cfg(any(feature = "nccl", feature = "rccl"))]
+fn main() {
+    use rlx_ir::{DType, Graph, GraphExt, Op, Shape};
+    use rlx_runtime::{Device, Session};
+
     let gid: u64 = 0x7e57;
     let (device, calls): (Device, fn() -> u64) = {
         #[cfg(feature = "nccl")]
@@ -31,11 +37,6 @@ fn main() {
             rlx_rocm::rccl::init_with_bootstrap(gid, 0, 1, |m| Ok(m.unwrap()))
                 .expect("one-rank RCCL communicator");
             (Device::Rocm, rlx_rocm::rccl::calls)
-        }
-        #[cfg(not(any(feature = "nccl", feature = "rccl")))]
-        {
-            eprintln!("build with --features nccl or rccl");
-            return;
         }
     };
     let n = 3001usize;

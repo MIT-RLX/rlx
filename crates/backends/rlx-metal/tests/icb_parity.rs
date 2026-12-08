@@ -17,6 +17,7 @@
 
 #![cfg(target_os = "macos")]
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_metal::device::metal_device;
 use rlx_metal::icb;
 use rlx_metal::mtl::{MTLDispatchType, MTLResourceOptions};
@@ -54,7 +55,7 @@ fn icb_gelu_add_mul_matches_cpu() {
     unsafe {
         let p = buf.contents() as *mut u8;
         for (slot, src) in [&a, &b, &c].iter().enumerate() {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), p.add(off(slot)) as *mut f32, N);
+            std::ptr::copy_nonoverlapping(src.as_ptr(), p.add(off(slot)).aligned_cast::<f32>(), N);
         }
         std::ptr::write_bytes(p.add(off(3)), 0, N * 4);
     }
@@ -100,7 +101,13 @@ fn icb_gelu_add_mul_matches_cpu() {
     );
 
     let got: &[f32] = unsafe {
-        std::slice::from_raw_parts((buf.contents() as *const u8).add(off(3)) as *const f32, N)
+        std::slice::from_raw_parts(
+            buf.contents()
+                .cast::<u8>()
+                .add(off(3))
+                .aligned_cast::<f32>(),
+            N,
+        )
     };
 
     // An all-zero output is the signature failure of an index mismatch, and it
@@ -143,10 +150,10 @@ fn icb_copy_and_bias_add_match_cpu() {
     let bias: Vec<f32> = (0..cols).map(|j| (j as f32) * 0.5).collect();
     unsafe {
         let p = buf.contents() as *mut u8;
-        std::ptr::copy_nonoverlapping(src.as_ptr(), p.add(slot(0)) as *mut f32, n);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), p.add(slot(0)).aligned_cast::<f32>(), n);
         std::ptr::write_bytes(p.add(slot(1)), 0, n * 4);
         std::ptr::write_bytes(p.add(slot(2)), 0, n * 4);
-        std::ptr::copy_nonoverlapping(bias.as_ptr(), p.add(slot(2)) as *mut f32, cols);
+        std::ptr::copy_nonoverlapping(bias.as_ptr(), p.add(slot(2)).aligned_cast::<f32>(), cols);
     }
 
     let thunks = vec![
@@ -178,7 +185,13 @@ fn icb_copy_and_bias_add_match_cpu() {
     assert!(cb.error_string().is_none(), "{:?}", cb.error_string());
 
     let got: &[f32] = unsafe {
-        std::slice::from_raw_parts((buf.contents() as *const u8).add(slot(1)) as *const f32, n)
+        std::slice::from_raw_parts(
+            buf.contents()
+                .cast::<u8>()
+                .add(slot(1))
+                .aligned_cast::<f32>(),
+            n,
+        )
     };
     assert!(
         got.iter().any(|&v| v != 0.0),

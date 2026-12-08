@@ -1293,6 +1293,10 @@ fn scratch_elems(graph: &Graph) -> usize {
     need
 }
 
+/// Largest `out_dim * num_updates` that `ScatterAdd` runs with the
+/// deterministic scan kernel; larger scatters use `scatter_add_atomic`.
+const SCATTER_SCAN_MAX: u64 = 1 << 24;
+
 fn groups1d(n: usize, local: u32) -> (u32, u32, u32) {
     (ceil_div(n, local).max(1), 1, 1)
 }
@@ -2980,8 +2984,13 @@ impl ActBinder {
         let stage_begin = arena.shard_stage_off(self.bind_base);
         let stage_end = stage_begin.saturating_add(reserve);
         let aligned = len.div_ceil(256) * 256;
+        // The operands staged for one op must all fit: wrapping around would
+        // overwrite an operand staged earlier for the same dispatch.
         if self.scratch.saturating_add(aligned) > stage_end {
-            self.scratch = stage_begin;
+            panic!(
+                "rlx-vulkan: staging {len} bytes for {id:?} overflows the {reserve}-byte \
+                 cross-shard stage reserve (operands of one op staged together)"
+            );
         }
         let dst = self.scratch;
         self.scratch = self.scratch.saturating_add(aligned);
@@ -3151,6 +3160,12 @@ fn build_schedule(
     for node in graph.nodes() {
         binder.reset_op();
         let out = node.id;
+        // Bind the shard holding the output: operands in other shards are
+        // staged into it before the dispatch, but nothing copies a staged
+        // output back, so an output outside the bound shard would be lost.
+        if arena.is_sharded() && arena.has(out) && !arena.is_weight_node(out) {
+            binder.begin_op(arena, &[out]);
+        }
         let before = steps.len();
         if let Some(f) = &folds {
             if f.skip.contains(&out) {
@@ -6726,22 +6741,51 @@ fn build_schedule(
                 let num_updates = ud[0];
                 let trailing = numel(&ud[1..]);
                 let out_dim = od[0];
-                let push = Push::default()
-                    .u(out_dim as u32)
-                    .u(trailing as u32)
-                    .u(num_updates as u32)
-                    .u(binder.off(arena, updates))
-                    .u(binder.off(arena, indices))
-                    .u(binder.off(arena, out))
-                    .bytes();
-                push_gpu_step(
-                    &mut binder,
-                    &mut steps,
-                    &mut deps,
-                    "scatter_add",
-                    push,
-                    groups1d(out_dim * trailing, 256),
-                );
+                let (upd_off, idx_off, out_off) =
+                    (binder.off(arena, updates), binder.off(arena, indices), binder.off(arena, out));
+                let push = |mode: Option<u32>| {
+                    let p = Push::default()
+                        .u(out_dim as u32)
+                        .u(trailing as u32)
+                        .u(num_updates as u32)
+                        .u(upd_off)
+                        .u(idx_off)
+                        .u(out_off);
+                    match mode {
+                        Some(m) => p.u(m).bytes(),
+                        None => p.bytes(),
+                    }
+                };
+                // `scatter_add` scans all updates per output element
+                // (deterministic, out_dim * U work); past SCATTER_SCAN_MAX
+                // that takes seconds, so zero then add per update with atomics.
+                if (out_dim as u64) * (num_updates as u64) <= SCATTER_SCAN_MAX {
+                    push_gpu_step(
+                        &mut binder,
+                        &mut steps,
+                        &mut deps,
+                        "scatter_add",
+                        push(None),
+                        groups1d(out_dim * trailing, 256),
+                    );
+                } else {
+                    push_gpu_step(
+                        &mut binder,
+                        &mut steps,
+                        &mut deps,
+                        "scatter_add_atomic",
+                        push(Some(0)),
+                        groups1d(out_dim * trailing, 256),
+                    );
+                    push_gpu_step(
+                        &mut binder,
+                        &mut steps,
+                        &mut deps,
+                        "scatter_add_atomic",
+                        push(Some(1)),
+                        groups1d(num_updates * trailing, 256),
+                    );
+                }
             }
 
             Op::TopK { k } => {

@@ -146,6 +146,8 @@ mod imp {
     use std::os::fd::AsRawFd;
     use std::os::raw::c_void;
 
+    use rlx_ir::bytes::AlignedCast;
+
     // ── ioctl encoding (asm-generic; DRM uses type 'd') ──────────────────────
     const IOC_WRITE: u32 = 1;
     const IOC_READ: u32 = 2;
@@ -470,8 +472,9 @@ mod imp {
                     &mut gi,
                 )?
             };
-            // SAFETY: the driver populated at least the head fields.
-            let head = unsafe { &*(buf.as_ptr() as *const AieMetadataHead) };
+            // SAFETY: the driver populated at least the head fields. `buf` is a
+            // byte array (align 1), so copy the struct out rather than borrow it.
+            let head = unsafe { buf.as_ptr().cast::<AieMetadataHead>().read_unaligned() };
             Ok((head.cols, head.rows, head.col_size))
         }
 
@@ -498,8 +501,14 @@ mod imp {
             let n = (gi.buffer_size as usize) / sz;
             let mut r = String::new();
             for i in 0..n {
-                // SAFETY: the driver filled n entries of QueryHwctx.
-                let h = unsafe { &*(buf.as_ptr().add(i * sz) as *const QueryHwctx) };
+                // SAFETY: the driver filled n entries of QueryHwctx; `buf` is a
+                // `Vec<u8>` (align 1), so copy each entry out unaligned.
+                let h = unsafe {
+                    buf.as_ptr()
+                        .add(i * sz)
+                        .cast::<QueryHwctx>()
+                        .read_unaligned()
+                };
                 writeln!(
                     r,
                     "  hwctx ctx_id={} pid={} start_col={} num_col={} submit={} complete={} errors={} migr={} preempt={}",
@@ -1210,7 +1219,7 @@ mod imp {
         /// C). BO-address slots hold the instruction DEV address and the operand
         /// host (SVA) addresses; `args` pins them at submit.
         fn build_packet(&self) {
-            let p = self.cmd_host as *mut u32;
+            let p = self.cmd_host.aligned_cast::<u32>();
             let a = self.a_xdna;
             let b = self.b_xdna;
             let c = self.c_xdna;
@@ -1266,7 +1275,7 @@ mod imp {
             // (the shim's poll_command reads exactly this). Reading it tells us
             // where the firmware got to: 1=NEW(never processed) 2=QUEUED 3=RUNNING
             // 4=COMPLETED 5=ERROR 6=ABORT 8=TIMEOUT — no root/dyndbg needed.
-            let ert_state = unsafe { *(self.cmd_host as *const u32) } & 0xff;
+            let ert_state = unsafe { *self.cmd_host.aligned_cast::<u32>() } & 0xff;
             if !signaled {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1282,7 +1291,7 @@ mod imp {
             let mut out = vec![0i32; self.m * self.n];
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    self.c_host as *const i32,
+                    self.c_host.aligned_cast::<i32>(),
                     out.as_mut_ptr(),
                     out.len(),
                 );

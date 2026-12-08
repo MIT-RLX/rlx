@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
+use rlx_ir::bytes::AlignedCast;
 
 #[allow(unused_variables)]
 pub(crate) fn compile_fft_q(
@@ -710,8 +711,8 @@ pub unsafe fn execute_fft1d_q32(
     base: *mut u8,
 ) {
     let elems = outer * 2 * n_complex;
-    let s = std::slice::from_raw_parts(base.add(src).cast::<i32>(), elems);
-    let d = std::slice::from_raw_parts_mut(base.add(dst).cast::<i32>(), elems);
+    let s = std::slice::from_raw_parts(base.add(src).aligned_cast::<i32>(), elems);
+    let d = std::slice::from_raw_parts_mut(base.add(dst).aligned_cast::<i32>(), elems);
     d.copy_from_slice(s);
     fft1d_q32_block_parallel(
         d,
@@ -1305,9 +1306,9 @@ pub unsafe fn execute_log_mel_f32(
     n_mels: usize,
     base: *mut u8,
 ) {
-    let spec_ptr = base.add(spec) as *const f32;
-    let filt_ptr = base.add(filters) as *const f32;
-    let dst_ptr = base.add(dst) as *mut f32;
+    let spec_ptr = base.add(spec).aligned_cast::<f32>();
+    let filt_ptr = base.add(filters).aligned_cast::<f32>();
+    let dst_ptr = base.add(dst).aligned_cast::<f32>();
     let spec = std::slice::from_raw_parts(spec_ptr, outer * n_fft * 2);
     let filters = std::slice::from_raw_parts(filt_ptr, n_mels * n_bins);
     let out = std::slice::from_raw_parts_mut(dst_ptr, outer * n_mels);
@@ -1323,8 +1324,8 @@ pub unsafe fn execute_welch_peaks_f32(
     k: usize,
     base: *mut u8,
 ) {
-    let spec_ptr = base.add(spec) as *const f32;
-    let dst_ptr = base.add(dst) as *mut f32;
+    let spec_ptr = base.add(spec).aligned_cast::<f32>();
+    let dst_ptr = base.add(dst).aligned_cast::<f32>();
     let outer = welch_batch * n_segments;
     let spec = std::slice::from_raw_parts(spec_ptr, outer * n_fft * 2);
     let out = std::slice::from_raw_parts_mut(dst_ptr, welch_batch * k * 2);
@@ -1342,10 +1343,10 @@ pub unsafe fn execute_log_mel_backward_f32(
     n_mels: usize,
     base: *mut u8,
 ) {
-    let spec_ptr = base.add(spec) as *const f32;
-    let filt_ptr = base.add(filters) as *const f32;
-    let dy_ptr = base.add(dy) as *const f32;
-    let dst_ptr = base.add(dst) as *mut f32;
+    let spec_ptr = base.add(spec).aligned_cast::<f32>();
+    let filt_ptr = base.add(filters).aligned_cast::<f32>();
+    let dy_ptr = base.add(dy).aligned_cast::<f32>();
+    let dst_ptr = base.add(dst).aligned_cast::<f32>();
     let spec = std::slice::from_raw_parts(spec_ptr, outer * n_fft * 2);
     let filters = std::slice::from_raw_parts(filt_ptr, n_mels * n_bins);
     let dy = std::slice::from_raw_parts(dy_ptr, outer * n_mels);

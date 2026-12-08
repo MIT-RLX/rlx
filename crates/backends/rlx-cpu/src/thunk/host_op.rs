@@ -6,6 +6,7 @@
 //! and similar nested-body ops) mirroring [`super::ScanHostDesc`].
 
 use super::scan::{eval_single_op_f32, run_scan_packed_f32};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId, Op, Shape};
 
 /// Compiled nested-body op + outer-arena byte layout — the fields formerly
@@ -54,7 +55,7 @@ pub unsafe fn execute_host_op_on_bytes(base: *mut u8, desc: &HostOpDesc) {
                 .max(sh.num_elements().unwrap_or(0));
             let mut v = vec![0f32; n];
             unsafe {
-                let src = base.add(*off) as *const f32;
+                let src = base.add(*off).aligned_cast::<f32>();
                 std::ptr::copy_nonoverlapping(src, v.as_mut_ptr(), n);
             }
             (sh.clone(), v)
@@ -66,7 +67,7 @@ pub unsafe fn execute_host_op_on_bytes(base: *mut u8, desc: &HostOpDesc) {
         .collect();
     let y = eval_single_op_f32(&desc.op, &desc.out_shape, &refs);
     unsafe {
-        let dst = base.add(desc.out_byte_off) as *mut f32;
+        let dst = base.add(desc.out_byte_off).aligned_cast::<f32>();
         std::ptr::copy_nonoverlapping(y.as_ptr(), dst, y.len());
     }
 }

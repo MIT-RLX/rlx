@@ -22,6 +22,7 @@
 
 use crate::arena::Arena;
 use crate::thunk::{ThunkSchedule, compile_thunks, execute_thunks};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId};
 
 /// Compiled calibration harness. The graph is owned by the caller —
@@ -93,7 +94,7 @@ impl<'g> Calibrator<'g> {
         for ((tap, len), max) in self.taps.iter().zip(self.max_abs.iter_mut()) {
             let off = self.arena.byte_offset(*tap);
             unsafe {
-                let p = self.arena.raw_buf().as_ptr().add(off) as *const f32;
+                let p = self.arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
                 for i in 0..*len {
                     let v = (*p.add(i)).abs();
                     if v > *max {
@@ -167,7 +168,7 @@ mod tests {
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(off) as *mut f32;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }

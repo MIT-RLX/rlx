@@ -152,9 +152,20 @@ pub fn dft_block_matrix(n: usize, inverse: bool, norm: FftNorm) -> Vec<f32> {
 /// The row length `n` if `node` is an `Op::Fft` this pass rewrites.
 fn eligible(g: &Graph, id: NodeId) -> Option<(usize, bool, FftNorm)> {
     let node = g.node(id);
-    let Op::Fft { inverse, norm, .. } = node.op else {
+    let Op::Fft {
+        inverse,
+        norm,
+        algo,
+        ..
+    } = node.op
+    else {
         return None;
     };
+    // A pocketfft node asks for pocketfft's exact bits, which a DFT matmul
+    // doesn't give; it runs on the host (`host_exec`).
+    if algo != rlx_ir::FftAlgo::Native {
+        return None;
+    }
     let xs = &g.node(node.inputs[0]).shape;
     if xs.dtype() != DType::F32 || node.shape.dtype() != DType::F32 || *xs != node.shape {
         return None;

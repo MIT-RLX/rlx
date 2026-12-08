@@ -12,6 +12,8 @@
 /// helpers below are what the rest of the `thunk` module uses at call sites
 /// with fixed dtypes; the custom-op dispatcher uses these generic forms to
 /// enumerate every `DType` uniformly without listing one helper per dtype.
+use rlx_ir::bytes::AlignedCast;
+
 #[inline(always)]
 pub(crate) unsafe fn sl_typed<T>(offset: usize, base: *mut u8, len: usize) -> &'static [T] {
     if offset == usize::MAX {
@@ -45,7 +47,7 @@ macro_rules! arena_slice_accessors {
             if offset == usize::MAX {
                 return &[];
             }
-            unsafe { std::slice::from_raw_parts(base.add(offset) as *const $t, len) }
+            unsafe { std::slice::from_raw_parts(base.add(offset).aligned_cast::<$t>(), len) }
         }
 
         $(#[$attr])*
@@ -54,7 +56,7 @@ macro_rules! arena_slice_accessors {
             if offset == usize::MAX {
                 return &mut [];
             }
-            unsafe { std::slice::from_raw_parts_mut(base.add(offset) as *mut $t, len) }
+            unsafe { std::slice::from_raw_parts_mut(base.add(offset).aligned_cast::<$t>(), len) }
         }
     };
 }

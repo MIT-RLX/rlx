@@ -18,6 +18,7 @@
 //! programmatically.
 
 use criterion::{Criterion, black_box};
+use rlx_ir::bytes::AlignedCast;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -116,7 +117,11 @@ fn run_cumsum_group(c: &mut Criterion, group_name: &str, cfg: &BenchFile) {
         // Seed input.
         let in_off = arena.byte_offset(x);
         unsafe {
-            let p = arena.raw_buf_mut().as_mut_ptr().add(in_off) as *mut f32;
+            let p = arena
+                .raw_buf_mut()
+                .as_mut_ptr()
+                .add(in_off)
+                .aligned_cast::<f32>();
             let mut rng = rlx_ir::Philox4x32::new(11);
             for i in 0..(rows * cols) {
                 *p.add(i) = rng.next_f32();

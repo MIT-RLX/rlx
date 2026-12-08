@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
+use rlx_ir::bytes::AlignedCast;
 
 /// Execute a compiled scan body over `length` steps against a raw arena buffer
 /// `base`. `outer_init_off` / `outer_final_off` are byte offsets into that
@@ -1312,16 +1313,16 @@ pub(crate) fn exec_scan_backward_xs(t: &Thunk, base: *mut u8) {
                     let up_off = *outer_upstream_off + t * cb;
                     match *carry_elem_size {
                         4 => {
-                            let up_ptr = base.add(up_off) as *const f32;
-                            let dc_ptr = dcarry.as_mut_ptr() as *mut f32;
+                            let up_ptr = base.add(up_off).aligned_cast::<f32>();
+                            let dc_ptr = dcarry.as_mut_ptr().aligned_cast::<f32>();
                             let n_elems = cb / 4;
                             for i in 0..n_elems {
                                 *dc_ptr.add(i) += *up_ptr.add(i);
                             }
                         }
                         8 => {
-                            let up_ptr = base.add(up_off) as *const f64;
-                            let dc_ptr = dcarry.as_mut_ptr() as *mut f64;
+                            let up_ptr = base.add(up_off).aligned_cast::<f64>();
+                            let dc_ptr = dcarry.as_mut_ptr().aligned_cast::<f64>();
                             let n_elems = cb / 8;
                             for i in 0..n_elems {
                                 *dc_ptr.add(i) += *up_ptr.add(i);
@@ -2719,8 +2720,10 @@ pub unsafe fn execute_gated_delta_net_backward_f32(
 
                 // Scatter back. Heads write disjoint slots, so the raw pointer
                 // is sound across the parallel range.
-                let packed =
-                    std::slice::from_raw_parts_mut(out_ptr.get() as *mut f32, layout.total_elems());
+                let packed = std::slice::from_raw_parts_mut(
+                    out_ptr.get().aligned_cast::<f32>(),
+                    layout.total_elems(),
+                );
                 for ti in 0..s {
                     let dstv = bi * s * hs_n + ti * hs_n + hi * n;
                     let srcv = ti * n;

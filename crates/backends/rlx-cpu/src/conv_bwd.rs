@@ -4,6 +4,8 @@
 
 //! 2-D conv backward kernels shared by CPU thunks and Metal host fallback.
 
+use rlx_ir::bytes::AlignedCast;
+
 #[allow(clippy::too_many_arguments)]
 fn im2col(
     x: &[f32],
@@ -160,7 +162,7 @@ pub unsafe fn execute_conv2d_backward_input_f32(
     let dx_stride_n = c_in * h * w_in;
     let dx_stride_g = c_in_per_g * h * w_in;
 
-    let base_f = base as *mut f32;
+    let base_f = base.aligned_cast::<f32>();
     unsafe {
         let dys = std::slice::from_raw_parts(base_f.add(dy / 4), n * c_out * h_out * w_out);
         let ws = std::slice::from_raw_parts(base_f.add(w / 4), c_out * c_in_per_g * kh * kw);
@@ -263,7 +265,7 @@ pub unsafe fn execute_conv2d_backward_weight_f32(
     let dy_stride_g = c_out_per_g * h_out * w_out;
     let dw_stride_g = c_out_per_g * c_in_per_g * kh * kw;
 
-    let base_f = base as *mut f32;
+    let base_f = base.aligned_cast::<f32>();
     unsafe {
         let xs = std::slice::from_raw_parts(base_f.add(x / 4), n * c_in * h * w);
         let dys = std::slice::from_raw_parts(base_f.add(dy / 4), n * c_out * h_out * w_out);

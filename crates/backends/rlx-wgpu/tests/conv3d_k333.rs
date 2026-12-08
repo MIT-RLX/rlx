@@ -11,6 +11,7 @@
 //!
 //! One test: the switches are process-wide overrides.
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{DType, Graph, Op, Shape};
 use rlx_wgpu::backend::WgpuExecutable;
 
@@ -23,7 +24,11 @@ fn cpu_run(g: &Graph, inputs: &[(&str, &[f32])]) -> Vec<f32> {
             let data = inputs.iter().find(|(n, _)| n == name).unwrap().1;
             let off = arena.byte_offset(node.id);
             unsafe {
-                let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+                let p = arena
+                    .raw_buf_mut()
+                    .as_mut_ptr()
+                    .add(off)
+                    .aligned_cast::<f32>();
                 std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
             }
         }
@@ -33,7 +38,7 @@ fn cpu_run(g: &Graph, inputs: &[(&str, &[f32])]) -> Vec<f32> {
     let n = g.shape(out).num_elements().unwrap();
     let off = arena.byte_offset(out);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
         (0..n).map(|i| *p.add(i)).collect()
     }
 }

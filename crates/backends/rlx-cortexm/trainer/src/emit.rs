@@ -112,6 +112,19 @@ fn push_typed_slice(s: &mut String, name: &str, ty: &str, sl: crate::blob::Slice
     // out the f32 + i32 regions first at 4-aligned offsets, then i8
     // (no alignment requirement). `byte_len == n_elems * elem_size`
     // for these types so reading n_elems is correct.
+    // A `static` initializer can't call `rlx_ir::bytes::AlignedCast` (not
+    // `const`), so the alignment the cast relies on is proven at compile time
+    // instead and the lint is allowed for exactly this item.
+    if ty != "i8" {
+        s.push_str(&format!(
+            "const _: () = assert!(\n    \
+                 {off} % core::mem::align_of::<{ty}>() == 0\n        \
+                 && core::mem::align_of::<AlignedBlob>() >= core::mem::align_of::<{ty}>()\n\
+             );\n\
+             #[allow(clippy::cast_ptr_alignment)] // proven by the assert above\n",
+            off = sl.byte_off,
+        ));
+    }
     s.push_str(&format!(
         "pub static {name}: &[{ty}] =\n\
              unsafe {{ core::slice::from_raw_parts(BLOB.as_ptr().add({off}) as *const {ty}, {n}) }};\n",

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
+use rlx_ir::bytes::AlignedCast;
 
 /// Execute a thunk schedule on a raw arena buffer.
 /// Fastest executor: call pre-compiled closures sequentially.
@@ -22,7 +23,7 @@ pub fn execute_compiled(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             for (i, f) in schedule.compiled_fns.iter().enumerate() {
                 f(base);
                 let cur: Vec<f32> =
-                    unsafe { std::slice::from_raw_parts(base.add(off) as *const f32, len) }
+                    unsafe { std::slice::from_raw_parts(base.add(off).aligned_cast::<f32>(), len) }
                         .to_vec();
                 if prev.as_deref() != Some(cur.as_slice()) {
                     let tabs: f64 = cur.iter().map(|&v| v.abs() as f64).sum();
@@ -266,6 +267,65 @@ unsafe fn binary_row_bcast_avx2(
                 _ => unreachable!(),
             };
             _mm256_storeu_ps(o.add(off), res);
+        }
+    }
+}
+
+/// Indices of the `k` largest values of `row`, largest first; equal values
+/// keep ascending index order (ONNX `TopK` and the repeated-argmax kernel
+/// agree on this). NaN ranks below every number, as the strict `>` scan never
+/// selects it over one. `k > row.len()` pads with index 0 like the scan.
+pub(crate) fn topk_desc_indices(row: &[f32], k: usize) -> Vec<usize> {
+    let key = |i: usize| {
+        let v = row[i];
+        if v.is_nan() { f32::NEG_INFINITY } else { v }
+    };
+    let cmp = |a: &usize, b: &usize| key(*b).partial_cmp(&key(*a)).unwrap().then(a.cmp(b));
+    let mut idx: Vec<usize> = (0..row.len()).collect();
+    let take = k.min(idx.len());
+    if take > 0 && take < idx.len() {
+        idx.select_nth_unstable_by(take - 1, cmp);
+        idx.truncate(take);
+    }
+    idx.sort_unstable_by(cmp);
+    idx.resize(k, 0);
+    idx
+}
+
+#[cfg(test)]
+mod topk_select_tests {
+    use super::topk_desc_indices;
+
+    /// The repeated-argmax kernel the selection replaces for large k.
+    fn reference(row: &[f32], k: usize) -> Vec<usize> {
+        let mut buf = row.to_vec();
+        (0..k)
+            .map(|_| {
+                let (mut bi, mut bv) = (0usize, buf[0]);
+                for (i, &v) in buf.iter().enumerate().skip(1) {
+                    if v > bv {
+                        bv = v;
+                        bi = i;
+                    }
+                }
+                buf[bi] = f32::NEG_INFINITY;
+                bi
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_repeated_argmax_with_ties() {
+        let mut s = 12345u64;
+        for &(n, k) in &[(1000usize, 37usize), (5000, 300), (257, 256), (4096, 17)] {
+            // Few distinct values so ties are common.
+            let row: Vec<f32> = (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s >> 33) % 50) as f32 * 0.25 - 3.0
+                })
+                .collect();
+            assert_eq!(topk_desc_indices(&row, k), reference(&row, k), "n={n} k={k}");
         }
     }
 }
@@ -698,7 +758,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
         let thunk = unsafe { thunks.get_unchecked(i) };
         if let Some((woff, wlen)) = watch {
             let cur: Vec<f32> =
-                unsafe { std::slice::from_raw_parts(base.add(woff) as *const f32, wlen) }.to_vec();
+                unsafe { std::slice::from_raw_parts(base.add(woff).aligned_cast::<f32>(), wlen) }
+                    .to_vec();
             if watch_prev.as_deref() != Some(cur.as_slice()) {
                 let tabs: f64 = cur.iter().map(|&v| v.abs() as f64).sum();
                 eprintln!(
@@ -1552,16 +1613,16 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 let up_off = *outer_upstream_off + t * cb;
                                 match *carry_elem_size {
                                     4 => {
-                                        let up_ptr = base.add(up_off) as *const f32;
-                                        let dc_ptr = dcarry.as_mut_ptr() as *mut f32;
+                                        let up_ptr = base.add(up_off).aligned_cast::<f32>();
+                                        let dc_ptr = dcarry.as_mut_ptr().aligned_cast::<f32>();
                                         let n_elems = cb / 4;
                                         for i in 0..n_elems {
                                             *dc_ptr.add(i) += *up_ptr.add(i);
                                         }
                                     }
                                     8 => {
-                                        let up_ptr = base.add(up_off) as *const f64;
-                                        let dc_ptr = dcarry.as_mut_ptr() as *mut f64;
+                                        let up_ptr = base.add(up_off).aligned_cast::<f64>();
+                                        let dc_ptr = dcarry.as_mut_ptr().aligned_cast::<f64>();
                                         let n_elems = cb / 8;
                                         for i in 0..n_elems {
                                             *dc_ptr.add(i) += *up_ptr.add(i);
@@ -4163,11 +4224,36 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 let k = *k as usize;
                 unsafe {
                     let inp = sl(*src, base, outer * axis_dim);
+                    // Large k (keypoint detectors take thousands of maxima of a
+                    // whole score map: ALIKED picks 4096 of 640k): partial
+                    // selection, O(axis_dim + k log k) per row, instead of the
+                    // repeated argmax below (O(k * axis_dim): 3.5 s there).
+                    let large_k = k > 16 && axis_dim > 64;
+                    if large_k && *indices_i64 != 0 {
+                        let out = sl_mut_i64(*dst, base, outer * k);
+                        for o in 0..outer {
+                            let r = topk_desc_indices(&inp[o * axis_dim..(o + 1) * axis_dim], k);
+                            for (ki, &i) in r.iter().enumerate() {
+                                out[o * k + ki] = i as i64;
+                            }
+                        }
+                    } else if large_k {
+                        let out = sl_mut(*dst, base, outer * k);
+                        for o in 0..outer {
+                            let r = topk_desc_indices(&inp[o * axis_dim..(o + 1) * axis_dim], k);
+                            for (ki, &i) in r.iter().enumerate() {
+                                out[o * k + ki] = i as f32;
+                            }
+                        }
+                        if let Some(cap) = schedule.moe_topk_capture.as_ref() {
+                            cap.push_topk_f32(&out[..outer * k], axis_dim);
+                        }
+                    }
                     // Repeated argmax with masking. O(k * axis_dim) per row;
-                    // good enough for small k (MoE typical k=2–8). For larger
-                    // k a partial heap would win.
-                    let mut row_buf: Vec<f32> = vec![0.0; axis_dim];
-                    if *indices_i64 != 0 {
+                    // fast for small k (MoE typical k=2–8).
+                    let mut row_buf: Vec<f32> = if large_k { Vec::new() } else { vec![0.0; axis_dim] };
+                    if large_k {
+                    } else if *indices_i64 != 0 {
                         let out = sl_mut_i64(*dst, base, outer * k);
                         for o in 0..outer {
                             row_buf.copy_from_slice(&inp[o * axis_dim..(o + 1) * axis_dim]);
@@ -4487,7 +4573,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 unsafe {
                     let x_ptr = base.add(*x) as *const i8;
                     let w_ptr = base.add(*w) as *const i8;
-                    let bias_ptr = base.add(*bias) as *const i32;
+                    let bias_ptr = base.add(*bias).aligned_cast::<i32>();
                     let out_ptr = base.add(*out) as *mut i8;
                     for ni in 0..n {
                         for co in 0..c_out {

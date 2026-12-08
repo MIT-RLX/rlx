@@ -4,6 +4,8 @@
 
 //! Verify Metal sgemm matches a CPU reference + measure throughput.
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(target_os = "macos")]
 fn main() {
     use rlx_metal::blas::metal_sgemm;
@@ -88,7 +90,11 @@ fn main() {
 
         // Check correctness
         let c_gpu: &[f32] = unsafe {
-            let ptr = (buffer.contents() as *const u8).add(c_off) as *const f32;
+            let ptr = buffer
+                .contents()
+                .cast::<u8>()
+                .add(c_off)
+                .aligned_cast::<f32>();
             std::slice::from_raw_parts(ptr, m * n)
         };
         let max_err = c_ref

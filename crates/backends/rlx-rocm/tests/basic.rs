@@ -9,6 +9,7 @@
 //! libloading, so unit-test runs on those machines just no-op. On a
 //! real ROCm box the same tests dispatch and assert on actual GPU output.
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::op::{Activation, BinaryOp};
 use rlx_ir::quant::QuantScheme;
 use rlx_ir::{DType, Graph, GraphExt, Shape};
@@ -636,7 +637,7 @@ fn run_slots_matches_run_single_output() {
     assert_eq!(slots.len(), 1);
     let (byte_off, len) = slots[0];
     assert!(!exe.arena_ptr().is_null());
-    let ptr = unsafe { exe.arena_ptr().add(byte_off) as *const f32 };
+    let ptr = unsafe { exe.arena_ptr().add(byte_off).aligned_cast::<f32>() };
     let got = unsafe { std::slice::from_raw_parts(ptr, len) };
     assert!(
         close(got, &via_run, 1e-5),

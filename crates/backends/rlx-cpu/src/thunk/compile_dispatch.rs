@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
+use rlx_ir::bytes::AlignedCast;
 
 /// Compile graph into thunk schedule.
 pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
@@ -1866,8 +1867,8 @@ pub fn compile_thunks_with_rng(
                     Arc::new(move |base: *mut u8| unsafe {
                         let out = sl_mut(dst, base, len);
                         if src != dst {
-                            let src_ptr = base.add(src) as *const f32;
-                            let dst_ptr = base.add(dst) as *mut f32;
+                            let src_ptr = base.add(src).aligned_cast::<f32>();
+                            let dst_ptr = base.add(dst).aligned_cast::<f32>();
                             if src_ptr != dst_ptr {
                                 std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, len);
                             }
@@ -2004,8 +2005,8 @@ pub fn compile_thunks_with_rng(
                         if src == dst || len == 0 {
                             return;
                         }
-                        let src_ptr = base.add(src) as *const f32;
-                        let dst_ptr = base.add(dst) as *mut f32;
+                        let src_ptr = base.add(src).aligned_cast::<f32>();
+                        let dst_ptr = base.add(dst).aligned_cast::<f32>();
                         if src_ptr == dst_ptr {
                             return;
                         }

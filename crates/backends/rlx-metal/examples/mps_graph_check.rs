@@ -8,6 +8,8 @@
 //!
 //! cargo run --example mps_graph_check --release -p rlx-metal
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(target_os = "macos")]
 fn main() {
     use rlx_metal::device::metal_device;
@@ -83,7 +85,11 @@ fn main() {
     );
 
     let c: &[f32] = unsafe {
-        let p = (buffer.contents() as *const u8).add(out_off) as *const f32;
+        let p = buffer
+            .contents()
+            .cast::<u8>()
+            .add(out_off)
+            .aligned_cast::<f32>();
         std::slice::from_raw_parts(p, m * n)
     };
     let max_err = expected

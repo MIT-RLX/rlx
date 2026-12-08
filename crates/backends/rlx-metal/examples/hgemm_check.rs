@@ -5,6 +5,8 @@
 //! Verify half-precision matmul kernel correctness + measure throughput.
 //! cargo run --release --example hgemm_check -p rlx-metal
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(target_os = "macos")]
 fn main() {
     use half::f16;
@@ -126,7 +128,11 @@ fn main() {
         let avg_ms = elapsed * 1000.0 / n_iter as f64;
 
         let c_gpu_f16: &[f16] = unsafe {
-            let ptr = (buffer.contents() as *const u8).add(c_off) as *const f16;
+            let ptr = buffer
+                .contents()
+                .cast::<u8>()
+                .add(c_off)
+                .aligned_cast::<f16>();
             std::slice::from_raw_parts(ptr, m * n)
         };
         let max_err: f32 = c_ref

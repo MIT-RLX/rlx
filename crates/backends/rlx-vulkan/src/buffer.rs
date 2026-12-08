@@ -10,6 +10,7 @@
 use crate::device::{VulkanDevice, vulkan_device};
 use ash::vk;
 use rlx_compile::memory::MemoryPlan;
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{DType, Graph, NodeId, Op};
 use std::collections::{HashMap, HashSet};
 
@@ -884,9 +885,9 @@ impl Arena {
         let n = data.len().min(cap);
         unsafe {
             let dst = if w {
-                self.mapped_for_weight(true).add(off) as *mut f32
+                self.mapped_for_weight(true).add(off).aligned_cast::<f32>()
             } else {
-                self.act_ptr(off) as *mut f32
+                self.act_ptr(off).aligned_cast::<f32>()
             };
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst, n);
         }
@@ -920,9 +921,9 @@ impl Arena {
         let mut out = vec![0.0f32; n];
         unsafe {
             let src = if w {
-                self.mapped_for_weight(true).add(off) as *const f32
+                self.mapped_for_weight(true).add(off).aligned_cast::<f32>()
             } else {
-                self.act_ptr(off) as *const f32
+                self.act_ptr(off).aligned_cast::<f32>()
             };
             std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
         }
@@ -998,7 +999,7 @@ impl Arena {
                 let mut out = vec![0.0f32; n];
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        st.mapped.add(r.dst_offset as usize) as *const f32,
+                        st.mapped.add(r.dst_offset as usize).aligned_cast::<f32>(),
                         out.as_mut_ptr(),
                         n,
                     );
@@ -1052,7 +1053,7 @@ impl Arena {
         });
         let mut out = vec![0.0f32; n];
         unsafe {
-            std::ptr::copy_nonoverlapping(st.mapped as *const f32, out.as_mut_ptr(), n);
+            std::ptr::copy_nonoverlapping(st.mapped.aligned_cast::<f32>(), out.as_mut_ptr(), n);
         }
         out
     }
@@ -1190,11 +1191,11 @@ impl Arena {
         if dw || sw {
             // Weight involved — use separate paths.
             unsafe {
-                let src_p = self.mapped_for_weight(sw).add(soff) as *const f32;
+                let src_p = self.mapped_for_weight(sw).add(soff).aligned_cast::<f32>();
                 let dst_p = if dw {
-                    self.mapped_for_weight(true).add(doff) as *mut f32
+                    self.mapped_for_weight(true).add(doff).aligned_cast::<f32>()
                 } else {
-                    self.act_ptr(doff) as *mut f32
+                    self.act_ptr(doff).aligned_cast::<f32>()
                 };
                 std::ptr::copy_nonoverlapping(src_p, dst_p, n);
             }
@@ -1228,11 +1229,13 @@ impl Arena {
         let bytes = n * 4;
         if dw || sw {
             unsafe {
-                let src_p = self.mapped_for_weight(sw).add(sbyte) as *const f32;
+                let src_p = self.mapped_for_weight(sw).add(sbyte).aligned_cast::<f32>();
                 let dst_p = if dw {
-                    self.mapped_for_weight(true).add(dbyte) as *mut f32
+                    self.mapped_for_weight(true)
+                        .add(dbyte)
+                        .aligned_cast::<f32>()
                 } else {
-                    self.act_ptr(dbyte) as *mut f32
+                    self.act_ptr(dbyte).aligned_cast::<f32>()
                 };
                 std::ptr::copy_nonoverlapping(src_p, dst_p, n);
             }
@@ -1251,14 +1254,17 @@ impl Arena {
                 return out;
             }
             unsafe {
-                let src = self.mapped_for_weight(true).add(byte_off) as *const f32;
+                let src = self
+                    .mapped_for_weight(true)
+                    .add(byte_off)
+                    .aligned_cast::<f32>();
                 std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
             }
         } else if byte_off + n * 4 > self.size {
             return out;
         } else {
             unsafe {
-                let src = self.act_ptr(byte_off) as *const f32;
+                let src = self.act_ptr(byte_off).aligned_cast::<f32>();
                 std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
             }
         }

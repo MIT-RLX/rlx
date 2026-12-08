@@ -10,6 +10,7 @@ use crate::arena::Arena;
 use crate::device::metal_device;
 use crate::kernels::kernels;
 use crate::thunk::{Thunk, ThunkSchedule};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId, Op};
 use rlx_opt::memory;
 use std::collections::HashMap;
@@ -160,8 +161,9 @@ impl MetalExecutable {
             let (g_off, g_len) = slots[1 + i];
             debug_assert_eq!(p_len, g_len, "grad len must match param `{name}`");
             unsafe {
-                let param = std::slice::from_raw_parts_mut(base.add(p_off) as *mut f32, p_len);
-                let grad = std::slice::from_raw_parts(base.add(g_off) as *const f32, g_len);
+                let param =
+                    std::slice::from_raw_parts_mut(base.add(p_off).aligned_cast::<f32>(), p_len);
+                let grad = std::slice::from_raw_parts(base.add(g_off).aligned_cast::<f32>(), g_len);
                 step(name, shape, param, grad);
             }
         }

@@ -10,6 +10,7 @@
 
 use crate::device::metal_device;
 use crate::mtl::Buffer;
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{DType, Graph, NodeId};
 use rlx_opt::memory::MemoryPlan;
 use std::collections::HashMap;
@@ -152,7 +153,7 @@ impl Arena {
         let len = *self.element_counts.get(&id).unwrap_or(&0);
         unsafe {
             let ptr = self.buffer.contents() as *mut u8;
-            std::slice::from_raw_parts_mut(ptr.add(off) as *mut f32, len)
+            std::slice::from_raw_parts_mut(ptr.add(off).aligned_cast::<f32>(), len)
         }
     }
 
@@ -162,7 +163,7 @@ impl Arena {
         let len = *self.element_counts.get(&id).unwrap_or(&0);
         unsafe {
             let ptr = self.buffer.contents() as *const u8;
-            std::slice::from_raw_parts(ptr.add(off) as *const f32, len)
+            std::slice::from_raw_parts(ptr.add(off).aligned_cast::<f32>(), len)
         }
     }
 
@@ -175,18 +176,18 @@ impl Arena {
         unsafe {
             let base = (self.buffer.contents() as *const u8).add(off);
             match dt {
-                DType::F32 => std::slice::from_raw_parts(base as *const f32, len).to_vec(),
+                DType::F32 => std::slice::from_raw_parts(base.aligned_cast::<f32>(), len).to_vec(),
                 DType::F16 => {
-                    let src = std::slice::from_raw_parts(base as *const half::f16, len);
+                    let src = std::slice::from_raw_parts(base.aligned_cast::<half::f16>(), len);
                     src.iter().map(|h| h.to_f32()).collect()
                 }
                 // Host f32-lane interface for interleaved complex storage:
                 // C64 = 2 lanes/elem, C128 = 4 lanes/elem.
                 DType::C64 | DType::C128 => {
                     let lanes = len * (dt.size_bytes() / 4).max(1);
-                    std::slice::from_raw_parts(base as *const f32, lanes).to_vec()
+                    std::slice::from_raw_parts(base.aligned_cast::<f32>(), lanes).to_vec()
                 }
-                _ => std::slice::from_raw_parts(base as *const f32, len).to_vec(),
+                _ => std::slice::from_raw_parts(base.aligned_cast::<f32>(), len).to_vec(),
             }
         }
     }
@@ -202,11 +203,11 @@ impl Arena {
             match dt {
                 DType::F32 => {
                     let len = data.len().min(cap);
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), base.aligned_cast::<f32>(), len);
                 }
                 DType::F16 => {
                     let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut half::f16, len);
+                    let dst = std::slice::from_raw_parts_mut(base.aligned_cast::<half::f16>(), len);
                     if len >= 1 << 20 {
                         use rayon::prelude::*;
                         dst.par_iter_mut()
@@ -224,7 +225,8 @@ impl Arena {
                     // upload cost). Disjoint element writes into the unified-memory
                     // arena → safe + bit-identical to the serial loop.
                     let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut half::bf16, len);
+                    let dst =
+                        std::slice::from_raw_parts_mut(base.aligned_cast::<half::bf16>(), len);
                     if len >= 1 << 20 {
                         use rayon::prelude::*;
                         dst.par_iter_mut()
@@ -242,28 +244,28 @@ impl Arena {
                 // produced stable garbled-token streams from gather/take.
                 DType::I32 => {
                     let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut i32, len);
+                    let dst = std::slice::from_raw_parts_mut(base.aligned_cast::<i32>(), len);
                     for (i, &v) in data.iter().take(len).enumerate() {
                         dst[i] = v as i32;
                     }
                 }
                 DType::I64 => {
                     let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut i64, len);
+                    let dst = std::slice::from_raw_parts_mut(base.aligned_cast::<i64>(), len);
                     for (i, &v) in data.iter().take(len).enumerate() {
                         dst[i] = v as i64;
                     }
                 }
                 DType::U32 => {
                     let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut u32, len);
+                    let dst = std::slice::from_raw_parts_mut(base.aligned_cast::<u32>(), len);
                     for (i, &v) in data.iter().take(len).enumerate() {
                         dst[i] = v as u32;
                     }
                 }
                 DType::I16 => {
                     let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut i16, len);
+                    let dst = std::slice::from_raw_parts_mut(base.aligned_cast::<i16>(), len);
                     for (i, &v) in data.iter().take(len).enumerate() {
                         dst[i] = v as i16;
                     }
@@ -294,13 +296,13 @@ impl Arena {
                 DType::C64 | DType::C128 => {
                     let lane_cap = cap * (dt.size_bytes() / 4).max(1);
                     let len = data.len().min(lane_cap);
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), base.aligned_cast::<f32>(), len);
                 }
                 // F64: two f32 lanes per element when fed via the f32 host path.
                 DType::F64 => {
                     let lane_cap = cap * 2;
                     let len = data.len().min(lane_cap);
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), base.aligned_cast::<f32>(), len);
                 }
             }
         }
@@ -368,8 +370,8 @@ impl Arena {
         unsafe {
             let base = self.buffer.contents() as *mut u8;
             std::ptr::copy(
-                base.add(src_off) as *const f32,
-                base.add(dst_off) as *mut f32,
+                base.add(src_off).aligned_cast::<f32>(),
+                base.add(dst_off).aligned_cast::<f32>(),
                 len,
             );
         }

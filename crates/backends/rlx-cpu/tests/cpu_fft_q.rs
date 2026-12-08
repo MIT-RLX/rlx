@@ -10,6 +10,7 @@
 
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{compile_thunks, execute_thunks};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::fft::{FftNorm, FftQScale};
 use rlx_ir::{DType, Graph, Op, Shape};
 
@@ -27,7 +28,11 @@ fn run(data: &[i32], n: usize, inverse: bool, scale: FftQScale) -> Vec<i32> {
         if let Op::Input { .. } = &node.op {
             let off = arena.byte_offset(node.id);
             unsafe {
-                let p = arena.raw_buf_mut().as_mut_ptr().add(off).cast::<i32>();
+                let p = arena
+                    .raw_buf_mut()
+                    .as_mut_ptr()
+                    .add(off)
+                    .aligned_cast::<i32>();
                 for (i, &v) in data.iter().enumerate() {
                     *p.add(i) = v;
                 }
@@ -37,7 +42,7 @@ fn run(data: &[i32], n: usize, inverse: bool, scale: FftQScale) -> Vec<i32> {
     execute_thunks(&sched, arena.raw_buf_mut());
     let off = arena.byte_offset(g.outputs[0]);
     unsafe {
-        let p = arena.raw_buf_mut().as_ptr().add(off).cast::<i32>();
+        let p = arena.raw_buf_mut().as_ptr().add(off).aligned_cast::<i32>();
         (0..2 * n).map(|i| *p.add(i)).collect()
     }
 }

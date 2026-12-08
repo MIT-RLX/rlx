@@ -1148,6 +1148,25 @@ fn extend_gather_fold_liveness(graph: &Graph, ranges: &mut HashMap<NodeId, (usiz
             ranges.entry(id).and_modify(|r| r.1 = r.1.max(until));
         }
     }
+    // `gather_fold_reads` under `ALL` resolves a Concat table to its inputs
+    // (read in place). A backend that folds with fewer options — rlx-cpu runs
+    // without `concat_tables` / `read_through` — materializes the Concat
+    // (or Transpose) and the step reads the Gather's table as is, so keep
+    // that live too. Otherwise its slot is reused before the fused step
+    // runs, and every such Gather reads the reused bytes.
+    for (&out, fold) in &folds.by_out {
+        let (out_root, _) = resolve_view_root(graph, out);
+        let Some(until) = ranges.get(&out_root).map(|r| r.1) else {
+            continue;
+        };
+        for &g in &fold.gathers {
+            let table = graph.node(g).inputs[0];
+            let (root, _) = resolve_view_root(graph, table);
+            for id in [table, root] {
+                ranges.entry(id).and_modify(|r| r.1 = r.1.max(until));
+            }
+        }
+    }
 }
 
 /// Apply [`crate::fft_fold::fft_folds`] (any length) to the live ranges.
@@ -1591,6 +1610,13 @@ fn pin_host_structure() -> bool {
 
 /// Keep primary data inputs alive through graph end for `Op::Custom("onnx.*")`
 /// thunks that read activations after parallel branches would otherwise reuse slots.
+///
+/// Only the inputs themselves — and the views between each input and the
+/// slot it aliases — are pinned: the thunk reads its inputs, not their
+/// producers (the dequant fallback below pins operand 0 alone for the same
+/// reason). Walking the whole ancestor chain pinned nearly every activation
+/// of a graph whose `onnx.*` thunks sit late in it: 6.4 GB of ALIKED's
+/// 800x800 backbone and decoder stayed resident through the detection head.
 fn extend_custom_op_input_liveness(
     graph: &Graph,
     ranges: &mut HashMap<NodeId, (usize, usize)>,
@@ -1609,7 +1635,9 @@ fn extend_custom_op_input_liveness(
         }
         let n = (*num_inputs as usize).min(node.inputs.len());
         for &input in &node.inputs[..n] {
-            extend_node_chain_liveness_to_end(graph, ranges, input, last_step);
+            extend_view_chain_liveness_to_end(graph, ranges, input, last_step);
+            let (root, _) = resolve_view_root(graph, input);
+            ranges.entry(root).and_modify(|r| r.1 = last_step);
         }
     }
     // Op::DequantMatMul / Op::DequantGroupedMatMul on Metal may fall back to a
@@ -1800,8 +1828,11 @@ fn extend_onnx_duration_epilogue_liveness(
     ranges: &mut HashMap<NodeId, (usize, usize)>,
 ) {
     // Waveform-only graphs still contain duration-loop nodes in IR, but when
-    // duration is not exported we can use normal slot reuse.
-    if !graph_exports_onnx_duration(graph) {
+    // duration is not exported we can use normal slot reuse. Graphs without
+    // a duration loop at all (matchers, detectors with i64 outputs) must not
+    // take this path: it pins every ancestor of every output, i.e. the whole
+    // graph, to the end.
+    if !graph_exports_onnx_duration(graph) || !graph_has_onnx_duration_loop(graph) {
         return;
     }
     let last_step = graph.len();
@@ -1826,6 +1857,17 @@ fn extend_onnx_duration_epilogue_liveness(
             ranges.entry(node.id).and_modify(|r| r.1 = last_step);
         }
     }
+}
+
+/// Whether the graph contains the ONNX duration loop as lowered by the
+/// importer: the fused `ConcatFromSequence` kernels (default) or the
+/// runtime-carry input (`__onnx_import__/duration_carry`).
+fn graph_has_onnx_duration_loop(graph: &Graph) -> bool {
+    graph.nodes().iter().any(|node| match &node.op {
+        Op::Custom { name, .. } => name == "onnx.ConcatFromSequence" || name == "onnx.KittenConcatFromSequence",
+        Op::Param { name } | Op::Input { name } => name.contains("duration_carry"),
+        _ => false,
+    })
 }
 
 fn graph_exports_onnx_duration(graph: &Graph) -> bool {
@@ -2621,7 +2663,12 @@ fn plan_memory_aligned_inner(
         extend_fft_fold_liveness(graph, &mut ranges);
     }
     let mut opts = opts;
-    if graph_exports_onnx_duration(graph) {
+    // Duration-exporting TTS graphs (Kitten/Kokoro) keep the no-reuse fallback.
+    // Gate it on the duration-loop machinery itself, not merely on an i64
+    // output: matchers (LightGlue's `matches0`) and detectors export i64 too,
+    // and disabling reuse there gave every tensor a private slot (7.3 GB arena
+    // instead of a few hundred MB for a 1.2k x 1.5k LightGlue pair).
+    if graph_exports_onnx_duration(graph) && graph_has_onnx_duration_loop(graph) {
         opts.arena_no_reuse = true;
     }
     // Collect buffers that need allocation (skip inputs/params — external)
@@ -3543,6 +3590,29 @@ mod tests {
         let d = dual.input("dur", Shape::new(&[8], DType::I64));
         dual.set_outputs(vec![w2, d]);
         assert!(graph_exports_onnx_duration(&dual));
+        // An i64 output alone is not a duration loop.
+        assert!(!graph_has_onnx_duration_loop(&dual));
+    }
+
+    /// A deep chain with an i64 output (a matcher's match indices) but no
+    /// duration loop keeps normal slot reuse: the arena must not grow with
+    /// the depth of the chain.
+    #[test]
+    fn i64_output_without_duration_loop_reuses_slots() {
+        let f = DType::F32;
+        let n = 1 << 16;
+        let mut g = Graph::new("matcher_like");
+        let x = g.input("x", Shape::new(&[n], f));
+        let mut t = x;
+        for _ in 0..32 {
+            t = g.binary(BinaryOp::Add, t, x, Shape::new(&[n], f));
+        }
+        let idx = g.add_node(Op::Cast { to: DType::I64 }, vec![t], Shape::new(&[n], DType::I64));
+        g.set_outputs(vec![idx]);
+        let plan = plan_memory_native_in_order(&g, 64);
+        // 32 chained f32 activations of 256 KiB: with reuse a handful of slots
+        // suffice; without it the arena would hold all 32 (8 MiB).
+        assert!(plan.arena_size < 8 * n * 4, "arena {} bytes: slots are not reused", plan.arena_size);
     }
 
     /// The reader index answers the matmul-fold question exactly as the

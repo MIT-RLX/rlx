@@ -146,7 +146,7 @@ unsafe fn widen_f16c(row: &[u16], out: &mut [f32]) {
     while i < n {
         // SAFETY: `i + 8 <= row.len() == out.len()`.
         unsafe {
-            let h = _mm_loadu_si128(row.as_ptr().add(i) as *const __m128i);
+            let h = row.as_ptr().add(i).cast::<__m128i>().read_unaligned();
             _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_cvtph_ps(h));
         }
         i += 8;

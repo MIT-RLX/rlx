@@ -18,6 +18,10 @@
 // seq_k ≤ blockDim.x — the key-threads instead build each query's softmax row
 // ONCE cooperatively in shared memory, restoring O(S_q·S_k·D). The original
 // per-key loops are kept as a correctness fallback for seq_k > blockDim.x.
+//
+// rlx-cuda no longer launches this kernel: it takes `attention_bwd_small` for
+// small shapes and the tiled `attention_bwd_stats` + `attention_bwd_rows` pair
+// (end of this file, no sequence bound) for the rest. ROCm still uses it.
 
 #define MAX_HEAD_DIM 128
 #define MAX_ATTN_SEQ 512
@@ -426,6 +430,186 @@ extern "C" __global__ void attention_bwd_small(
             float acc = 0.0f;
             for (unsigned int i = 0; i < seq_q; ++i) acc += sP[i * seq_k + j] * R[i * head_dim + d];
             out[e] = acc;
+        }
+    }
+}
+
+// ── Tiled backward for any sequence length (FlashAttention-2 style) ─────────
+//
+// `attention_bwd` keeps fixed MAX_ATTN_SEQ score rows per thread and, once
+// seq_k exceeds one block, rebuilds the whole softmax matrix per key
+// (O(S_q·S_k²·D)). These two kernels need neither:
+//
+//   1. `attention_bwd_stats` — one warp per query row: an online softmax
+//      over the keys gives lse_i = log Σ_j exp(s_ij) and, when the gradient
+//      is dQ or dK, δ_i = Σ_j P_ij · (dY_i·V_j). Written to `stats_off` as
+//      [B·H·S_q][2] = (lse, δ).
+//   2. `attention_bwd_rows` — one warp per output row (a query for dQ, a key
+//      for dK / dV), lanes across head_dim, so the K / Q / dY rows it walks
+//      are read coalesced. P_ij = exp(s_ij − lse_i) is rebuilt from the
+//      statistics; dS_ij = P_ij (dY_i·V_j − δ_i) · scale.
+//
+// Total work O(S_q·S_k·D) per gradient, no sequence bound. Masks and the
+// "≤ −1e30 is excluded" convention match `attention_bwd`. Launch both with
+// 256 threads (8 warps): grid (B·H, ceil(rows / 8)).
+
+#define ROWS_LANE_CHUNKS 4 // head_dim tile = 32 · ROWS_LANE_CHUNKS = 128
+
+__device__ inline float warp_sum(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += SMALL_ATTN_SHFL_XOR(v, off);
+    return v;
+}
+
+// Σ_d a[d]·b[d] over the whole head, lanes striding by 32, reduced across
+// the warp (every lane gets the sum).
+__device__ inline float warp_dot(const float* a, const float* b, unsigned int head_dim, unsigned int lane) {
+    float s = 0.0f;
+    for (unsigned int d = lane; d < head_dim; d += 32u) s += a[d] * b[d];
+    return warp_sum(s);
+}
+
+extern "C" __global__ void attention_bwd_stats(
+    float* arena,
+    unsigned int batch,
+    unsigned int heads,
+    unsigned int seq_q,
+    unsigned int seq_k,
+    unsigned int head_dim,
+    unsigned int q_off,
+    unsigned int k_off,
+    unsigned int v_off,
+    unsigned int dy_off,
+    unsigned int stats_off,
+    unsigned int mask_off,
+    unsigned int mask_kind,
+    unsigned int scale_bits,
+    unsigned int window,
+    unsigned int need_delta
+) {
+    unsigned int bh = blockIdx.x;
+    if (bh >= batch * heads) return;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int qi = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (qi >= seq_q) return; // whole warp exits together
+    float scale = __int_as_float((int)scale_bits);
+    const float* Q = arena + q_off + (bh * seq_q + qi) * head_dim;
+    const float* dY = arena + dy_off + (bh * seq_q + qi) * head_dim;
+    const float* K = arena + k_off + bh * seq_k * head_dim;
+    const float* V = arena + v_off + bh * seq_k * head_dim;
+
+    // Online softmax over keys: running max m, normaliser l, and the
+    // P-weighted dP sum a (all relative to m).
+    float m = -3.4e38f, l = 0.0f, a = 0.0f;
+    for (unsigned int kj = 0; kj < seq_k; ++kj) {
+        float s = warp_dot(Q, K + kj * head_dim, head_dim, lane) * scale;
+        s = mask_score(s, qi, kj, bh, seq_q, seq_k, mask_kind, mask_off, window, arena);
+        float dp = need_delta ? warp_dot(dY, V + kj * head_dim, head_dim, lane) : 0.0f;
+        if (s <= -1e30f) continue;
+        if (s > m) {
+            float r = expf(m - s);
+            l = l * r + 1.0f;
+            a = a * r + dp;
+            m = s;
+        } else {
+            float e = expf(s - m);
+            l += e;
+            a += e * dp;
+        }
+    }
+    if (lane == 0u) {
+        float* st = arena + stats_off + 2u * (bh * seq_q + qi);
+        st[0] = (l > 0.0f) ? m + logf(l) : 3.4e38f; // +inf-like: every P_ij = 0
+        st[1] = (l > 0.0f) ? a / l : 0.0f;
+    }
+}
+
+extern "C" __global__ void attention_bwd_rows(
+    float* arena,
+    unsigned int batch,
+    unsigned int heads,
+    unsigned int seq_q,
+    unsigned int seq_k,
+    unsigned int head_dim,
+    unsigned int q_off,
+    unsigned int k_off,
+    unsigned int v_off,
+    unsigned int dy_off,
+    unsigned int out_off,
+    unsigned int stats_off,
+    unsigned int mask_off,
+    unsigned int mask_kind,
+    unsigned int scale_bits,
+    unsigned int window,
+    unsigned int wrt
+) {
+    unsigned int bh = blockIdx.x;
+    if (bh >= batch * heads) return;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int row = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    unsigned int rows = (wrt == 0u) ? seq_q : seq_k;
+    if (row >= rows) return; // whole warp exits together
+    float scale = __int_as_float((int)scale_bits);
+    const float* Qb = arena + q_off + bh * seq_q * head_dim;
+    const float* Kb = arena + k_off + bh * seq_k * head_dim;
+    const float* Vb = arena + v_off + bh * seq_k * head_dim;
+    const float* dYb = arena + dy_off + bh * seq_q * head_dim;
+    const float* St = arena + stats_off + 2u * bh * seq_q;
+    float* out = arena + out_off + (bh * rows + row) * head_dim;
+
+    // head_dim in tiles of 32·ROWS_LANE_CHUNKS; each lane owns columns
+    // d0 + lane + 32·c. Beyond one tile the scores are recomputed per tile.
+    for (unsigned int d0 = 0; d0 < head_dim; d0 += 32u * ROWS_LANE_CHUNKS) {
+        float acc[ROWS_LANE_CHUNKS];
+        for (unsigned int c = 0; c < ROWS_LANE_CHUNKS; ++c) acc[c] = 0.0f;
+
+        if (wrt == 0u) {
+            // dQ_i = Σ_j dS_ij · K_j
+            unsigned int qi = row;
+            const float* Q = Qb + qi * head_dim;
+            const float* dY = dYb + qi * head_dim;
+            float lse = St[2u * qi], delta = St[2u * qi + 1u];
+            for (unsigned int kj = 0; kj < seq_k; ++kj) {
+                const float* K = Kb + kj * head_dim;
+                float s = warp_dot(Q, K, head_dim, lane) * scale;
+                s = mask_score(s, qi, kj, bh, seq_q, seq_k, mask_kind, mask_off, window, arena);
+                float dp = warp_dot(dY, Vb + kj * head_dim, head_dim, lane);
+                float p = (s <= -1e30f) ? 0.0f : expf(s - lse);
+                float ds = p * (dp - delta) * scale;
+                for (unsigned int c = 0; c < ROWS_LANE_CHUNKS; ++c) {
+                    unsigned int d = d0 + lane + 32u * c;
+                    if (d < head_dim) acc[c] += ds * K[d];
+                }
+            }
+        } else {
+            // dV_j = Σ_i P_ij · dY_i;   dK_j = Σ_i dS_ij · Q_i
+            unsigned int kj = row;
+            const float* K = Kb + kj * head_dim;
+            const float* V = Vb + kj * head_dim;
+            for (unsigned int qi = 0; qi < seq_q; ++qi) {
+                const float* Q = Qb + qi * head_dim;
+                const float* dY = dYb + qi * head_dim;
+                float s = warp_dot(Q, K, head_dim, lane) * scale;
+                s = mask_score(s, qi, kj, bh, seq_q, seq_k, mask_kind, mask_off, window, arena);
+                float p = (s <= -1e30f) ? 0.0f : expf(s - St[2u * qi]);
+                float w;
+                const float* R;
+                if (wrt == 2u) {
+                    w = p;
+                    R = dY;
+                } else {
+                    float dp = warp_dot(dY, V, head_dim, lane);
+                    w = p * (dp - St[2u * qi + 1u]) * scale;
+                    R = Q;
+                }
+                for (unsigned int c = 0; c < ROWS_LANE_CHUNKS; ++c) {
+                    unsigned int d = d0 + lane + 32u * c;
+                    if (d < head_dim) acc[c] += w * R[d];
+                }
+            }
+        }
+        for (unsigned int c = 0; c < ROWS_LANE_CHUNKS; ++c) {
+            unsigned int d = d0 + lane + 32u * c;
+            if (d < head_dim) out[d] = acc[c];
         }
     }
 }

@@ -535,11 +535,29 @@ impl<'a> LowerCtx<'a> {
                     // frame count, runtime shapes) must still materialize: CoreML
                     // has no I64 storage, so bake them as f32 consts (same
                     // convention as promote_int_to_f32 / f32-uniform arenas).
+                    // Only the Dequant* lowerings read the raw bytes
+                    // themselves (`quant_bytes`). An I8/U8 param with any other
+                    // consumer — e.g. `DynQuantMatMul`'s f32 lowering, a plain
+                    // `Cast` — must be a real value, or the program refers to
+                    // a name nothing defines.
+                    let raw_only = !self.graph.outputs.contains(&id)
+                        && self.graph.users(id).iter().all(|&u| {
+                            matches!(
+                                self.graph.node(u).op,
+                                Op::DequantMatMul { .. }
+                                    | Op::DequantMoEWeights { .. }
+                                    | Op::DequantGroupedMatMulMlx { .. }
+                                    | Op::DequantGroupedMatMul { .. }
+                                    | Op::Dequantize { .. }
+                            )
+                        });
                     match *dtype {
-                        DType::I8 | DType::U8 => {
+                        DType::I8 | DType::U8 if raw_only => {
                             // packed quant weight — Dequant* bakes the f32 const
                         }
-                        DType::I64
+                        DType::I8
+                        | DType::U8
+                        | DType::I64
                         | DType::I32
                         | DType::U32
                         | DType::I16
@@ -2081,6 +2099,30 @@ impl<'a> LowerCtx<'a> {
             } else {
                 out_shape.clone()
             };
+            // CoreML features are fp32/fp16/int32/double only, so a Bool (or
+            // int8/uint8) output — e.g. a `Compare` mask — crosses the
+            // interface as fp32 (true→1.0). The runtime reads every output into
+            // an f32 buffer regardless, so callers see the same values.
+            let exposed = if matches!(
+                exposed.dtype(),
+                DType::F32 | DType::F16 | DType::I32 | DType::F64
+            ) {
+                exposed
+            } else {
+                let as_f32 = exposed.clone().with_dtype(DType::F32);
+                let cast = format!("{vname}_iof");
+                self.emit(
+                    "cast",
+                    &cast,
+                    &as_f32,
+                    vec![
+                        ("x", bind_name(&vname)),
+                        ("dtype", bind_value(scalar_str("fp32"))),
+                    ],
+                )?;
+                vname = cast;
+                as_f32
+            };
             output_names.push(vname.clone());
             let (dims, flex_dims) = if self.opts.flexible_inputs {
                 io_dims(&exposed, true)?
@@ -2226,6 +2268,28 @@ impl<'a> LowerCtx<'a> {
 // --------------------------------------------------------------------------
 // proto builders
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod verify_refs_tests {
+    use super::*;
+
+    /// A reference to a value no op produced is rejected with a diagnosis,
+    /// not handed to CoreML as a model it can't parse.
+    #[test]
+    fn dangling_reference_is_caught() {
+        let mut g = Graph::new("dangle");
+        let x = g.input("x", Shape::new(&[2], DType::F32));
+        g.set_outputs(vec![x]);
+        let params = std::collections::HashMap::new();
+        let typed = TypedParams::new();
+        let ctx = LowerCtx::new(&g, &params, &typed, LowerOptions::default());
+        let msg = ctx
+            .verify_refs(&["never_defined".to_string()])
+            .expect_err("an undefined block output must be an error")
+            .to_string();
+        assert!(msg.contains("dangling reference"), "got: {msg}");
+    }
+}
 
 #[cfg(test)]
 mod narrow_fold_tests {

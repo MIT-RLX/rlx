@@ -5,6 +5,8 @@
 //! NCHW im2col in `[M, C·kH·kW]` row layout (`M = N · H_out · W_out`).
 
 /// im2col in `[M, C·kH·kW]` row layout (`M = N · H_out · W_out`).
+use rlx_ir::bytes::AlignedCast;
+
 #[allow(clippy::too_many_arguments)]
 pub fn im2col_rows_layout(
     x: &[f32],
@@ -154,7 +156,7 @@ pub unsafe fn execute_im2col_rows_layout(
         } else {
             n_eff * per_batch
         };
-        let xs = std::slice::from_raw_parts(base.add(x_off) as *const f32, x_floats);
+        let xs = std::slice::from_raw_parts(base.add(x_off).aligned_cast::<f32>(), x_floats);
         let n = if n == 0 {
             xs.len() / per_batch.max(1)
         } else {
@@ -162,7 +164,7 @@ pub unsafe fn execute_im2col_rows_layout(
         };
         let m = n * h_out as usize * w_out as usize;
         let k = c_in * kh as usize * kw as usize;
-        let cols = std::slice::from_raw_parts_mut(base.add(col_off) as *mut f32, m * k);
+        let cols = std::slice::from_raw_parts_mut(base.add(col_off).aligned_cast::<f32>(), m * k);
         im2col_rows_layout(
             xs,
             cols,

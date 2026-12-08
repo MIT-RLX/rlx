@@ -12,6 +12,7 @@
 
 #![cfg(rlx_mlx_host)]
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::op::BinaryOp;
 use rlx_ir::{DType, Graph, Shape};
 use rlx_mlx::{MlxExecutable, MlxMode};
@@ -1584,7 +1585,7 @@ fn run_slots_writes_into_arena() {
 
     let arena = exe.arena_ptr();
     let got: Vec<f32> =
-        unsafe { std::slice::from_raw_parts(arena.add(off) as *const f32, n).to_vec() };
+        unsafe { std::slice::from_raw_parts(arena.add(off).aligned_cast::<f32>(), n).to_vec() };
     let want = expected_output(&xs, &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &[1.0, 2.0, 3.0, 4.0]);
     assert!(
         close(&got, &want, 1e-5),

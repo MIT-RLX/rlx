@@ -725,7 +725,14 @@ pub(crate) fn exec_attention_backward(t: &Thunk, base: *mut u8) {
             let v_data = sl(*v, base, k_len);
             let dy_data = sl(*dy, base, q_len);
             let out_data = sl_mut(*out, base, out_len);
-            let mask_data: &[f32] = if *mask != 0 {
+            // Whether there is a mask is the mask kind's call: offset 0 is a
+            // valid arena slot (the first input often lands there), and
+            // reading it as "no mask" silently dropped an additive bias from
+            // the gradient.
+            let mask_data: &[f32] = if matches!(
+                mask_kind,
+                rlx_ir::op::MaskKind::Custom | rlx_ir::op::MaskKind::Bias
+            ) {
                 let ml = match mask_kind {
                     rlx_ir::op::MaskKind::Custom => b * k_s,
                     rlx_ir::op::MaskKind::Bias => b * nh * q_s * k_s,
@@ -790,7 +797,14 @@ pub(crate) fn exec_attention_backward_all(t: &Thunk, base: *mut u8) {
             let out_q_data = sl_mut(*out_q, base, q_len);
             let out_k_data = sl_mut(*out_k, base, k_len);
             let out_v_data = sl_mut(*out_v, base, k_len);
-            let mask_data: &[f32] = if *mask != 0 {
+            // Whether there is a mask is the mask kind's call: offset 0 is a
+            // valid arena slot (the first input often lands there), and
+            // reading it as "no mask" silently dropped an additive bias from
+            // the gradient.
+            let mask_data: &[f32] = if matches!(
+                mask_kind,
+                rlx_ir::op::MaskKind::Custom | rlx_ir::op::MaskKind::Bias
+            ) {
                 let ml = match mask_kind {
                     rlx_ir::op::MaskKind::Custom => b * k_s,
                     rlx_ir::op::MaskKind::Bias => b * nh * q_s * k_s,

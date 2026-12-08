@@ -25,6 +25,7 @@
 
 use core::arch::x86_64::*;
 use rlx_gguf::q2_dequant::QK2_0;
+use rlx_ir::bytes::AlignedCast;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -113,8 +114,8 @@ unsafe fn dot_avx(w: &[u8], a: &[u8]) -> f32 {
         let acts = a.as_ptr().add(4);
         let mut acc = _mm256_setzero_si256();
         for g in 0..(QK2_0 / 32) {
-            let codes = unpack32(_mm_loadl_epi64(qs.add(g * 8) as *const __m128i));
-            let act = _mm256_loadu_si256(acts.add(g * 32) as *const __m256i);
+            let codes = unpack32(_mm_loadl_epi64(qs.add(g * 8).unaligned_cast::<__m128i>()));
+            let act = _mm256_loadu_si256(acts.add(g * 32).unaligned_cast::<__m256i>());
             acc = _mm256_dpbusd_avx_epi32(acc, codes, act); // u8 codes × i8 acts
         }
         d * dx * (hsum_i32(acc) - xsum) as f32
@@ -132,8 +133,8 @@ unsafe fn dot_avx512(w: &[u8], a: &[u8]) -> f32 {
         let acts = a.as_ptr().add(4);
         let mut acc = _mm256_setzero_si256();
         for g in 0..(QK2_0 / 32) {
-            let codes = unpack32(_mm_loadl_epi64(qs.add(g * 8) as *const __m128i));
-            let act = _mm256_loadu_si256(acts.add(g * 32) as *const __m256i);
+            let codes = unpack32(_mm_loadl_epi64(qs.add(g * 8).unaligned_cast::<__m128i>()));
+            let act = _mm256_loadu_si256(acts.add(g * 32).unaligned_cast::<__m256i>());
             acc = _mm256_dpbusd_epi32(acc, codes, act); // u8 codes × i8 acts
         }
         d * dx * (hsum_i32(acc) - xsum) as f32

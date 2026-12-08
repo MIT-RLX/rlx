@@ -661,12 +661,13 @@ fn lowers_onnx_scatter_nd() {
 }
 
 #[test]
-fn dangling_reference_is_caught() {
+fn quantized_param_outside_dequant_is_materialized() {
     use std::collections::HashMap as Map;
-    // A quantized Param fed to a plain matmul (not a Dequant* op): the
-    // param emits no const, so the matmul would reference an undefined
-    // value. The verify pass must reject this with a clear error rather
-    // than producing a model CoreML can't parse.
+    // A quantized Param fed to a plain op (not a Dequant* op — e.g.
+    // `DynQuantMatMul`'s f32 lowering) used to emit no const, leaving the
+    // matmul referencing an undefined value. It is now baked as its integer
+    // values. (The dangling-reference check itself is unit-tested in
+    // `mil::verify_refs_tests`.)
     let mut g = Graph::new("dangle");
     let x = g.input("x", Shape::new(&[2, 4], DType::F32));
     let w = g.param("W", Shape::new(&[4, 3], DType::F32));
@@ -676,13 +677,7 @@ fn dangling_reference_is_caught() {
     let mut typed: Map<String, (Vec<u8>, DType)> = Map::new();
     typed.insert("W".to_string(), (vec![0u8; 12], DType::I8)); // quantized, no f32
 
-    match lower_graph(&g, &HashMap::new(), &typed) {
-        Err(e) => {
-            let msg = format!("{e}");
-            assert!(msg.contains("dangling reference"), "got: {msg}");
-        }
-        Ok(_) => panic!("expected a dangling-reference error"),
-    }
+    lower_graph(&g, &HashMap::new(), &typed).expect("I8 param materializes");
 }
 
 #[test]

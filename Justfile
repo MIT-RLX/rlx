@@ -668,6 +668,21 @@ test-libm: test-libm-vs-musl
 test-libm-exhaustive:
     cargo test --release -p rlx-libm --test f32_exhaustive -- --ignored --test-threads=1 --nocapture
 
+# Miri over `rlx_ir::bytes`, the one module allowed to widen pointer alignment.
+# Three runs: the host; symbolic alignment (a `Vec<u8>` is only promised
+# align 1, so code that is right by allocator luck fails here); and s390x,
+# big-endian, which is the only way to exercise `decode_le`'s byte-swapping
+# fallback since every host RLX ships on is little-endian. Needs nightly.
+miri-bytes:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # A `CARGO_TARGET_<triple>_RUNNER` (e.g. a cache's test-runner shim)
+    # outranks the runner Miri installs, and would exec the MIR artifact.
+    unset $(env | grep -o '^CARGO_TARGET_[A-Z0-9_]*_RUNNER' || true)
+    cargo +nightly miri test -p rlx-ir --lib bytes::
+    MIRIFLAGS=-Zmiri-symbolic-alignment-check cargo +nightly miri test -p rlx-ir --lib bytes::
+    cargo +nightly miri test -p rlx-ir --lib bytes:: --target s390x-unknown-linux-gnu
+
 # rlx-fpga once claimed `no_std` while depending on std-only rlx-ir, and no
 # gate built it that way, so nothing noticed (GitHub issue #7).
 # no_std crates (rlx-ir core, rlx-cortexm, rlx-fpga) build for bare metal + host tests

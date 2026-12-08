@@ -13,16 +13,16 @@ use crate::device::{
 use crate::host_staging::F32HostSlot;
 use crate::kernels::{
     activation_backward_kernel, ada_layer_norm_backward_kernel, ada_layer_norm_kernel,
-    argmax_kernel, attention_bwd_kernel, attention_bwd_small_kernel, attention_kernel,
-    attention_mma_precise_d128_kernel, attention_mma_precise_kernel, attention_row_kernel,
-    attention_warp_kernel, attention_warp_split_kernel, attention_wmma_d128_kernel,
-    attention_wmma_kernel, axial_rope2d_kernel, batch_elementwise_region_kernel,
-    batch_norm_inference_bwd_beta_kernel, batch_norm_inference_bwd_gamma_kernel,
-    batch_norm_inference_bwd_input_kernel, batch_norm_inference_kernel, binary_broadcast_kernel,
-    binary_c64_kernel, binary_kernel, compare_kernel, complex_cast_kernel,
-    complex_norm_sq_backward_kernel, complex_norm_sq_kernel, concat_group_kernel,
-    conjugate_c64_kernel, conv_bias_act_epilogue_kernel, conv_transpose2d_kernel,
-    conv_transpose3d_kernel, conv1d_kernel, conv2d_backward_input_kernel,
+    argmax_kernel, attention_bwd_rows_kernel, attention_bwd_small_kernel,
+    attention_bwd_stats_kernel, attention_kernel, attention_mma_precise_d128_kernel,
+    attention_mma_precise_kernel, attention_row_kernel, attention_warp_kernel,
+    attention_warp_split_kernel, attention_wmma_d128_kernel, attention_wmma_kernel,
+    axial_rope2d_kernel, batch_elementwise_region_kernel, batch_norm_inference_bwd_beta_kernel,
+    batch_norm_inference_bwd_gamma_kernel, batch_norm_inference_bwd_input_kernel,
+    batch_norm_inference_kernel, binary_broadcast_kernel, binary_c64_kernel, binary_kernel,
+    compare_kernel, complex_cast_kernel, complex_norm_sq_backward_kernel, complex_norm_sq_kernel,
+    concat_group_kernel, conjugate_c64_kernel, conv_bias_act_epilogue_kernel,
+    conv_transpose2d_kernel, conv_transpose3d_kernel, conv1d_kernel, conv2d_backward_input_kernel,
     conv2d_backward_weight_kernel, conv2d_kernel, conv3d_backward_input_kernel,
     conv3d_backward_weight_kernel, conv3d_kernel, copy_kernel, copy_sanitize_kernel,
     cum_scan_kernel, cumscan_row_kernel, cumsum_backward_kernel, cumsum_kernel,
@@ -3148,44 +3148,104 @@ impl CudaExecutable {
                     scale_bits,
                     window,
                     wrt,
+                    stats_off,
                 } => {
-                    // Small shapes (score matrix fits in shared memory) use the
-                    // block-cooperative kernel; keep these bounds in sync with
-                    // SMALL_ATTN_ELEMS / SMALL_ATTN_STAGE in attention_bwd.cu.
-                    let small = seq_q * seq_k <= 4096 && seq_k * (head_dim + 1) <= 2560;
-                    let (kernel, y_blocks) = if small {
-                        (attention_bwd_small_kernel(&self.ctx), 1)
-                    } else {
-                        let seq_axis = if *wrt == 0 { *seq_q } else { *seq_k };
-                        (attention_bwd_kernel(&self.ctx), seq_axis.div_ceil(256))
-                    };
-                    let cfg = LaunchConfig {
-                        grid_dim: (batch * heads, y_blocks, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    let mut launcher = stream.launch_builder(&kernel.function);
-                    launcher
-                        .arg(self.arena.f32_buf_mut())
-                        .arg(batch)
-                        .arg(heads)
-                        .arg(seq_q)
-                        .arg(seq_k)
-                        .arg(head_dim)
-                        .arg(q_off)
-                        .arg(k_off)
-                        .arg(v_off)
-                        .arg(dy_off)
-                        .arg(out_off)
-                        .arg(mask_off)
-                        .arg(mask_kind)
-                        .arg(scale_bits)
-                        .arg(window)
-                        .arg(wrt);
-                    unsafe {
+                    if *stats_off != ATTN_BWD_NO_STATS {
+                        // Tiled: row statistics (lse, δ), then one warp per
+                        // output row. 256 threads = 8 rows per block.
+                        let rows = if *wrt == 0 { *seq_q } else { *seq_k };
+                        let stats = attention_bwd_stats_kernel(&self.ctx);
+                        let cfg = LaunchConfig {
+                            grid_dim: (batch * heads, seq_q.div_ceil(8), 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let need_delta = u32::from(*wrt != 2);
+                        let mut launcher = stream.launch_builder(&stats.function);
                         launcher
-                            .launch(cfg)
-                            .expect("rlx-cuda: attention_bwd launch failed");
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(batch)
+                            .arg(heads)
+                            .arg(seq_q)
+                            .arg(seq_k)
+                            .arg(head_dim)
+                            .arg(q_off)
+                            .arg(k_off)
+                            .arg(v_off)
+                            .arg(dy_off)
+                            .arg(stats_off)
+                            .arg(mask_off)
+                            .arg(mask_kind)
+                            .arg(scale_bits)
+                            .arg(window)
+                            .arg(&need_delta);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: attention_bwd_stats launch failed");
+                        }
+                        let kernel = attention_bwd_rows_kernel(&self.ctx);
+                        let cfg = LaunchConfig {
+                            grid_dim: (batch * heads, rows.div_ceil(8), 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(batch)
+                            .arg(heads)
+                            .arg(seq_q)
+                            .arg(seq_k)
+                            .arg(head_dim)
+                            .arg(q_off)
+                            .arg(k_off)
+                            .arg(v_off)
+                            .arg(dy_off)
+                            .arg(out_off)
+                            .arg(stats_off)
+                            .arg(mask_off)
+                            .arg(mask_kind)
+                            .arg(scale_bits)
+                            .arg(window)
+                            .arg(wrt);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: attention_bwd_rows launch failed");
+                        }
+                    } else {
+                        // Small shapes (score matrix fits in shared memory): the
+                        // block-cooperative kernel, one block per (batch, head).
+                        let kernel = attention_bwd_small_kernel(&self.ctx);
+                        let cfg = LaunchConfig {
+                            grid_dim: (batch * heads, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(batch)
+                            .arg(heads)
+                            .arg(seq_q)
+                            .arg(seq_k)
+                            .arg(head_dim)
+                            .arg(q_off)
+                            .arg(k_off)
+                            .arg(v_off)
+                            .arg(dy_off)
+                            .arg(out_off)
+                            .arg(mask_off)
+                            .arg(mask_kind)
+                            .arg(scale_bits)
+                            .arg(window)
+                            .arg(wrt);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: attention_bwd_small launch failed");
+                        }
                     }
                 }
                 Step::Rope {

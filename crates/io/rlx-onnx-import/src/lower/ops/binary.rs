@@ -89,28 +89,41 @@ pub(super) fn lower_clip(
     node: &BundleNode,
 ) -> Result<bool> {
     let x = ctx.tensor(&node.inputs[0])?;
-    let min_v = node
-        .attrs
-        .get("min")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .or_else(|| {
-            (node.inputs.len() > 1)
-                .then(|| node.inputs[1].as_str())
-                .and_then(|n| ctx.params.get(n).and_then(|v| v.first().copied()))
-        })
-        .unwrap_or(f32::NEG_INFINITY);
-    let max_v = node
-        .attrs
-        .get("max")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .or_else(|| {
-            (node.inputs.len() > 2)
-                .then(|| node.inputs[2].as_str())
-                .and_then(|n| ctx.params.get(n).and_then(|v| v.first().copied()))
-        })
-        .unwrap_or(f32::INFINITY);
+    // A bound is an attribute (opset < 11) or an optional input. Inputs may be
+    // f32 or i64 constants, or shape arithmetic that folds at import time
+    // (ALIKED's deformable conv clamps i64 sample coordinates to
+    // `[0, Cast(H - 1)]`). Reading only f32 params silently dropped i64 bounds
+    // to ±inf, letting negative indices through to `GatherND`.
+    enum Bound {
+        Const(f32),
+        Tensor(HirNodeId),
+    }
+    let bound = |m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, attr: &str, input: usize| -> Result<Option<Bound>> {
+        if let Some(v) = node.attrs.get(attr).and_then(|v| v.as_f64()) {
+            return Ok(Some(Bound::Const(v as f32)));
+        }
+        let Some(name) = node.inputs.get(input).filter(|s| !s.is_empty()) else { return Ok(None) };
+        if let Some(v) = ctx.params.get(name.as_str()).and_then(|v| v.first().copied()) {
+            return Ok(Some(Bound::Const(v)));
+        }
+        if let Some(v) = ctx.i64_params.get(name.as_str()).and_then(|v| v.first().copied()) {
+            return Ok(Some(Bound::Const(v as f32)));
+        }
+        // Integer folding only for integer bounds: a computed FLOAT bound
+        // (ALIKED's deformable-conv offset limit `size / 4` = 6.25 at 25x25)
+        // must not be truncated to an integer — use the runtime tensor.
+        let t = ctx.tensor(name)?;
+        let is_int = matches!(m.shape(t).dtype(), DType::I64 | DType::I32);
+        if is_int
+            && let Some((v, _)) = eval_i64_shaped(ctx, m, name, 0)
+            && v.len() == 1
+        {
+            return Ok(Some(Bound::Const(v[0] as f32)));
+        }
+        Ok(Some(Bound::Tensor(t)))
+    };
+    let min_b = bound(m, ctx, "min", 1)?;
+    let max_b = bound(m, ctx, "max", 2)?;
     // Clip is `Max(Min(x, hi), lo)` with f32 scalar bounds. For an INTEGER input
     // (MOSS clamps the i64 sampled-position count to `[0, k-1]`) `Min(i64, f32)`
     // is a mixed-dtype binary that reads the i64 as f32 garbage — clip in f32 and
@@ -124,8 +137,19 @@ pub(super) fn lower_clip(
         x
     };
     let s = m.shape(x).clone();
-    let min_id = ctx.f32_scalar_param(m, &format!("__clip_min__/{}", node.name), min_v);
-    let max_id = ctx.f32_scalar_param(m, &format!("__clip_max__/{}", node.name), max_v);
+    let operand = |m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, b: Option<Bound>, key: &str, default: f32| -> HirNodeId {
+        match b {
+            Some(Bound::Tensor(t)) if m.shape(t).dtype() == DType::F32 => t,
+            Some(Bound::Tensor(t)) => {
+                let fs = m.shape(t).clone().with_dtype(DType::F32);
+                m.add_node(Op::Cast { to: DType::F32 }, vec![t], fs)
+            }
+            Some(Bound::Const(v)) => ctx.f32_scalar_param(m, &format!("{key}/{}", node.name), v),
+            None => ctx.f32_scalar_param(m, &format!("{key}/{}", node.name), default),
+        }
+    };
+    let min_id = operand(m, ctx, min_b, "__clip_min__", f32::NEG_INFINITY);
+    let max_id = operand(m, ctx, max_b, "__clip_max__", f32::INFINITY);
     let clipped_hi = m.add_node(Op::Binary(BinaryOp::Min), vec![x, max_id], s.clone());
     let id = m.add_node(Op::Binary(BinaryOp::Max), vec![clipped_hi, min_id], s);
     let id = if int_clip {
@@ -344,6 +368,29 @@ pub(super) fn lower_mod(
         _ => output_shape(ctx, node, m, a),
     };
     let attrs = fmod.to_le_bytes().to_vec();
+    // The `onnx.Mod` kernel is element-wise without broadcasting: expand both
+    // operands to the output shape (ALIKED's `indices % W` against a scalar W
+    // otherwise computed only element 0 and left the rest zero).
+    let (a, b) = if s.is_static() && (sa.dims() != s.dims() || sb.dims() != s.dims()) {
+        let target: Vec<i64> = s.dims().iter().map(|d| d.unwrap_static() as i64).collect();
+        let fit = |m: &mut HirMut<'_>, x: HirNodeId, xs: &Shape| -> HirNodeId {
+            if xs.dims() == s.dims() {
+                return x;
+            }
+            // Left-pad the rank with 1s for NumPy broadcasting, then expand.
+            let x = if xs.rank() < s.rank() {
+                let mut dims = vec![1i64; s.rank() - xs.rank()];
+                dims.extend(xs.dims().iter().map(|d| d.unwrap_static() as i64));
+                m.reshape_(x, dims)
+            } else {
+                x
+            };
+            m.expand_(x, target.clone())
+        };
+        (fit(m, a, &sa), fit(m, b, &sb))
+    } else {
+        (a, b)
+    };
     let id = m.add_node(
         Op::Custom {
             name: "onnx.Mod".to_string(),

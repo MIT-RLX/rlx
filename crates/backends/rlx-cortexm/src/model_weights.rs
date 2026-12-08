@@ -18,20 +18,50 @@ const BLOB: &[u8] = &ALIGNED.0;
 
 pub static CONV1_W: &[i8] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(448) as *const i8, 72) };
+const _: () = assert!(
+    312 % core::mem::align_of::<i32>() == 0
+        && core::mem::align_of::<AlignedBlob>() >= core::mem::align_of::<i32>()
+);
+#[allow(clippy::cast_ptr_alignment)] // proven by the assert above
 pub static CONV1_B: &[i32] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(312) as *const i32, 8) };
 pub static CONV2_W: &[i8] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(520) as *const i8, 1152) };
+const _: () = assert!(
+    344 % core::mem::align_of::<i32>() == 0
+        && core::mem::align_of::<AlignedBlob>() >= core::mem::align_of::<i32>()
+);
+#[allow(clippy::cast_ptr_alignment)] // proven by the assert above
 pub static CONV2_B: &[i32] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(344) as *const i32, 16) };
 pub static FC_W: &[i8] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(1672) as *const i8, 4000) };
+const _: () = assert!(
+    408 % core::mem::align_of::<i32>() == 0
+        && core::mem::align_of::<AlignedBlob>() >= core::mem::align_of::<i32>()
+);
+#[allow(clippy::cast_ptr_alignment)] // proven by the assert above
 pub static FC_B: &[i32] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(408) as *const i32, 10) };
+const _: () = assert!(
+    176 % core::mem::align_of::<f32>() == 0
+        && core::mem::align_of::<AlignedBlob>() >= core::mem::align_of::<f32>()
+);
+#[allow(clippy::cast_ptr_alignment)] // proven by the assert above
 pub static CONV1_MULT: &[f32] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(176) as *const f32, 8) };
+const _: () = assert!(
+    208 % core::mem::align_of::<f32>() == 0
+        && core::mem::align_of::<AlignedBlob>() >= core::mem::align_of::<f32>()
+);
+#[allow(clippy::cast_ptr_alignment)] // proven by the assert above
 pub static CONV2_MULT: &[f32] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(208) as *const f32, 16) };
+const _: () = assert!(
+    272 % core::mem::align_of::<f32>() == 0
+        && core::mem::align_of::<AlignedBlob>() >= core::mem::align_of::<f32>()
+);
+#[allow(clippy::cast_ptr_alignment)] // proven by the assert above
 pub static FC_MULT: &[f32] =
     unsafe { core::slice::from_raw_parts(BLOB.as_ptr().add(272) as *const f32, 10) };
 

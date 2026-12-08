@@ -28,8 +28,9 @@ fn footprint() -> u64 {
     let mut count = info.len() as u32;
     // SAFETY: a buffer of `count` naturals for TASK_VM_INFO (22).
     unsafe { task_info(mach_task_self(), 22, info.as_mut_ptr(), &mut count) };
-    // The buffer is `i32`s, so the u64 is only 4-byte aligned.
-    unsafe { (info.as_ptr() as *const u64).add(18).read_unaligned() }
+    // The buffer is `i32`s, so the u64 is only 4-byte aligned: read its bytes.
+    let b = rlx_ir::bytes::as_bytes(&info);
+    u64::from_ne_bytes(b[18 * 8..19 * 8].try_into().unwrap())
 }
 
 #[test]

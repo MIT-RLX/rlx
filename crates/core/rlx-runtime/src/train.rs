@@ -2072,7 +2072,7 @@ mod forward_only_tests {
             let (mut m, mut v) = (vec![0.0f32; 16], vec![0.0f32; 16]);
             for step in 1..=3 {
                 grads.set_param("w", &host);
-                let mut sum = vec![0.0f32; 16];
+                let mut sum = [0.0f32; 16];
                 for (i, (x, t, k)) in rows.iter().enumerate() {
                     let k = [*k];
                     let feeds: [(&str, &[f32]); 3] = [("x", x), ("t", t), ("k", &k)];

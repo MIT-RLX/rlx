@@ -15,6 +15,7 @@
 
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{compile_thunks, execute_thunks};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::op::MaskKind;
 use rlx_ir::{DType, Graph, Op, Shape};
 
@@ -85,13 +86,21 @@ fn run(seq: usize, mask: MaskKind) -> f64 {
         };
         let off = arena.byte_offset(node.id);
         unsafe {
-            let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+            let p = arena
+                .raw_buf_mut()
+                .as_mut_ptr()
+                .add(off)
+                .aligned_cast::<f32>();
             std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         }
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let got: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(arena.byte_offset(out)) as *const f32;
+        let p = arena
+            .raw_buf()
+            .as_ptr()
+            .add(arena.byte_offset(out))
+            .aligned_cast::<f32>();
         std::slice::from_raw_parts(p, seq * hs).to_vec()
     };
 

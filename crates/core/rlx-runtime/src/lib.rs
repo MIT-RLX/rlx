@@ -187,6 +187,14 @@ pub fn with_strict_f32<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+// Host I/O writes tensors with `to_le_bytes` (and `.rlxp`/GGUF are
+// little-endian on disk), while backend arenas read them in native order. That
+// agreement only holds on little-endian hosts, so refuse to build elsewhere
+// rather than compute on byte-swapped weights. `rlx_ir::bytes` itself is
+// endian-correct; this is the runtime's assumption, not the decoder's.
+#[cfg(target_endian = "big")]
+compile_error!("rlx-runtime requires a little-endian target");
+
 mod large_alloc;
 pub use large_alloc::LargeUnmapAlloc;
 pub mod aot_cache;

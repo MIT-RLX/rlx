@@ -12,6 +12,7 @@
 
 #![cfg(target_os = "macos")]
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_metal::kernels::kernels;
 use rlx_metal::mtl::{Buffer, Device, MTLResourceOptions, MTLSize};
 
@@ -110,7 +111,11 @@ fn run_metal_dequant(scheme_id: u32, block_bytes: &[u8], num_blocks: u32) -> Vec
 
     let mut out = vec![0.0f32; total_out_elems];
     unsafe {
-        let src = (arena.contents() as *const u8).add(dst_byte_off) as *const f32;
+        let src = arena
+            .contents()
+            .cast::<u8>()
+            .add(dst_byte_off)
+            .aligned_cast::<f32>();
         std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), total_out_elems);
     }
     out

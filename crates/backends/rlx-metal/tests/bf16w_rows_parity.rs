@@ -9,6 +9,7 @@
 
 #![cfg(target_os = "macos")]
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_metal::blas::metal_sgemm_bf16w_small_bufs;
 use rlx_metal::device::metal_device;
 
@@ -25,8 +26,8 @@ fn run(a: &[f32], b: &[u16], m: usize, k: usize, n: usize) -> Vec<f32> {
     let buf = dev.alloc_shared(c_off + m * n * 4);
     unsafe {
         let base = buf.contents() as *mut u8;
-        std::ptr::copy_nonoverlapping(a.as_ptr(), base as *mut f32, a.len());
-        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut u16, b.len());
+        std::ptr::copy_nonoverlapping(a.as_ptr(), base.aligned_cast::<f32>(), a.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off).aligned_cast::<u16>(), b.len());
     }
     let cmd = dev.queue.new_command_buffer();
     {
@@ -40,7 +41,7 @@ fn run(a: &[f32], b: &[u16], m: usize, k: usize, n: usize) -> Vec<f32> {
     cmd.wait_until_completed();
     unsafe {
         std::slice::from_raw_parts(
-            (buf.contents() as *const u8).add(c_off) as *const f32,
+            buf.contents().cast::<u8>().add(c_off).aligned_cast::<f32>(),
             m * n,
         )
         .to_vec()

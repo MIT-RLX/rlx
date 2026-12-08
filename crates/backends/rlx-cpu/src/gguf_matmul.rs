@@ -1336,14 +1336,15 @@ unsafe fn q4k_group32_q8_maddubs_avx2(
     qs: *const u8,
     q8_lo: *const i8,
 ) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
+    use rlx_ir::bytes::AlignedCast;
     use std::arch::x86_64::*;
     unsafe {
-        let qbytes = _mm256_loadu_si256(qs as *const __m256i);
+        let qbytes = _mm256_loadu_si256(qs.unaligned_cast::<__m256i>());
         let mask = _mm256_set1_epi8(0x0F);
         let nib_lo = _mm256_and_si256(qbytes, mask);
         let nib_hi = _mm256_and_si256(_mm256_srli_epi16(qbytes, 4), mask);
-        let y_lo = _mm256_loadu_si256(q8_lo as *const __m256i);
-        let y_hi = _mm256_loadu_si256(q8_lo.add(32) as *const __m256i);
+        let y_lo = _mm256_loadu_si256(q8_lo.unaligned_cast::<__m256i>());
+        let y_hi = _mm256_loadu_si256(q8_lo.add(32).unaligned_cast::<__m256i>());
         (
             _mm256_maddubs_epi16(nib_lo, y_lo),
             _mm256_maddubs_epi16(nib_hi, y_hi),

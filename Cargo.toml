@@ -329,6 +329,11 @@ unnecessary_wraps           = "allow"  # API symmetry > "this could be infallibl
 type_complexity             = "allow"  # IR types are intentionally explicit
 large_enum_variant          = "allow"  # Op enum carries Box<Graph> in CustomFn / Scan
 single_range_in_vec_init    = "allow"  # `vec![0..1]` is fine in tests / scaffolding
+# `ptr as *const f32` from a byte pointer is UB unless the address is aligned,
+# and nothing at the cast says whether it is (GitHub issue #1). Widen through
+# `rlx_ir::bytes` instead: `AlignedCast` (debug-checked), `try_cast_slice`,
+# `decode_le`, or a byte pointer + `read_unaligned`.
+cast_ptr_alignment          = "deny"
 collapsible_if              = "allow"  # nested-if is often more readable in numeric code
 should_implement_trait      = "allow"  # builder methods named like trait methods
 

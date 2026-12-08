@@ -10,6 +10,7 @@ use crate::arena::Arena;
 use crate::device::metal_device;
 use crate::kernels::kernels;
 use crate::thunk::{Thunk, ThunkSchedule};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId, Op};
 use rlx_opt::memory;
 
@@ -47,7 +48,7 @@ impl MetalExecutable {
                 if i < self.input_slots.len() {
                     let (_, off, max_len) = &self.input_slots[i];
                     let len = data.len().min(*max_len);
-                    let dst = buf_ptr.add(*off) as *mut f32;
+                    let dst = buf_ptr.add(*off).aligned_cast::<f32>();
                     std::ptr::copy_nonoverlapping(data.as_ptr(), dst, len);
                 }
             }

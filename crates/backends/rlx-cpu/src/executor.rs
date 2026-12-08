@@ -10,6 +10,7 @@
 
 use crate::arena::Arena;
 use crate::kernels;
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::op::{Activation, BinaryOp, ReduceOp};
 use rlx_ir::{Graph, NodeId, Op};
 use std::collections::HashMap;
@@ -1084,15 +1085,17 @@ pub fn execute(graph: &Graph, arena: &mut Arena, external: &ExternalBuffers) {
                         let (b_ptr, b_len) = arena.raw_ptr(node.inputs[1]);
                         let (x_ptr, x_len) = arena.raw_ptr(node_id);
                         unsafe {
-                            let a_src = std::slice::from_raw_parts(a_ptr as *const f64, a_len / 8);
-                            let b_src = std::slice::from_raw_parts(b_ptr as *const f64, b_len / 8);
+                            let a_src =
+                                std::slice::from_raw_parts(a_ptr.aligned_cast::<f64>(), a_len / 8);
+                            let b_src =
+                                std::slice::from_raw_parts(b_ptr.aligned_cast::<f64>(), b_len / 8);
                             let mut a_scratch = a_src.to_vec();
                             let mut x_buf = b_src.to_vec();
                             let info = crate::blas::dgesv(&mut a_scratch, &mut x_buf, n, nrhs);
                             if info != 0 {
                                 panic!("DenseSolve: singular matrix (info={info})");
                             }
-                            std::slice::from_raw_parts_mut(x_ptr as *mut f64, x_len / 8)
+                            std::slice::from_raw_parts_mut(x_ptr.aligned_cast::<f64>(), x_len / 8)
                                 .copy_from_slice(&x_buf);
                         }
                     }

@@ -14,6 +14,7 @@
 
 #![cfg(target_os = "macos")]
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_metal::kernels::kernels;
 use rlx_metal::mtl::{Buffer, Device, MTLResourceOptions, MTLSize};
 
@@ -112,7 +113,11 @@ fn run_mm(
     let mut out = vec![0f32; m * n];
     unsafe {
         std::ptr::copy_nonoverlapping(
-            (arena.contents() as *const u8).add(dst_u as usize) as *const f32,
+            arena
+                .contents()
+                .cast::<u8>()
+                .add(dst_u as usize)
+                .aligned_cast::<f32>(),
             out.as_mut_ptr(),
             m * n,
         );

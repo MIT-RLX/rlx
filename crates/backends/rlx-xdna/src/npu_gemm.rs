@@ -398,12 +398,11 @@ impl NpuIoF32 {
     /// Reinterprets the f32 slice as i32 (identical 4-byte layout) so the shim's
     /// byte-copy DMA is unchanged; the overlay's MLIR defines the f32 semantics.
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>, XdnaError> {
-        // SAFETY: f32 and i32 share size AND alignment, so this does not raise
-        // the alignment requirement; reinterpreting the bit pattern is exactly
-        // what the byte-level DMA already does. Every 4-byte pattern is a
-        // valid i32.
+        // f32 and i32 share size and alignment, so this cannot fail;
+        // reinterpreting the bit pattern is exactly what the byte-level DMA
+        // already does.
         let as_i32: &[i32] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const i32, input.len()) };
+            rlx_ir::bytes::try_cast_slice(rlx_ir::bytes::as_bytes(input)).expect("f32 → i32 view");
         let out_i32 = self.inner.run(as_i32)?;
         Ok(out_i32.iter().map(|&b| f32::from_bits(b as u32)).collect())
     }

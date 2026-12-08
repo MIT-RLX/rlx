@@ -613,6 +613,7 @@ pub fn inline_subgraph_into(sub: &Graph, captures: &[NodeId], out: &mut Graph) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rlx_ir::bytes::AlignedCast;
     use rlx_ir::op::{Activation, BinaryOp};
     use rlx_ir::{DType, Shape};
 
@@ -879,13 +880,13 @@ mod tests {
         let out_off = arena.byte_offset(out_id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let px = buf.as_mut_ptr().add(x_off) as *mut f32;
+            let px = buf.as_mut_ptr().add(x_off).aligned_cast::<f32>();
             *px.add(0) = 2.0;
             *px.add(1) = 3.0;
         }
         rlx_cpu::thunk::execute_thunks(&sched, arena.raw_buf_mut());
         let got: Vec<f32> = unsafe {
-            let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
             vec![*p.add(0), *p.add(1)]
         };
         let want = [256.0_f32, 6561.0_f32];

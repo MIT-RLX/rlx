@@ -10,6 +10,7 @@
 
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{compile_thunks, execute_thunks};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::op::Activation;
 use rlx_ir::{DType, Graph, Op, Shape};
 use std::time::Instant;
@@ -40,7 +41,11 @@ fn bench_execute_thunks_hotloop() {
             let n = node.shape.num_elements().unwrap();
             let off = arena.byte_offset(node.id);
             unsafe {
-                let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+                let p = arena
+                    .raw_buf_mut()
+                    .as_mut_ptr()
+                    .add(off)
+                    .aligned_cast::<f32>();
                 for i in 0..n {
                     *p.add(i) = ((i as f32) * 0.017).sin() * 0.1;
                 }

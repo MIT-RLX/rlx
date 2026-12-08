@@ -594,6 +594,10 @@ pub(super) fn lower_einsum(
         .map(|n| ctx.tensor(n))
         .collect::<Result<_>>()?;
     let fallback = *inputs.first().context("Einsum needs at least one input")?;
+    if let Some(id) = einsum_as_matmul(m, &equation, &inputs) {
+        ctx.env.insert(node.outputs[0].clone(), id);
+        return Ok(true);
+    }
     // Compute the output shape from the equation + the CONCRETE input shapes (all
     // available here in the lowerer). shape_propagate often can't — its `infer_output`
     // bails if an input isn't yet in its env (e.g. MOSS RoPE's `Einsum('bs,d->bsd',
@@ -624,6 +628,95 @@ pub(super) fn lower_einsum(
     );
     ctx.env.insert(node.outputs[0].clone(), id);
     Ok(true)
+}
+
+/// A two-operand contraction `A, B -> out` as transpose/reshape + one
+/// (batched) matmul + reshape/transpose, so it runs on the matmul kernels
+/// instead of the generic host `onnx.Einsum` loop (ALIKED's
+/// `kcp,pcd->kd` descriptor aggregation: ~300M MACs, seconds on the loop).
+///
+/// Labels split into batch (in A, B and out), M (A and out), N (B and out)
+/// and K (A and B only). Returns `None` — keeping the generic path — for
+/// ellipses, repeated labels within a term, labels summed inside a single
+/// operand, non-static shapes, or more than two operands.
+fn einsum_as_matmul(m: &mut HirMut<'_>, equation: &str, inputs: &[HirNodeId]) -> Option<HirNodeId> {
+    if inputs.len() != 2 {
+        return None;
+    }
+    let eq: String = equation.chars().filter(|c| !c.is_whitespace()).collect();
+    if eq.contains("...") {
+        return None;
+    }
+    let (lhs, out) = eq.split_once("->")?;
+    let (ta, tb) = lhs.split_once(',')?;
+    let (a, b, o): (Vec<char>, Vec<char>, Vec<char>) = (ta.chars().collect(), tb.chars().collect(), out.chars().collect());
+    let unique = |t: &[char]| t.iter().collect::<std::collections::HashSet<_>>().len() == t.len();
+    if !unique(&a) || !unique(&b) || !unique(&o) {
+        return None;
+    }
+    let (sa, sb) = (m.shape(inputs[0]).clone(), m.shape(inputs[1]).clone());
+    if sa.rank() != a.len() || sb.rank() != b.len() || !sa.is_static() || !sb.is_static() {
+        return None;
+    }
+    let size = |c: char| -> usize {
+        if let Some(i) = a.iter().position(|&x| x == c) {
+            sa.dim(i).unwrap_static()
+        } else {
+            sb.dim(b.iter().position(|&x| x == c).unwrap()).unwrap_static()
+        }
+    };
+    let (mut batch, mut mm_, mut nn, mut kk) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &c in &a {
+        match (b.contains(&c), o.contains(&c)) {
+            (true, true) => batch.push(c),
+            (false, true) => mm_.push(c),
+            (true, false) => kk.push(c),
+            (false, false) => return None, // summed within A alone
+        }
+    }
+    for &c in &b {
+        match (a.contains(&c), o.contains(&c)) {
+            (false, true) => nn.push(c),
+            (false, false) => return None, // summed within B alone
+            _ => {}
+        }
+    }
+    if o.iter().any(|c| !a.contains(c) && !b.contains(c)) {
+        return None;
+    }
+    // Shared labels must agree in size.
+    for &c in batch.iter().chain(&kk) {
+        let (ia, ib) = (a.iter().position(|&x| x == c)?, b.iter().position(|&x| x == c)?);
+        if sa.dim(ia).unwrap_static() != sb.dim(ib).unwrap_static() {
+            return None;
+        }
+    }
+    let prod = |l: &[char]| l.iter().map(|&c| size(c)).product::<usize>();
+    let (bs, ms, ns, ks) = (prod(&batch), prod(&mm_), prod(&nn), prod(&kk));
+    let perm_of = |term: &[char], order: &[char]| -> Vec<usize> {
+        order.iter().map(|c| term.iter().position(|x| x == c).unwrap()).collect()
+    };
+    let identity = |p: &[usize]| p.iter().enumerate().all(|(i, &v)| i == v);
+    // A -> [batch, M, K]
+    let a_order: Vec<char> = batch.iter().chain(&mm_).chain(&kk).copied().collect();
+    let pa = perm_of(&a, &a_order);
+    let at = if identity(&pa) { inputs[0] } else { m.transpose_(inputs[0], pa) };
+    let a3 = m.reshape_(at, vec![bs as i64, ms as i64, ks as i64]);
+    // B -> [batch, K, N]
+    let b_order: Vec<char> = batch.iter().chain(&kk).chain(&nn).copied().collect();
+    let pb = perm_of(&b, &b_order);
+    let bt = if identity(&pb) { inputs[1] } else { m.transpose_(inputs[1], pb) };
+    let b3 = m.reshape_(bt, vec![bs as i64, ks as i64, ns as i64]);
+    let prod3 = m.mm(a3, b3); // [batch, M, N]
+    // -> [batch dims..., M dims..., N dims...] -> output order.
+    let mid: Vec<char> = batch.iter().chain(&mm_).chain(&nn).copied().collect();
+    let mid_dims: Vec<i64> = mid.iter().map(|&c| size(c) as i64).collect();
+    let expanded = m.reshape_(prod3, if mid_dims.is_empty() { vec![1] } else { mid_dims });
+    if mid.is_empty() {
+        return Some(expanded);
+    }
+    let po = perm_of(&mid, &o);
+    Some(if identity(&po) { expanded } else { m.transpose_(expanded, po) })
 }
 
 /// Static Einsum output shape from the equation + concrete input dims. Mirrors the
@@ -844,12 +937,19 @@ pub(super) fn lower_resize(
         ctx.env.insert(node.outputs[0].clone(), id);
         return Ok(true);
     }
-    // General static rank-4 (bi)linear resize as two separable passes: blend
-    // gathered columns along W, then gathered rows along H. Source coordinates
-    // follow `coordinate_transformation_mode` (align_corners, half_pixel /
-    // pytorch_half_pixel, asymmetric). ALIKED's feature-pyramid upsampling is
-    // `align_corners` bilinear.
-    if (mode == "linear" || mode == "bilinear")
+    // General static rank-4 (bi)linear / bicubic resize as two separable
+    // passes: blend gathered columns along W, then gathered rows along H.
+    // Source coordinates follow `coordinate_transformation_mode`
+    // (align_corners, half_pixel / pytorch_half_pixel, asymmetric). Cubic uses
+    // the ONNX cubic-convolution kernel with `cubic_coeff_a` and edge-clamped
+    // taps (`exclude_outside = 0`, no antialias). ALIKED's feature pyramid is
+    // `align_corners` bilinear; AnyCalib's DINOv2 position embeddings are
+    // `half_pixel` bicubic.
+    let cubic = mode == "cubic";
+    let antialias = node.attrs.get("antialias").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+    let exclude_outside = node.attrs.get("exclude_outside").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+    if (mode == "linear" || mode == "bilinear" || (cubic && !exclude_outside))
+        && !antialias
         && in_s.rank() == 4
         && out_s.rank() == 4
         && in_s.is_static()
@@ -864,60 +964,88 @@ pub(super) fn lower_resize(
             .and_then(|v| v.as_str())
             .unwrap_or("half_pixel")
             .to_string();
-        // (lo, hi, w_lo, w_hi) per output index.
-        let taps = |len_in: usize, len_out: usize| -> (Vec<i64>, Vec<i64>, Vec<f32>, Vec<f32>) {
-            let mut t = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let a = node.attrs.get("cubic_coeff_a").and_then(|v| v.as_f64()).unwrap_or(-0.75);
+        let kernel = |x: f64| -> f64 {
+            let x = x.abs();
+            if x <= 1.0 {
+                ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+            } else if x < 2.0 {
+                ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
+            } else {
+                0.0
+            }
+        };
+        // An explicit `scales` input sets the coordinate mapping (ONNX uses the
+        // given scale, not out/in): DINOv2 interpolates its position embeddings
+        // with `scale = (23 + 0.1) / 37`, whose inverse differs from 37/23.
+        let scales: Option<Vec<f32>> = node
+            .inputs
+            .get(2)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| eval_f32_const(ctx, s, 0))
+            .filter(|v| v.len() == 4 && v.iter().all(|&x| x > 0.0));
+        // Per tap: (source index, weight) for every output index.
+        let taps = |len_in: usize, len_out: usize, scale: Option<f32>| -> Vec<(Vec<i64>, Vec<f32>)> {
+            let n_taps = if cubic { 4 } else { 2 };
+            let mut t = vec![(Vec::with_capacity(len_out), Vec::with_capacity(len_out)); n_taps];
+            let clampi = |i: i64| i.clamp(0, len_in as i64 - 1);
+            // Input pixels per output pixel.
+            let ratio = scale.map(|s| 1.0 / s as f64).unwrap_or(len_in as f64 / len_out as f64);
             for o in 0..len_out {
                 let (fi, fo) = (len_in as f64, len_out as f64);
                 let src = match ctm.as_str() {
                     "align_corners" => {
                         if len_out > 1 { o as f64 * (fi - 1.0) / (fo - 1.0) } else { 0.0 }
                     }
-                    "asymmetric" => o as f64 * fi / fo,
+                    "asymmetric" => o as f64 * ratio,
                     "pytorch_half_pixel" if len_out == 1 => 0.0,
-                    _ => (o as f64 + 0.5) * fi / fo - 0.5,
+                    _ => (o as f64 + 0.5) * ratio - 0.5,
+                };
+                if cubic {
+                    let x0 = src.floor();
+                    let f = src - x0;
+                    for (k, off) in [-1i64, 0, 1, 2].into_iter().enumerate() {
+                        t[k].0.push(clampi(x0 as i64 + off));
+                        t[k].1.push(kernel(f - off as f64) as f32);
+                    }
+                } else {
+                    let src = src.clamp(0.0, (len_in - 1) as f64);
+                    let lo = src.floor() as i64;
+                    let f = (src - lo as f64) as f32;
+                    t[0].0.push(lo);
+                    t[0].1.push(1.0 - f);
+                    t[1].0.push((lo + 1).min(len_in as i64 - 1));
+                    t[1].1.push(f);
                 }
-                .clamp(0.0, (len_in - 1) as f64);
-                let lo = src.floor() as i64;
-                let hi = (lo + 1).min(len_in as i64 - 1);
-                let f = (src - lo as f64) as f32;
-                t.0.push(lo);
-                t.1.push(hi);
-                t.2.push(1.0 - f);
-                t.3.push(f);
             }
             t
         };
         let i64c = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let f32c = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        // Pass 1: along W on [N*C*H_in, W_in].
-        let rows = (n * c * h_in) as i64;
-        let flat = m.reshape_(x, vec![rows, w_in as i64]);
-        let (lo, hi, wlo, whi) = taps(w_in, w_out);
-        let s1 = Shape::new(&[rows as usize, w_out], DType::F32);
-        let lo_id = m.add_node(Op::Constant { data: i64c(&lo) }, vec![], Shape::new(&[w_out], DType::I64));
-        let hi_id = m.add_node(Op::Constant { data: i64c(&hi) }, vec![], Shape::new(&[w_out], DType::I64));
-        let wlo_id = m.add_node(Op::Constant { data: f32c(&wlo) }, vec![], Shape::new(&[1, w_out], DType::F32));
-        let whi_id = m.add_node(Op::Constant { data: f32c(&whi) }, vec![], Shape::new(&[1, w_out], DType::F32));
-        let glo = m.add_node(Op::Gather { axis: 1 }, vec![flat, lo_id], s1.clone());
-        let ghi = m.add_node(Op::Gather { axis: 1 }, vec![flat, hi_id], s1.clone());
-        let plo = m.add_node(Op::Binary(BinaryOp::Mul), vec![glo, wlo_id], s1.clone());
-        let phi = m.add_node(Op::Binary(BinaryOp::Mul), vec![ghi, whi_id], s1.clone());
-        let wpass = m.add_node(Op::Binary(BinaryOp::Add), vec![plo, phi], s1);
+        // One separable pass along axis 1 of `src` ([rows, len_in, cols]).
+        let pass = |m: &mut HirMut<'_>, src: HirNodeId, rows: usize, len_in: usize, len_out: usize, cols: usize, scale: Option<f32>| -> HirNodeId {
+            let s = Shape::new(&[rows, len_out, cols], DType::F32);
+            let mut acc: Option<HirNodeId> = None;
+            for (idx, w) in taps(len_in, len_out, scale) {
+                let idx_id = m.add_node(Op::Constant { data: i64c(&idx) }, vec![], Shape::new(&[len_out], DType::I64));
+                let w_id = m.add_node(Op::Constant { data: f32c(&w) }, vec![], Shape::new(&[1, len_out, 1], DType::F32));
+                let g = m.add_node(Op::Gather { axis: 1 }, vec![src, idx_id], s.clone());
+                let p = m.add_node(Op::Binary(BinaryOp::Mul), vec![g, w_id], s.clone());
+                acc = Some(match acc {
+                    None => p,
+                    Some(prev) => m.add_node(Op::Binary(BinaryOp::Add), vec![prev, p], s.clone()),
+                });
+            }
+            acc.expect("at least two taps")
+        };
+        // Pass 1: along W on [N*C*H_in, W_in, 1].
+        let rows = n * c * h_in;
+        let flat = m.reshape_(x, vec![rows as i64, w_in as i64, 1]);
+        let wpass = pass(m, flat, rows, w_in, w_out, 1, scales.as_ref().map(|s| s[3]));
         // Pass 2: along H on [N*C, H_in, W_out].
-        let nc = (n * c) as i64;
-        let cube = m.reshape_(wpass, vec![nc, h_in as i64, w_out as i64]);
-        let (lo, hi, wlo, whi) = taps(h_in, h_out);
-        let s2 = Shape::new(&[nc as usize, h_out, w_out], DType::F32);
-        let lo_id = m.add_node(Op::Constant { data: i64c(&lo) }, vec![], Shape::new(&[h_out], DType::I64));
-        let hi_id = m.add_node(Op::Constant { data: i64c(&hi) }, vec![], Shape::new(&[h_out], DType::I64));
-        let wlo_id = m.add_node(Op::Constant { data: f32c(&wlo) }, vec![], Shape::new(&[1, h_out, 1], DType::F32));
-        let whi_id = m.add_node(Op::Constant { data: f32c(&whi) }, vec![], Shape::new(&[1, h_out, 1], DType::F32));
-        let glo = m.add_node(Op::Gather { axis: 1 }, vec![cube, lo_id], s2.clone());
-        let ghi = m.add_node(Op::Gather { axis: 1 }, vec![cube, hi_id], s2.clone());
-        let plo = m.add_node(Op::Binary(BinaryOp::Mul), vec![glo, wlo_id], s2.clone());
-        let phi = m.add_node(Op::Binary(BinaryOp::Mul), vec![ghi, whi_id], s2.clone());
-        let hpass = m.add_node(Op::Binary(BinaryOp::Add), vec![plo, phi], s2);
+        let nc = n * c;
+        let cube = m.reshape_(wpass, vec![nc as i64, h_in as i64, w_out as i64]);
+        let hpass = pass(m, cube, nc, h_in, h_out, w_out, scales.as_ref().map(|s| s[2]));
         let up = m.reshape_(hpass, vec![n as i64, c as i64, h_out as i64, w_out as i64]);
         let id = nchw_to_ncl_if_needed(m, up, &out_s_final);
         ctx.env.insert(node.outputs[0].clone(), id);

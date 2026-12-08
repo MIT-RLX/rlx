@@ -1,0 +1,67 @@
+#version 450
+// ScatterAdd along axis 0, update-centric: updates [U, T], indices [U],
+// output [out_dim, T]; out[idx[i], t] += updates[i, t].
+//
+// `scatter_add.comp` scans every update for every output element
+// (out_dim * U work), which is fine for small scatters but takes seconds for
+// large ones (a 60k-row scatter of 240k updates is 14G steps per dispatch,
+// enough to trip driver job timeouts). This kernel runs in two dispatches:
+// mode 0 zeroes the output, mode 1 adds each update with a compare-and-swap
+// loop on the u32 view of the arena (core Vulkan atomics, no float-atomics
+// extension). Summation order is not deterministic.
+//
+// Precompiled with glslang, not naga: naga's GLSL frontend has no atomics.
+// Regenerate (run from this directory):
+//   glslangValidator -V --target-env vulkan1.1 scatter_add_atomic.comp -o scatter_add_atomic.spv
+layout(local_size_x = 256) in;
+
+const uint WEIGHT_TAG = 0x80000000u;
+
+layout(std430, binding = 0) buffer ActArenaU { uint act_u[]; };
+layout(std430, binding = 1) buffer WeightArenaU { uint weight_u[]; };
+
+layout(push_constant) uniform PC {
+    uint out_dim;
+    uint trailing;
+    uint num_updates;
+    uint upd_off;
+    uint idx_off;
+    uint out_off;
+    uint mode;
+} pc;
+
+float load_f(uint tagged_off) {
+    if ((tagged_off & WEIGHT_TAG) != 0u) {
+        return uintBitsToFloat(weight_u[tagged_off & ~WEIGHT_TAG]);
+    }
+    return uintBitsToFloat(act_u[tagged_off]);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (pc.mode == 0u) {
+        if (gid < pc.out_dim * pc.trailing) {
+            act_u[pc.out_off + gid] = 0u;
+        }
+        return;
+    }
+    if (gid >= pc.num_updates * pc.trailing) {
+        return;
+    }
+    uint i = gid / pc.trailing;
+    uint t = gid % pc.trailing;
+    uint ix = uint(load_f(pc.idx_off + i) + 0.5);
+    if (ix >= pc.out_dim) {
+        return;
+    }
+    float v = load_f(pc.upd_off + i * pc.trailing + t);
+    uint dst = pc.out_off + ix * pc.trailing + t;
+    uint old = act_u[dst];
+    for (;;) {
+        uint prev = atomicCompSwap(act_u[dst], old, floatBitsToUint(uintBitsToFloat(old) + v));
+        if (prev == old) {
+            break;
+        }
+        old = prev;
+    }
+}

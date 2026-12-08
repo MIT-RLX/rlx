@@ -861,6 +861,18 @@ kernel_cache!(
     ATTENTION_BWD_CU,
     "attention_bwd_small"
 );
+kernel_cache!(
+    ATTENTION_BWD_STATS,
+    attention_bwd_stats_kernel,
+    ATTENTION_BWD_CU,
+    "attention_bwd_stats"
+);
+kernel_cache!(
+    ATTENTION_BWD_ROWS,
+    attention_bwd_rows_kernel,
+    ATTENTION_BWD_CU,
+    "attention_bwd_rows"
+);
 kernel_cache!(ARGMAX, argmax_kernel, ARGMAX_CU, "argmax");
 kernel_cache!(
     UMAP_KNN_TOPK,

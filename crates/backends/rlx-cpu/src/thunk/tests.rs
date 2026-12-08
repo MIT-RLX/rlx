@@ -5,6 +5,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use super::*;
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::*;
 
 /// The im2col+BLAS forward conv must match the reference scalar loop
@@ -318,16 +319,16 @@ fn ssm_selective_scan_matches_reference() {
                 *dst.add(i) = v;
             }
         };
-        copy(buf.as_mut_ptr().add(xn_off) as *mut f32, &x);
-        copy(buf.as_mut_ptr().add(dn_off) as *mut f32, &delta);
-        copy(buf.as_mut_ptr().add(an_off) as *mut f32, &a);
-        copy(buf.as_mut_ptr().add(bn_off) as *mut f32, &b);
-        copy(buf.as_mut_ptr().add(cn_off) as *mut f32, &c);
+        copy(buf.as_mut_ptr().add(xn_off).aligned_cast::<f32>(), &x);
+        copy(buf.as_mut_ptr().add(dn_off).aligned_cast::<f32>(), &delta);
+        copy(buf.as_mut_ptr().add(an_off).aligned_cast::<f32>(), &a);
+        copy(buf.as_mut_ptr().add(bn_off).aligned_cast::<f32>(), &b);
+        copy(buf.as_mut_ptr().add(cn_off).aligned_cast::<f32>(), &c);
     }
     execute_thunks(&sched, arena.raw_buf_mut());
 
     let actual: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(yn_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(yn_off).aligned_cast::<f32>();
         (0..bch * s * h).map(|i| *p.add(i)).collect()
     };
 
@@ -413,11 +414,11 @@ fn conv_1x1_fast_path_matches_scalar() {
     let cn_off = arena.byte_offset(cn);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let xp = buf.as_mut_ptr().add(xn_off) as *mut f32;
+        let xp = buf.as_mut_ptr().add(xn_off).aligned_cast::<f32>();
         for (i, &v) in x.iter().enumerate() {
             *xp.add(i) = v;
         }
-        let wp = buf.as_mut_ptr().add(wn_off) as *mut f32;
+        let wp = buf.as_mut_ptr().add(wn_off).aligned_cast::<f32>();
         for (i, &v) in weight.iter().enumerate() {
             *wp.add(i) = v;
         }
@@ -425,7 +426,7 @@ fn conv_1x1_fast_path_matches_scalar() {
     execute_thunks(&sched, arena.raw_buf_mut());
 
     let actual: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(cn_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(cn_off).aligned_cast::<f32>();
         (0..(n * c_out * h * w)).map(|i| *p.add(i)).collect()
     };
 
@@ -512,15 +513,15 @@ fn dequant_matmul_int8_sym_matches_reference() {
     let buf = arena.raw_buf_mut();
     unsafe {
         // Seed f32 inputs.
-        let xp = buf.as_mut_ptr().add(xn_off) as *mut f32;
+        let xp = buf.as_mut_ptr().add(xn_off).aligned_cast::<f32>();
         for (i, &v) in x.iter().enumerate() {
             *xp.add(i) = v;
         }
-        let sp = buf.as_mut_ptr().add(sn_off) as *mut f32;
+        let sp = buf.as_mut_ptr().add(sn_off).aligned_cast::<f32>();
         for (i, &v) in scales.iter().enumerate() {
             *sp.add(i) = v;
         }
-        let zp = buf.as_mut_ptr().add(zn_off) as *mut f32;
+        let zp = buf.as_mut_ptr().add(zn_off).aligned_cast::<f32>();
         for i in 0..(blocks_per_col * n) {
             *zp.add(i) = 0.0;
         }
@@ -533,7 +534,7 @@ fn dequant_matmul_int8_sym_matches_reference() {
     execute_thunks(&sched, arena.raw_buf_mut());
 
     let actual: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(dq_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(dq_off).aligned_cast::<f32>();
         (0..m * n).map(|i| *p.add(i)).collect()
     };
 
@@ -642,7 +643,7 @@ fn sme_w8a8_end_to_end() {
     let buf = arena.raw_buf_mut();
     unsafe {
         let seedf = |buf: &mut [u8], off: usize, v: &[f32]| {
-            let p = buf.as_mut_ptr().add(off) as *mut f32;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &x) in v.iter().enumerate() {
                 *p.add(i) = x;
             }
@@ -664,7 +665,7 @@ fn sme_w8a8_end_to_end() {
 
     let read_out = |arena: &crate::arena::Arena| -> Vec<f32> {
         unsafe {
-            let p = arena.raw_buf().as_ptr().add(yo) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(yo).aligned_cast::<f32>();
             (0..m * k).map(|i| *p.add(i)).collect()
         }
     };
@@ -785,15 +786,15 @@ fn lora_matmul_matches_unfused_reference() {
                 *dst.add(i) = v;
             }
         };
-        copy(buf.as_mut_ptr().add(xn_off) as *mut f32, &x);
-        copy(buf.as_mut_ptr().add(wn_off) as *mut f32, &w);
-        copy(buf.as_mut_ptr().add(an_off) as *mut f32, &a);
-        copy(buf.as_mut_ptr().add(bn_off) as *mut f32, &b);
+        copy(buf.as_mut_ptr().add(xn_off).aligned_cast::<f32>(), &x);
+        copy(buf.as_mut_ptr().add(wn_off).aligned_cast::<f32>(), &w);
+        copy(buf.as_mut_ptr().add(an_off).aligned_cast::<f32>(), &a);
+        copy(buf.as_mut_ptr().add(bn_off).aligned_cast::<f32>(), &b);
     }
     execute_thunks(&sched, arena.raw_buf_mut());
 
     let actual: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(lm_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(lm_off).aligned_cast::<f32>();
         (0..m * n).map(|i| *p.add(i)).collect()
     };
 
@@ -823,7 +824,7 @@ fn sample_temperature_zero_is_argmax() {
     let s_off = arena.byte_offset(s);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(logits_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(logits_off).aligned_cast::<f32>();
         // argmax = index 5 (value 9.0).
         let inputs = [0.1f32, 0.2, 0.3, 0.4, 0.5, 9.0, 0.7, 0.8];
         for (i, &v) in inputs.iter().enumerate() {
@@ -833,7 +834,7 @@ fn sample_temperature_zero_is_argmax() {
     execute_thunks(&sched, arena.raw_buf_mut());
 
     let token = unsafe {
-        let p = arena.raw_buf().as_ptr().add(s_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(s_off).aligned_cast::<f32>();
         *p as usize
     };
     assert_eq!(token, 5, "low-temp sampling should pick the argmax");
@@ -855,7 +856,7 @@ fn sample_top_k_one_is_deterministic() {
     let s_off = arena.byte_offset(s);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(logits_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(logits_off).aligned_cast::<f32>();
         let inputs = [0.1f32, 5.0, 0.3, 0.4]; // argmax = 1
         for (i, &v) in inputs.iter().enumerate() {
             *p.add(i) = v;
@@ -863,7 +864,7 @@ fn sample_top_k_one_is_deterministic() {
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let token = unsafe {
-        let p = arena.raw_buf().as_ptr().add(s_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(s_off).aligned_cast::<f32>();
         *p as usize
     };
     assert_eq!(token, 1);
@@ -886,7 +887,7 @@ fn cumsum_inclusive_matches_naive() {
     let out_off = arena.byte_offset(cs);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(x_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(x_off).aligned_cast::<f32>();
         let inputs = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
         for (i, &v) in inputs.iter().enumerate() {
             *p.add(i) = v;
@@ -895,7 +896,7 @@ fn cumsum_inclusive_matches_naive() {
     execute_thunks(&sched, arena.raw_buf_mut());
 
     let out: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
         (0..8).map(|i| *p.add(i)).collect()
     };
     assert_eq!(out, vec![1.0, 3.0, 6.0, 10.0, 10.0, 30.0, 60.0, 100.0]);
@@ -1140,7 +1141,7 @@ fn run_graph(g: &Graph, inputs: &[(NodeId, &[f32])], out_id: NodeId, out_len: us
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(off) as *mut f32;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }
@@ -1149,7 +1150,7 @@ fn run_graph(g: &Graph, inputs: &[(NodeId, &[f32])], out_id: NodeId, out_len: us
     execute_thunks(&sched, arena.raw_buf_mut());
     let off = arena.byte_offset(out_id);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
         (0..out_len).map(|i| *p.add(i)).collect()
     }
 }
@@ -1209,7 +1210,7 @@ fn run_graph_raw_bytes(
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(off) as *mut f32;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }
@@ -2335,7 +2336,7 @@ fn prepare(
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(off) as *mut f32;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }
@@ -2347,7 +2348,7 @@ fn prepare(
 fn read_arena(arena: &crate::arena::Arena, id: NodeId, len: usize) -> Vec<f32> {
     let off = arena.byte_offset(id);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
         (0..len).map(|i| *p.add(i)).collect()
     }
 }
@@ -2356,7 +2357,7 @@ fn write_arena(arena: &mut crate::arena::Arena, id: NodeId, data: &[f32]) {
     let off = arena.byte_offset(id);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(off) as *mut f32;
+        let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
         for (i, &v) in data.iter().enumerate() {
             *p.add(i) = v;
         }
@@ -2376,7 +2377,7 @@ fn prepare_f64(
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(off) as *mut f64;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f64>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }
@@ -2388,7 +2389,7 @@ fn prepare_f64(
 fn read_arena_f64(arena: &crate::arena::Arena, id: NodeId, len: usize) -> Vec<f64> {
     let off = arena.byte_offset(id);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f64;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f64>();
         (0..len).map(|i| *p.add(i)).collect()
     }
 }
@@ -4644,7 +4645,7 @@ fn q_conv2d_matches_reference() {
         for (i, &v) in wq.iter().enumerate() {
             *p.add(i) = v;
         }
-        let p = buf.as_mut_ptr().add(bn_off) as *mut i32;
+        let p = buf.as_mut_ptr().add(bn_off).aligned_cast::<i32>();
         for (i, &v) in bias.iter().enumerate() {
             *p.add(i) = v;
         }
@@ -4755,7 +4756,7 @@ fn q_matmul_matches_fake_quant_reference() {
         for (i, &v) in wq.iter().enumerate() {
             *p.add(i) = v;
         }
-        let p = buf.as_mut_ptr().add(bn_off) as *mut i32;
+        let p = buf.as_mut_ptr().add(bn_off).aligned_cast::<i32>();
         for (i, &v) in bias.iter().enumerate() {
             *p.add(i) = v;
         }
@@ -4820,14 +4821,14 @@ fn quantize_dequantize_round_trip() {
     let dq_off = arena.byte_offset(dq);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(xn_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(xn_off).aligned_cast::<f32>();
         for (i, &v) in x.iter().enumerate() {
             *p.add(i) = v;
         }
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let out: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(dq_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(dq_off).aligned_cast::<f32>();
         (0..len).map(|i| *p.add(i)).collect()
     };
 
@@ -4894,14 +4895,14 @@ fn quantize_per_channel_round_trip() {
     let dq_off = arena.byte_offset(dq);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(xn_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(xn_off).aligned_cast::<f32>();
         for (i, &v) in x.iter().enumerate() {
             *p.add(i) = v;
         }
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let out: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(dq_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(dq_off).aligned_cast::<f32>();
         (0..c * inner).map(|i| *p.add(i)).collect()
     };
 
@@ -4986,18 +4987,18 @@ fn activation_backward_matches_numerical_per_kind() {
         let dx_off = arena.byte_offset(dx);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(xn_off) as *mut f32;
+            let p = buf.as_mut_ptr().add(xn_off).aligned_cast::<f32>();
             for (i, &v) in x_data.iter().enumerate() {
                 *p.add(i) = v;
             }
-            let p = buf.as_mut_ptr().add(dyn_off) as *mut f32;
+            let p = buf.as_mut_ptr().add(dyn_off).aligned_cast::<f32>();
             for (i, &v) in dy.iter().enumerate() {
                 *p.add(i) = v;
             }
         }
         execute_thunks(&sched, arena.raw_buf_mut());
         let analytical: Vec<f32> = unsafe {
-            let p = arena.raw_buf().as_ptr().add(dx_off) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(dx_off).aligned_cast::<f32>();
             (0..len).map(|i| *p.add(i)).collect()
         };
 
@@ -5120,7 +5121,7 @@ fn matmul_3d_gradient_matches_numerical() {
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(off) as *mut f32;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }
@@ -5129,7 +5130,11 @@ fn matmul_3d_gradient_matches_numerical() {
     execute_thunks(&sched, arena.raw_buf_mut());
     let gb_id = bwd_graph.outputs[1];
     let g_b: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(arena.byte_offset(gb_id)) as *const f32;
+        let p = arena
+            .raw_buf()
+            .as_ptr()
+            .add(arena.byte_offset(gb_id))
+            .aligned_cast::<f32>();
         (0..batch * k * n).map(|i| *p.add(i)).collect()
     };
 
@@ -5219,7 +5224,7 @@ fn softmax_gradient_matches_numerical() {
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(off) as *mut f32;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }
@@ -5228,7 +5233,11 @@ fn softmax_gradient_matches_numerical() {
     execute_thunks(&sched, arena.raw_buf_mut());
     let g_x_id = bwd_graph.outputs[1];
     let g_x: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(arena.byte_offset(g_x_id)) as *const f32;
+        let p = arena
+            .raw_buf()
+            .as_ptr()
+            .add(arena.byte_offset(g_x_id))
+            .aligned_cast::<f32>();
         (0..n * c).map(|i| *p.add(i)).collect()
     };
 
@@ -5327,7 +5336,7 @@ fn layer_norm_gradient_matches_numerical() {
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(off) as *mut f32;
+            let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }
@@ -5337,7 +5346,7 @@ fn layer_norm_gradient_matches_numerical() {
     let read = |id: NodeId, n: usize| -> Vec<f32> {
         let off = arena.byte_offset(id);
         unsafe {
-            let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
             (0..n).map(|i| *p.add(i)).collect()
         }
     };
@@ -6191,8 +6200,8 @@ fn run_c64_binary(op: BinaryOp, a: &[(f32, f32)], b: &[(f32, f32)]) -> Vec<(f32,
     // Interleave [re_0, im_0, re_1, im_1, ...] in the f32 buffer.
     let buf = arena.raw_buf_mut();
     unsafe {
-        let pa = buf.as_mut_ptr().add(a_off) as *mut f32;
-        let pb = buf.as_mut_ptr().add(b_off) as *mut f32;
+        let pa = buf.as_mut_ptr().add(a_off).aligned_cast::<f32>();
+        let pb = buf.as_mut_ptr().add(b_off).aligned_cast::<f32>();
         for (i, &(re, im)) in a.iter().enumerate() {
             *pa.add(2 * i) = re;
             *pa.add(2 * i + 1) = im;
@@ -6204,7 +6213,7 @@ fn run_c64_binary(op: BinaryOp, a: &[(f32, f32)], b: &[(f32, f32)]) -> Vec<(f32,
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let raw_out: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
         (0..(2 * n)).map(|i| *p.add(i)).collect()
     };
     (0..n)
@@ -6310,7 +6319,7 @@ fn run_c64_activation(act: Activation, a: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let out_off = arena.byte_offset(out);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let pa = buf.as_mut_ptr().add(a_off) as *mut f32;
+        let pa = buf.as_mut_ptr().add(a_off).aligned_cast::<f32>();
         for (i, &(re, im)) in a.iter().enumerate() {
             *pa.add(2 * i) = re;
             *pa.add(2 * i + 1) = im;
@@ -6318,7 +6327,7 @@ fn run_c64_activation(act: Activation, a: &[(f32, f32)]) -> Vec<(f32, f32)> {
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let raw: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
         (0..(2 * n)).map(|i| *p.add(i)).collect()
     };
     (0..n).map(|i| (raw[2 * i], raw[2 * i + 1])).collect()
@@ -6387,7 +6396,7 @@ fn run_complex_norm_sq(z: &[(f32, f32)]) -> Vec<f32> {
     let out_off = arena.byte_offset(out);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let pz = buf.as_mut_ptr().add(z_off) as *mut f32;
+        let pz = buf.as_mut_ptr().add(z_off).aligned_cast::<f32>();
         for (i, &(re, im)) in z.iter().enumerate() {
             *pz.add(2 * i) = re;
             *pz.add(2 * i + 1) = im;
@@ -6395,7 +6404,7 @@ fn run_complex_norm_sq(z: &[(f32, f32)]) -> Vec<f32> {
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
         (0..n).map(|i| *p.add(i)).collect()
     }
 }
@@ -6416,8 +6425,8 @@ fn run_complex_norm_sq_bwd(z: &[(f32, f32)], g: &[f32]) -> Vec<(f32, f32)> {
     let out_off = arena.byte_offset(out);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let pz = buf.as_mut_ptr().add(z_off) as *mut f32;
-        let pg = buf.as_mut_ptr().add(g_off) as *mut f32;
+        let pz = buf.as_mut_ptr().add(z_off).aligned_cast::<f32>();
+        let pg = buf.as_mut_ptr().add(g_off).aligned_cast::<f32>();
         for (i, &(re, im)) in z.iter().enumerate() {
             *pz.add(2 * i) = re;
             *pz.add(2 * i + 1) = im;
@@ -6428,7 +6437,7 @@ fn run_complex_norm_sq_bwd(z: &[(f32, f32)], g: &[f32]) -> Vec<(f32, f32)> {
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
         (0..n).map(|i| (*p.add(2 * i), *p.add(2 * i + 1))).collect()
     }
 }
@@ -6518,18 +6527,22 @@ fn custom_fn_multi_extracts_each_subgraph_output() {
     let out1_off = arena.byte_offset(out1);
     let xs = [1.0_f32, 2.0, 3.0];
     unsafe {
-        let p = arena.raw_buf_mut().as_mut_ptr().add(xin_off) as *mut f32;
+        let p = arena
+            .raw_buf_mut()
+            .as_mut_ptr()
+            .add(xin_off)
+            .aligned_cast::<f32>();
         for (i, &v) in xs.iter().enumerate() {
             *p.add(i) = v;
         }
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let out0_v: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(out0_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out0_off).aligned_cast::<f32>();
         (0..3).map(|i| *p.add(i)).collect()
     };
     let out1_v: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(out1_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out1_off).aligned_cast::<f32>();
         (0..3).map(|i| *p.add(i)).collect()
     };
     // x² = [1, 4, 9]; 2x = [2, 4, 6].
@@ -6627,18 +6640,18 @@ fn binary_full_5d_mid_singleton_broadcast() {
     let out_off = arena.byte_offset(out);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(lhs_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(lhs_off).aligned_cast::<f32>();
         for (i, &v) in lhs_data.iter().enumerate() {
             *p.add(i) = v;
         }
-        let p = buf.as_mut_ptr().add(rhs_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(rhs_off).aligned_cast::<f32>();
         for (i, &v) in rhs_data.iter().enumerate() {
             *p.add(i) = v;
         }
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let actual: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
         (0..bh * h * w * h * w).map(|i| *p.add(i)).collect()
     };
 
@@ -6699,11 +6712,11 @@ fn compare_trailing_size1_broadcast() {
     let out_off = arena.byte_offset(out);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(lhs_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(lhs_off).aligned_cast::<f32>();
         for (i, &v) in lhs_data.iter().enumerate() {
             *p.add(i) = v;
         }
-        let p = buf.as_mut_ptr().add(rhs_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(rhs_off).aligned_cast::<f32>();
         for (i, &v) in rhs_data.iter().enumerate() {
             *p.add(i) = v;
         }
@@ -6901,18 +6914,18 @@ fn scaled_matmul_oracle_matches_f32() {
         let out_off = arena.byte_offset(out);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let lp = buf.as_mut_ptr().add(lhs_off) as *mut f32;
+            let lp = buf.as_mut_ptr().add(lhs_off).aligned_cast::<f32>();
             for (i, &v) in lhs.iter().enumerate() {
                 *lp.add(i) = v;
             }
-            let rp = buf.as_mut_ptr().add(rhs_off) as *mut f32;
+            let rp = buf.as_mut_ptr().add(rhs_off).aligned_cast::<f32>();
             for (i, &v) in rhs.iter().enumerate() {
                 *rp.add(i) = v;
             }
         }
         execute_thunks(&sched, arena.raw_buf_mut());
         unsafe {
-            let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
             (0..m * n).map(|i| *p.add(i)).collect()
         }
     }
@@ -7010,14 +7023,18 @@ fn scaled_dequantize_inverts_quantize() {
         let x_off = arena.byte_offset(x_in);
         let r_off = arena.byte_offset(recon);
         unsafe {
-            let p = arena.raw_buf_mut().as_mut_ptr().add(x_off) as *mut f32;
+            let p = arena
+                .raw_buf_mut()
+                .as_mut_ptr()
+                .add(x_off)
+                .aligned_cast::<f32>();
             for (i, &v) in x.iter().enumerate() {
                 *p.add(i) = v;
             }
         }
         execute_thunks(&sched, arena.raw_buf_mut());
         unsafe {
-            let p = arena.raw_buf().as_ptr().add(r_off) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(r_off).aligned_cast::<f32>();
             (0..rows * cols).map(|i| *p.add(i)).collect()
         }
     }
@@ -7094,14 +7111,18 @@ fn scaled_custom_f4e3m0_round_trip_is_exact() {
     let x_off = arena.byte_offset(x_in);
     let r_off = arena.byte_offset(recon);
     unsafe {
-        let p = arena.raw_buf_mut().as_mut_ptr().add(x_off) as *mut f32;
+        let p = arena
+            .raw_buf_mut()
+            .as_mut_ptr()
+            .add(x_off)
+            .aligned_cast::<f32>();
         for (i, &v) in x.iter().enumerate() {
             *p.add(i) = v;
         }
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let recon_vals: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(r_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(r_off).aligned_cast::<f32>();
         (0..rows * cols).map(|i| *p.add(i)).collect()
     };
     assert_eq!(recon_vals, x, "f4e3m0 grid values must round-trip exactly");
@@ -7144,18 +7165,18 @@ fn scaled_matmul_builder_helper_tracks_f32() {
     let y_off = arena.byte_offset(y);
     unsafe {
         let p = arena.raw_buf_mut().as_mut_ptr();
-        let lp = p.add(lhs_off) as *mut f32;
+        let lp = p.add(lhs_off).aligned_cast::<f32>();
         for (i, &v) in lhs.iter().enumerate() {
             *lp.add(i) = v;
         }
-        let rp = p.add(rhs_off) as *mut f32;
+        let rp = p.add(rhs_off).aligned_cast::<f32>();
         for (i, &v) in rhs.iter().enumerate() {
             *rp.add(i) = v;
         }
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let out: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(y_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(y_off).aligned_cast::<f32>();
         (0..m * n).map(|i| *p.add(i)).collect()
     };
 
@@ -7259,18 +7280,18 @@ fn scaled_quant_pass_runs_end_to_end() {
     let out_off = arena.byte_offset(out_id);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let xp = buf.as_mut_ptr().add(x_off) as *mut f32;
+        let xp = buf.as_mut_ptr().add(x_off).aligned_cast::<f32>();
         for (i, &v) in x_data.iter().enumerate() {
             *xp.add(i) = v;
         }
-        let wp = buf.as_mut_ptr().add(w_off) as *mut f32;
+        let wp = buf.as_mut_ptr().add(w_off).aligned_cast::<f32>();
         for (i, &v) in w_data.iter().enumerate() {
             *wp.add(i) = v;
         }
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let actual: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(out_off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(out_off).aligned_cast::<f32>();
         (0..m * n).map(|i| *p.add(i)).collect()
     };
 
@@ -7354,13 +7375,13 @@ fn ada_layer_norm_matches_reference() {
                     *dst.add(i) = v;
                 }
             };
-            cp(buf.as_mut_ptr().add(xoff) as *mut f32, &x);
-            cp(buf.as_mut_ptr().add(scoff) as *mut f32, &scale);
-            cp(buf.as_mut_ptr().add(shoff) as *mut f32, &shift);
+            cp(buf.as_mut_ptr().add(xoff).aligned_cast::<f32>(), &x);
+            cp(buf.as_mut_ptr().add(scoff).aligned_cast::<f32>(), &scale);
+            cp(buf.as_mut_ptr().add(shoff).aligned_cast::<f32>(), &shift);
         }
         execute_thunks(&sched, arena.raw_buf_mut());
         let actual: Vec<f32> = unsafe {
-            let p = arena.raw_buf().as_ptr().add(ooff) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(ooff).aligned_cast::<f32>();
             (0..bch * s * d).map(|i| *p.add(i)).collect()
         };
         for (i, (e, a)) in expected.iter().zip(&actual).enumerate() {
@@ -7422,13 +7443,13 @@ fn gated_residual_matches_reference() {
                 *dst.add(i) = v;
             }
         };
-        cp(buf.as_mut_ptr().add(xoff) as *mut f32, &x);
-        cp(buf.as_mut_ptr().add(yoff) as *mut f32, &y);
-        cp(buf.as_mut_ptr().add(goff) as *mut f32, &gate);
+        cp(buf.as_mut_ptr().add(xoff).aligned_cast::<f32>(), &x);
+        cp(buf.as_mut_ptr().add(yoff).aligned_cast::<f32>(), &y);
+        cp(buf.as_mut_ptr().add(goff).aligned_cast::<f32>(), &gate);
     }
     execute_thunks(&sched, arena.raw_buf_mut());
     let actual: Vec<f32> = unsafe {
-        let p = arena.raw_buf().as_ptr().add(ooff) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(ooff).aligned_cast::<f32>();
         (0..bch * s * d).map(|i| *p.add(i)).collect()
     };
     for (i, (e, a)) in expected.iter().zip(&actual).enumerate() {
@@ -7468,7 +7489,7 @@ fn run_graph_cpu(g: &Graph, inputs: &[(&str, &[f32])], out_len: usize) -> Vec<f3
         let off = arena.byte_offset(id);
         let buf = arena.raw_buf_mut();
         unsafe {
-            let dst = buf.as_mut_ptr().add(off) as *mut f32;
+            let dst = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *dst.add(i) = v;
             }
@@ -7477,7 +7498,7 @@ fn run_graph_cpu(g: &Graph, inputs: &[(&str, &[f32])], out_len: usize) -> Vec<f3
     execute_thunks(&sched, arena.raw_buf_mut());
     let ooff = arena.byte_offset(g.outputs[0]);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(ooff) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(ooff).aligned_cast::<f32>();
         (0..out_len).map(|i| *p.add(i)).collect()
     }
 }
@@ -7648,8 +7669,8 @@ fn batched_sgemm_operand_inside_destination_is_not_clobbered() {
     let mut arena = vec![0u8; arena_bytes];
     unsafe {
         let base = arena.as_mut_ptr();
-        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off) as *mut f32, a.len());
-        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut f32, b.len());
+        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off).aligned_cast::<f32>(), a.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off).aligned_cast::<f32>(), b.len());
     }
 
     let sched = ThunkSchedule {
@@ -7679,7 +7700,10 @@ fn batched_sgemm_operand_inside_destination_is_not_clobbered() {
     execute_thunks(&sched, &mut arena);
 
     let got = unsafe {
-        std::slice::from_raw_parts(arena.as_ptr().add(c_off) as *const f32, batch * m * n)
+        std::slice::from_raw_parts(
+            arena.as_ptr().add(c_off).aligned_cast::<f32>(),
+            batch * m * n,
+        )
     };
     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
         assert!(
@@ -7717,8 +7741,8 @@ fn concat_source_inside_destination_is_not_clobbered() {
     let mut arena = vec![0u8; arena_bytes];
     unsafe {
         let base = arena.as_mut_ptr();
-        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off) as *mut f32, a.len());
-        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut f32, b.len());
+        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off).aligned_cast::<f32>(), a.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off).aligned_cast::<f32>(), b.len());
     }
 
     let sched = ThunkSchedule {
@@ -7745,8 +7769,9 @@ fn concat_source_inside_destination_is_not_clobbered() {
     };
     execute_thunks(&sched, &mut arena);
 
-    let got =
-        unsafe { std::slice::from_raw_parts(arena.as_ptr().add(dst_off) as *const f32, out_total) };
+    let got = unsafe {
+        std::slice::from_raw_parts(arena.as_ptr().add(dst_off).aligned_cast::<f32>(), out_total)
+    };
     for r in 0..outer {
         for c in 0..inner {
             assert_eq!(
@@ -7809,8 +7834,8 @@ fn sgemm_operand_inside_destination_is_not_clobbered() {
     let mut arena = vec![0u8; arena_bytes];
     unsafe {
         let base = arena.as_mut_ptr();
-        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off) as *mut f32, a.len());
-        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut f32, b.len());
+        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off).aligned_cast::<f32>(), a.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off).aligned_cast::<f32>(), b.len());
     }
 
     let sched = ThunkSchedule {
@@ -7838,7 +7863,7 @@ fn sgemm_operand_inside_destination_is_not_clobbered() {
     execute_thunks(&sched, &mut arena);
 
     let got = unsafe {
-        std::slice::from_raw_parts(arena.as_ptr().add(c_off) as *const f32, m * n).to_vec()
+        std::slice::from_raw_parts(arena.as_ptr().add(c_off).aligned_cast::<f32>(), m * n).to_vec()
     };
     let worst = got
         .iter()

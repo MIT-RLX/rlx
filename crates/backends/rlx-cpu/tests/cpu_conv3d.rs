@@ -11,6 +11,7 @@
 
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{compile_thunks, execute_thunks};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::ops::upsample::InterpMode;
 use rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
@@ -51,7 +52,11 @@ fn run(g: &Graph, inputs: &[(&str, Vec<f32>)]) -> (Vec<f32>, Vec<usize>) {
                 .1;
             let off = arena.byte_offset(node.id);
             unsafe {
-                let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+                let p = arena
+                    .raw_buf_mut()
+                    .as_mut_ptr()
+                    .add(off)
+                    .aligned_cast::<f32>();
                 for (i, &v) in data.iter().enumerate() {
                     *p.add(i) = v;
                 }
@@ -69,7 +74,7 @@ fn run(g: &Graph, inputs: &[(&str, Vec<f32>)]) -> (Vec<f32>, Vec<usize>) {
     let n: usize = dims.iter().product();
     let off = arena.byte_offset(out_id);
     let out = unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
         (0..n).map(|i| *p.add(i)).collect()
     };
     (out, dims)

@@ -8,6 +8,7 @@
 
 #![cfg(rlx_mlx_host)]
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{DType, Graph, Op, Shape};
 use rlx_mlx::{MlxExecutable, MlxMode};
 
@@ -31,7 +32,11 @@ fn cpu_run(g: &Graph, inputs: &[(&str, Vec<f32>)]) -> Vec<f32> {
                 .1;
             let off = arena.byte_offset(node.id);
             unsafe {
-                let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+                let p = arena
+                    .raw_buf_mut()
+                    .as_mut_ptr()
+                    .add(off)
+                    .aligned_cast::<f32>();
                 for (i, &v) in data.iter().enumerate() {
                     *p.add(i) = v;
                 }
@@ -43,7 +48,7 @@ fn cpu_run(g: &Graph, inputs: &[(&str, Vec<f32>)]) -> Vec<f32> {
     let n = g.shape(out_id).num_elements().unwrap();
     let off = arena.byte_offset(out_id);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
         (0..n).map(|i| *p.add(i)).collect()
     }
 }
@@ -395,7 +400,11 @@ fn fake_quantize_fixed_matches_cpu() {
                 Op::Input { name } if name == "x" => {
                     let off = arena.byte_offset(node.id);
                     unsafe {
-                        let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+                        let p = arena
+                            .raw_buf_mut()
+                            .as_mut_ptr()
+                            .add(off)
+                            .aligned_cast::<f32>();
                         for (i, &v) in xv.iter().enumerate() {
                             *p.add(i) = v;
                         }
@@ -404,7 +413,11 @@ fn fake_quantize_fixed_matches_cpu() {
                 Op::Param { name } if name == "scale" => {
                     let off = arena.byte_offset(node.id);
                     unsafe {
-                        let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+                        let p = arena
+                            .raw_buf_mut()
+                            .as_mut_ptr()
+                            .add(off)
+                            .aligned_cast::<f32>();
                         for (i, &v) in scale.iter().enumerate() {
                             *p.add(i) = v;
                         }
@@ -418,7 +431,7 @@ fn fake_quantize_fixed_matches_cpu() {
         let n = g.shape(out_id).num_elements().unwrap();
         let off = arena.byte_offset(out_id);
         unsafe {
-            let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
             (0..n).map(|i| *p.add(i)).collect::<Vec<_>>()
         }
     };
@@ -719,7 +732,11 @@ fn fake_quantize_lsq_matches_cpu() {
                 Op::Input { name } if name == "x" => {
                     let off = arena.byte_offset(node.id);
                     unsafe {
-                        let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+                        let p = arena
+                            .raw_buf_mut()
+                            .as_mut_ptr()
+                            .add(off)
+                            .aligned_cast::<f32>();
                         for (i, &v) in xv.iter().enumerate() {
                             *p.add(i) = v;
                         }
@@ -728,7 +745,11 @@ fn fake_quantize_lsq_matches_cpu() {
                 Op::Param { name } if name == "scale" => {
                     let off = arena.byte_offset(node.id);
                     unsafe {
-                        let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+                        let p = arena
+                            .raw_buf_mut()
+                            .as_mut_ptr()
+                            .add(off)
+                            .aligned_cast::<f32>();
                         for (i, &v) in scale.iter().enumerate() {
                             *p.add(i) = v;
                         }
@@ -742,7 +763,7 @@ fn fake_quantize_lsq_matches_cpu() {
         let n = g.shape(out_id).num_elements().unwrap();
         let off = arena.byte_offset(out_id);
         unsafe {
-            let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+            let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
             (0..n).map(|i| *p.add(i)).collect::<Vec<_>>()
         }
     };

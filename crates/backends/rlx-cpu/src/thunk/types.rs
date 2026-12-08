@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
+use rlx_ir::bytes::AlignedCast;
 
 /// Instrumentation: count of `FusedNomicLayer` thunks emitted by the full-layer
 /// fusion in this process. The fusion is otherwise invisible through the
@@ -52,10 +53,10 @@ impl LaneKind {
         unsafe {
             let p = base.add(off);
             match self {
-                LaneKind::F32 => *(p as *const f32).add(idx),
-                LaneKind::F16 => half::f16::from_bits(*(p as *const u16).add(idx)).to_f32(),
-                LaneKind::Bf16 => half::bf16::from_bits(*(p as *const u16).add(idx)).to_f32(),
-                LaneKind::F64 => *(p as *const f64).add(idx) as f32,
+                LaneKind::F32 => *p.aligned_cast::<f32>().add(idx),
+                LaneKind::F16 => half::f16::from_bits(*p.aligned_cast::<u16>().add(idx)).to_f32(),
+                LaneKind::Bf16 => half::bf16::from_bits(*p.aligned_cast::<u16>().add(idx)).to_f32(),
+                LaneKind::F64 => *p.aligned_cast::<f64>().add(idx) as f32,
             }
         }
     }
@@ -69,10 +70,14 @@ impl LaneKind {
         unsafe {
             let p = base.add(off);
             match self {
-                LaneKind::F32 => *(p as *mut f32).add(idx) = v,
-                LaneKind::F16 => *(p as *mut u16).add(idx) = half::f16::from_f32(v).to_bits(),
-                LaneKind::Bf16 => *(p as *mut u16).add(idx) = half::bf16::from_f32(v).to_bits(),
-                LaneKind::F64 => *(p as *mut f64).add(idx) = v as f64,
+                LaneKind::F32 => *p.aligned_cast::<f32>().add(idx) = v,
+                LaneKind::F16 => {
+                    *p.aligned_cast::<u16>().add(idx) = half::f16::from_f32(v).to_bits()
+                }
+                LaneKind::Bf16 => {
+                    *p.aligned_cast::<u16>().add(idx) = half::bf16::from_f32(v).to_bits()
+                }
+                LaneKind::F64 => *p.aligned_cast::<f64>().add(idx) = v as f64,
             }
         }
     }
@@ -3307,10 +3312,19 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         }
         Thunk::Attention { q, k, v, mask, .. } => vec![*q, *k, *v, *mask],
         Thunk::AttentionBackward {
-            q, k, v, dy, mask, ..
+            q,
+            k,
+            v,
+            dy,
+            mask,
+            mask_kind,
+            ..
         } => {
             let mut v = vec![*q, *k, *v, *dy];
-            if *mask != 0 {
+            if matches!(
+                mask_kind,
+                rlx_ir::op::MaskKind::Custom | rlx_ir::op::MaskKind::Bias
+            ) {
                 v.push(*mask);
             }
             v

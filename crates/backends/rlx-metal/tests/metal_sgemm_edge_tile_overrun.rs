@@ -23,6 +23,7 @@
 
 #![cfg(target_os = "macos")]
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_metal::blas::metal_sgemm_bufs;
 use rlx_metal::device::metal_device;
 use std::sync::Mutex;
@@ -72,9 +73,12 @@ fn run_case(m: usize, k: usize, n: usize) {
     let buf = dev.alloc_shared(total);
     unsafe {
         let base = buf.contents() as *mut u8;
-        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off) as *mut f32, a.len());
-        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut f32, b.len());
-        let guard = std::slice::from_raw_parts_mut(base.add(guard_off) as *mut f32, GUARD_ROWS * n);
+        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off).aligned_cast::<f32>(), a.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off).aligned_cast::<f32>(), b.len());
+        let guard = std::slice::from_raw_parts_mut(
+            base.add(guard_off).aligned_cast::<f32>(),
+            GUARD_ROWS * n,
+        );
         guard.fill(SENTINEL);
     }
 
@@ -90,8 +94,9 @@ fn run_case(m: usize, k: usize, n: usize) {
     let (got, guard) = unsafe {
         let base = buf.contents() as *const u8;
         (
-            std::slice::from_raw_parts(base.add(c_off) as *const f32, m * n).to_vec(),
-            std::slice::from_raw_parts(base.add(guard_off) as *const f32, GUARD_ROWS * n).to_vec(),
+            std::slice::from_raw_parts(base.add(c_off).aligned_cast::<f32>(), m * n).to_vec(),
+            std::slice::from_raw_parts(base.add(guard_off).aligned_cast::<f32>(), GUARD_ROWS * n)
+                .to_vec(),
         )
     };
 

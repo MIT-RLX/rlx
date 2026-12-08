@@ -217,6 +217,15 @@ pub fn is_host_node(graph: &Graph, id: NodeId) -> bool {
         {
             true
         }
+        // MIL has no fused multiply-add, and `LowerFma`'s exact f32 emulation
+        // relies on IEEE rounding of every step, which CoreML does not give:
+        // on the default fp32 units (CPU+GPU) the error-free transforms fold
+        // away and the result equals a two-rounding `mul`+`add` bit for bit
+        // (70 840 / 200 000 hard inputs); CPU-only still differs on 7 460
+        // (subnormal product errors flushed). Measured with every step exposed
+        // as an output, each step alone is exact — it is the fused compile.
+        // `f32::mul_add` on the host is exact.
+        Op::Fma => node.shape.dtype() == DType::F32,
         other => is_host_op(other),
     }
 }
@@ -260,6 +269,16 @@ pub fn run_host_node(
             .ok_or_else(|| CoremlError::Runtime(format!("host_exec: missing value for v{}", nid.0)))
     };
     match &node.op {
+        // CPU's kernels: exact single-rounding FMA (broadcasting), and the
+        // pocketfft row kernel the lowered elementwise replay is meant to match.
+        Op::Fma => Ok(rlx_cpu::thunk::run_host_op_node_f32(graph, node, |nid| {
+            env.get(&nid.0).cloned().unwrap_or_default()
+        })),
+        Op::Fft { algo, .. } if *algo != rlx_ir::FftAlgo::Native => {
+            Ok(rlx_cpu::thunk::run_host_op_node_f32(graph, node, |nid| {
+                env.get(&nid.0).cloned().unwrap_or_default()
+            }))
+        }
         Op::Fft { inverse, norm, .. } => {
             let x = load(node.inputs[0])?;
             // The FFT row is the innermost dim (real-block layout: first N real,

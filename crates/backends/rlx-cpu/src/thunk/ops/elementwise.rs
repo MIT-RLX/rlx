@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
+use rlx_ir::bytes::AlignedCast;
 
 #[allow(unused_variables)]
 pub(crate) fn compile_gather(
@@ -2565,7 +2566,7 @@ pub(crate) fn exec_scatter_nd(t: &Thunk, base: *mut u8) {
         let updates_s = sl(*updates, base, updates_len);
         let out = sl_mut(*dst, base, data_len);
         let idx_i64: Vec<i64> = if *indices_i64 != 0 {
-            let ptr = base.add(*indices) as *const i64;
+            let ptr = base.add(*indices).aligned_cast::<i64>();
             std::slice::from_raw_parts(ptr, indices_len).to_vec()
         } else {
             sl(*indices, base, indices_len)
@@ -2584,7 +2585,7 @@ pub(crate) fn exec_scatter_nd(t: &Thunk, base: *mut u8) {
 fn load_indices_i64(base: *mut u8, off: usize, len: usize, as_i64: u8) -> Vec<i64> {
     unsafe {
         if as_i64 != 0 {
-            let ptr = base.add(off) as *const i64;
+            let ptr = base.add(off).aligned_cast::<i64>();
             std::slice::from_raw_parts(ptr, len).to_vec()
         } else {
             sl(off, base, len).iter().map(|&x| x as i64).collect()

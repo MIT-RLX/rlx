@@ -8,6 +8,8 @@
 //!
 //! Run: cargo run --release --example synth_roofline -p rlx-metal
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(target_os = "macos")]
 fn main() {
     use rlx_metal::blas::metal_sgemm;
@@ -53,16 +55,17 @@ fn main() {
             for i in 0..m * kk {
                 let v = ((i * 13 + 7) % 23) as f32 / 23.0;
                 if half {
-                    *(base.add(x_off) as *mut u16).add(i) = half::f16::from_f32(v).to_bits();
+                    *base.add(x_off).aligned_cast::<u16>().add(i) =
+                        half::f16::from_f32(v).to_bits();
                 } else {
-                    *(base.add(x_off) as *mut f32).add(i) = v;
+                    *base.add(x_off).aligned_cast::<f32>().add(i) = v;
                 }
             }
             let ip = base.add(idx_off);
             for i in 0..idx_bytes {
                 *ip.add(i) = ((i * 7 + 1) % NE) as u8;
             }
-            let cp = base.add(cb_off) as *mut f32;
+            let cp = base.add(cb_off).aligned_cast::<f32>();
             for i in 0..NE * D {
                 *cp.add(i) = ((i * 17 + 3) % 31) as f32 / 31.0 - 0.5;
             }
@@ -143,9 +146,10 @@ fn main() {
             (0..m * n)
                 .map(|i| {
                     if half {
-                        half::f16::from_bits(*(base.add(dst_off) as *const u16).add(i)).to_f32()
+                        half::f16::from_bits(*base.add(dst_off).aligned_cast::<u16>().add(i))
+                            .to_f32()
                     } else {
-                        *(base.add(dst_off) as *const f32).add(i)
+                        *base.add(dst_off).aligned_cast::<f32>().add(i)
                     }
                 })
                 .collect()

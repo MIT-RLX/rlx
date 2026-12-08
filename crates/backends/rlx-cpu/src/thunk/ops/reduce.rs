@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
+use rlx_ir::bytes::AlignedCast;
 
 /// Fused sampling step: logits → top-k filter → top-p truncation
 /// → softmax → multinomial sample. Operates on one row of length
@@ -1299,7 +1300,7 @@ pub unsafe fn fill_rng_normal_arena(
         return;
     }
     unsafe {
-        let out = std::slice::from_raw_parts_mut((arena.add(dst_off)) as *mut f32, len);
+        let out = std::slice::from_raw_parts_mut((arena.add(dst_off)).aligned_cast::<f32>(), len);
         rlx_ir::fill_normal_like(out, mean, scale, opts, key, op_seed);
     }
 }
@@ -1318,7 +1319,7 @@ pub unsafe fn fill_rng_uniform_arena(
         return;
     }
     unsafe {
-        let out = std::slice::from_raw_parts_mut((arena.add(dst_off)) as *mut f32, len);
+        let out = std::slice::from_raw_parts_mut((arena.add(dst_off)).aligned_cast::<f32>(), len);
         rlx_ir::fill_uniform_like(out, low, high, opts, key, op_seed);
     }
 }

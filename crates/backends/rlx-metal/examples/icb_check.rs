@@ -7,6 +7,8 @@
 //!
 //! cargo run --example icb_check --release -p rlx-metal
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(target_os = "macos")]
 fn main() {
     use rlx_metal::device::metal_device;
@@ -100,7 +102,11 @@ fn main() {
     }
 
     let got: &[f32] = unsafe {
-        let p = (buf.contents() as *const u8).add(off(3)) as *const f32;
+        let p = buf
+            .contents()
+            .cast::<u8>()
+            .add(off(3))
+            .aligned_cast::<f32>();
         std::slice::from_raw_parts(p, n)
     };
     let max_err = expected

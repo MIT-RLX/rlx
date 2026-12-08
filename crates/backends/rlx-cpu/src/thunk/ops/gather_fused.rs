@@ -9,6 +9,7 @@
 //! tables read segment by segment, a following Transpose written through.
 //! The gathered rows are never materialised.
 
+use rlx_ir::bytes::AlignedCast;
 use std::sync::Arc;
 
 use rlx_ir::{DType, Graph, NodeId};
@@ -146,9 +147,9 @@ impl FusedTable {
     #[inline(always)]
     unsafe fn row_of(&self, base: *mut u8, i: usize) -> usize {
         let r = if self.idx_i64 {
-            (*(base.add(self.idx) as *const i64).add(i)).max(0) as usize
+            (*base.add(self.idx).aligned_cast::<i64>().add(i)).max(0) as usize
         } else {
-            (*(base.add(self.idx) as *const f32).add(i)).max(0.0) as usize
+            (*base.add(self.idx).aligned_cast::<f32>().add(i)).max(0.0) as usize
         };
         r.min(self.rows - 1)
     }
@@ -173,7 +174,7 @@ impl FusedTable {
         let mut lo = 0;
         for &(off, end, neg) in &self.segs {
             if r < end {
-                return ((base.add(off) as *const f32).add((r - lo) * d), neg);
+                return (base.add(off).aligned_cast::<f32>().add((r - lo) * d), neg);
             }
             lo = end;
         }
@@ -286,7 +287,7 @@ impl FusedGather {
     unsafe fn run(&self, base: *mut u8, start: usize, end: usize) {
         let g = self;
         let d = g.dim;
-        let out = base.add(g.out) as *mut f32;
+        let out = base.add(g.out).aligned_cast::<f32>();
         let mut v = vec![0f32; BLOCK.max(d)];
         let mut t = vec![0f32; BLOCK.max(d)];
         let mut w = vec![0f32; BLOCK.max(d)];
@@ -314,7 +315,7 @@ impl FusedGather {
             (_, Some((coef, k))) => {
                 // Blocks of whole output rows: their k terms each, then the sums.
                 let per = (BLOCK / (d * k)).max(1);
-                let c = base.add(coef) as *const f32;
+                let c = base.add(coef).aligned_cast::<f32>();
                 let mut acc = vec![0f32; per * d];
                 let mut i0 = start;
                 while i0 < end {

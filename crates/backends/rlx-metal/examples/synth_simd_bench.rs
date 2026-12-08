@@ -7,6 +7,8 @@
 //! W, no W DRAM read) vs the decompose path (GPU reconstruct → MPS sgemm).
 //! `y = x[m,k] · Ŵ[k,n]`, Ŵ[p,j] = codebook[indices[j, p/d]][p%d]. All f32.
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     println!("Metal only on macOS");
@@ -203,7 +205,7 @@ fn main() {
             for i in 0..m * kk {
                 let v = ((i * 13 + 7) % 23) as f32 / 23.0;
                 x[i] = v;
-                *(base.add(x_o) as *mut f32).add(i) = v;
+                *base.add(x_o).aligned_cast::<f32>().add(i) = v;
             }
             for i in 0..n * nb {
                 let c = ((i * 7 + 1) % NE) as u8;
@@ -213,7 +215,7 @@ fn main() {
             for i in 0..NE * D {
                 let v = ((i * 17 + 3) % 31) as f32 / 31.0 - 0.5;
                 cb[i] = v;
-                *(base.add(cb_o) as *mut f32).add(i) = v;
+                *base.add(cb_o).aligned_cast::<f32>().add(i) = v;
             }
         }
         // CPU reference: y = x · Ŵ, Ŵ[p,j] = cb[idx[j*nb + p/D]][p%D].
@@ -232,7 +234,7 @@ fn main() {
         let maxerr = |off: usize| -> f32 {
             let base = buf.contents() as *const u8;
             (0..m * n)
-                .map(|i| unsafe { (*(base.add(off) as *const f32).add(i) - refy[i]).abs() })
+                .map(|i| unsafe { (*base.add(off).aligned_cast::<f32>().add(i) - refy[i]).abs() })
                 .fold(0f32, f32::max)
         };
 

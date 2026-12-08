@@ -5,6 +5,8 @@
 //
 // End-to-end: TinyConv-MNIST forward + new autodiff pipeline on CPU.
 
+use rlx_ir::bytes::AlignedCast;
+
 mod tinyconv_graph;
 
 use std::collections::HashMap;
@@ -61,7 +63,11 @@ fn remap_graph(g: Graph) -> (Graph, HashMap<NodeId, NodeId>) {
 fn write_slot(arena: &mut Arena, id: NodeId, data: &[f32]) {
     let off = arena.byte_offset(id);
     unsafe {
-        let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+        let p = arena
+            .raw_buf_mut()
+            .as_mut_ptr()
+            .add(off)
+            .aligned_cast::<f32>();
         for (i, &v) in data.iter().enumerate() {
             *p.add(i) = v;
         }
@@ -71,7 +77,7 @@ fn write_slot(arena: &mut Arena, id: NodeId, data: &[f32]) {
 fn read_slot(arena: &Arena, id: NodeId, n: usize) -> Vec<f32> {
     let off = arena.byte_offset(id);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
         (0..n).map(|i| *p.add(i)).collect()
     }
 }

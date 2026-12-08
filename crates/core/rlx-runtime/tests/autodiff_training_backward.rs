@@ -10,6 +10,7 @@ use rlx_compile::legalize_broadcast::run_with_remap;
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{compile_thunks, execute_thunks};
 use rlx_cpu::training_bwd;
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::op::ReduceOp;
 use rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
@@ -28,7 +29,11 @@ fn run_bwd(bwd: Graph, slots: &[(&str, &[f32])], out_idx: usize) -> Vec<f32> {
             .expect(name);
         let off = arena.byte_offset(r(id));
         unsafe {
-            let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
+            let p = arena
+                .raw_buf_mut()
+                .as_mut_ptr()
+                .add(off)
+                .aligned_cast::<f32>();
             for (i, &v) in data.iter().enumerate() {
                 *p.add(i) = v;
             }
@@ -39,7 +44,7 @@ fn run_bwd(bwd: Graph, slots: &[(&str, &[f32])], out_idx: usize) -> Vec<f32> {
     let n = bwd.node(out_id).shape.num_elements().unwrap();
     let off = arena.byte_offset(out_id);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
         (0..n).map(|i| *p.add(i)).collect()
     }
 }

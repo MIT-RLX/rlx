@@ -10,6 +10,7 @@
 //!   3. Compile thunk schedule
 //!   4. On each run: encode thunks into a command buffer, commit, wait
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -453,22 +454,23 @@ impl MetalExecutable {
             let base = (buf.contents() as *mut u8).add(slot.offset);
             match slot.dtype {
                 rlx_ir::DType::F32 => {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), base.aligned_cast::<f32>(), len);
                 }
                 rlx_ir::DType::F16 => {
-                    let dst = std::slice::from_raw_parts_mut(base as *mut half::f16, len);
+                    let dst = std::slice::from_raw_parts_mut(base.aligned_cast::<half::f16>(), len);
                     for (i, &v) in data.iter().take(len).enumerate() {
                         dst[i] = half::f16::from_f32(v);
                     }
                 }
                 rlx_ir::DType::BF16 => {
-                    let dst = std::slice::from_raw_parts_mut(base as *mut half::bf16, len);
+                    let dst =
+                        std::slice::from_raw_parts_mut(base.aligned_cast::<half::bf16>(), len);
                     for (i, &v) in data.iter().take(len).enumerate() {
                         dst[i] = half::bf16::from_f32(v);
                     }
                 }
                 _ => {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), base.aligned_cast::<f32>(), len);
                 }
             }
         }

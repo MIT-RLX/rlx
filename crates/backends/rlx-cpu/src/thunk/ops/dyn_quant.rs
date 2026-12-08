@@ -12,6 +12,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::thunk::*;
+use rlx_ir::bytes::AlignedCast;
 
 /// One row's quantization, in the op's f32 arithmetic: the scale, and the
 /// row written as `q − 128`. Returns `(scale, 128 − zero_point)`.
@@ -54,7 +55,7 @@ fn quantize_row_packed(x: &[f32], dst: &mut [i8]) -> (f32, i32) {
         while i + 16 <= x.len() {
             quantize_neon(&x[i..i + 16], &mut tmp, s, zp);
             let v = vreinterpretq_u32_s8(vld1q_s8(tmp.as_ptr()));
-            let d = dst.as_mut_ptr().add(i / 4 * 64) as *mut u32;
+            let d = dst.as_mut_ptr().add(i / 4 * 64).aligned_cast::<u32>();
             vst1q_lane_u32::<0>(d, v);
             vst1q_lane_u32::<1>(d.add(16), v);
             vst1q_lane_u32::<2>(d.add(32), v);
@@ -503,11 +504,11 @@ pub(crate) fn exec_dyn_quant_mat_mul(t: &Thunk, base: *mut u8) {
     let (m, k, n) = (*m as usize, *k as usize, *n as usize);
     // SAFETY: offsets and extents come from the memory plan for these nodes.
     unsafe {
-        let x = std::slice::from_raw_parts(base.add(*x) as *const f32, m * k);
+        let x = std::slice::from_raw_parts(base.add(*x).aligned_cast::<f32>(), m * k);
         let w = std::slice::from_raw_parts(base.add(*w) as *const i8, n * k);
-        let ws = std::slice::from_raw_parts(base.add(*ws) as *const f32, n);
-        let bias = bias.map(|b| std::slice::from_raw_parts(base.add(b) as *const f32, n));
-        let out = std::slice::from_raw_parts_mut(base.add(*out) as *mut f32, m * n);
+        let ws = std::slice::from_raw_parts(base.add(*ws).aligned_cast::<f32>(), n);
+        let bias = bias.map(|b| std::slice::from_raw_parts(base.add(b).aligned_cast::<f32>(), n));
+        let out = std::slice::from_raw_parts_mut(base.add(*out).aligned_cast::<f32>(), m * n);
         dyn_quant_matmul(x, w, ws, bias, out, m, k, n);
     }
 }

@@ -67,6 +67,7 @@ use crate::mtl::{
     MTLResourceOptions, MTLSize, NSRange,
 };
 use objc::{msg_send, sel, sel_impl};
+use rlx_ir::bytes::AlignedCast;
 use std::sync::OnceLock;
 
 use crate::thunk::Thunk;
@@ -473,7 +474,7 @@ fn encode_thunk_into_icb(
     // `cb_off`, return the byte offset of slot `i`.
     let write_u32s = |vals: &[u32]| unsafe {
         let p = constants_buf.contents() as *mut u8;
-        let dst = p.add(cb_off) as *mut u32;
+        let dst = p.add(cb_off).aligned_cast::<u32>();
         for (i, &v) in vals.iter().enumerate() {
             *dst.add(i) = v;
         }
@@ -487,7 +488,7 @@ fn encode_thunk_into_icb(
     // u32s go after them, addressed by explicit byte offset.
     let write_u64s = |vals: &[u64]| unsafe {
         let p = constants_buf.contents() as *mut u8;
-        let dst = p.add(cb_off) as *mut u64;
+        let dst = p.add(cb_off).aligned_cast::<u64>();
         for (i, &v) in vals.iter().enumerate() {
             *dst.add(i) = v;
         }
@@ -499,11 +500,11 @@ fn encode_thunk_into_icb(
     let write_u64_at = |byte: usize, v: u64| unsafe {
         debug_assert_eq!(byte % 8, 0, "ulong constant must be 8-byte aligned");
         let p = constants_buf.contents() as *mut u8;
-        *(p.add(cb_off + byte) as *mut u64) = v;
+        *p.add(cb_off + byte).aligned_cast::<u64>() = v;
     };
     let write_u32_at = |byte: usize, v: u32| unsafe {
         let p = constants_buf.contents() as *mut u8;
-        *(p.add(cb_off + byte) as *mut u32) = v;
+        *p.add(cb_off + byte).aligned_cast::<u32>() = v;
     };
     let cb_at = |byte: usize| -> u64 { (cb_off + byte) as u64 };
 
@@ -689,7 +690,7 @@ fn encode_thunk_into_icb(
             write_u32s(&[*h]);
             unsafe {
                 let p = constants_buf.contents() as *mut u8;
-                let f = p.add(cb_off + 4) as *mut f32;
+                let f = p.add(cb_off + 4).aligned_cast::<f32>();
                 *f = *eps;
             }
             cmd.set_compute_pipeline_state(&k.layer_norm);
@@ -736,7 +737,7 @@ fn encode_thunk_into_icb(
             write_u32s(&[*h]);
             unsafe {
                 let p = constants_buf.contents() as *mut u8;
-                let f = p.add(cb_off + 4) as *mut f32;
+                let f = p.add(cb_off + 4).aligned_cast::<f32>();
                 *f = *eps;
             }
             cmd.set_compute_pipeline_state(&k.fused_residual_ln);

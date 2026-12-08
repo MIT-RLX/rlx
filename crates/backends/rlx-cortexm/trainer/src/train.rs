@@ -12,6 +12,7 @@
 
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{ThunkSchedule, compile_thunks, execute_thunks};
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId, Op, Philox4x32};
 
 use crate::Args;
@@ -437,13 +438,13 @@ fn run_graphfused(dataset: &Dataset, args: &Args) -> Result<TrainedModel, String
                 for &(pb, vb, pnb, vnb, n) in &upd_off {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
-                            base.add(pnb) as *const f32,
-                            base.add(pb) as *mut f32,
+                            base.add(pnb).aligned_cast::<f32>(),
+                            base.add(pb).aligned_cast::<f32>(),
                             n,
                         );
                         std::ptr::copy_nonoverlapping(
-                            base.add(vnb) as *const f32,
-                            base.add(vb) as *mut f32,
+                            base.add(vnb).aligned_cast::<f32>(),
+                            base.add(vb).aligned_cast::<f32>(),
                             n,
                         );
                     }
@@ -585,14 +586,14 @@ fn fill_batch(arena: &mut Arena, input: NodeId, labels: NodeId, split: &Split, i
     let label_off = arena.byte_offset(labels);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(img_off) as *mut f32;
+        let p = buf.as_mut_ptr().add(img_off).aligned_cast::<f32>();
         for (i, &idx) in indices.iter().enumerate() {
             // Each image is a contiguous PIXELS block — one memcpy, not a
             // PIXELS-long scalar copy.
             let src = split.image(idx);
             std::ptr::copy_nonoverlapping(src.as_ptr(), p.add(i * PIXELS), PIXELS);
         }
-        let lp = buf.as_mut_ptr().add(label_off) as *mut f32;
+        let lp = buf.as_mut_ptr().add(label_off).aligned_cast::<f32>();
         for (i, &idx) in indices.iter().enumerate() {
             *lp.add(i) = split.labels[idx];
         }
@@ -612,12 +613,12 @@ fn fill_batch_contiguous(
     let buf = arena.raw_buf_mut();
     unsafe {
         // One contiguous memcpy for images.
-        let dst_img = buf.as_mut_ptr().add(img_off) as *mut f32;
+        let dst_img = buf.as_mut_ptr().add(img_off).aligned_cast::<f32>();
         let src_img = split.images.as_ptr().add(start * PIXELS);
         std::ptr::copy_nonoverlapping(src_img, dst_img, batch * PIXELS);
 
         // One contiguous memcpy for labels.
-        let dst_lbl = buf.as_mut_ptr().add(label_off) as *mut f32;
+        let dst_lbl = buf.as_mut_ptr().add(label_off).aligned_cast::<f32>();
         let src_lbl = split.labels.as_ptr().add(start);
         std::ptr::copy_nonoverlapping(src_lbl, dst_lbl, batch);
     }
@@ -675,7 +676,7 @@ fn argmax_f32(row: &[f32]) -> usize {
 pub fn read_arena(arena: &Arena, id: NodeId, len: usize) -> Vec<f32> {
     let off = arena.byte_offset(id);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
+        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
         (0..len).map(|i| *p.add(i)).collect()
     }
 }
@@ -683,14 +684,14 @@ pub fn read_arena(arena: &Arena, id: NodeId, len: usize) -> Vec<f32> {
 #[inline]
 fn read_scalar(arena: &Arena, id: NodeId) -> f32 {
     let off = arena.byte_offset(id);
-    unsafe { *(arena.raw_buf().as_ptr().add(off) as *const f32) }
+    unsafe { *arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>() }
 }
 
 pub fn write_arena(arena: &mut Arena, id: NodeId, data: &[f32]) {
     let off = arena.byte_offset(id);
     let buf = arena.raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(off) as *mut f32;
+        let p = buf.as_mut_ptr().add(off).aligned_cast::<f32>();
         for (i, &v) in data.iter().enumerate() {
             *p.add(i) = v;
         }

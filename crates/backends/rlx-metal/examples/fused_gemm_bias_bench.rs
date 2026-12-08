@@ -7,6 +7,8 @@
 //! dispatch (two dispatches — what MPS forces, since it can't fuse). Measures the
 //! end-to-end win on the kernels we're required to hand-roll. `C = relu(A·B + bias)`.
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     println!("Metal only on macOS");
@@ -137,15 +139,15 @@ fn main() {
             let base = buf.contents() as *mut u8;
             for i in 0..m * kk {
                 x[i] = ((i * 13 + 7) % 23) as f32 / 23.0;
-                *(base.add(x_o) as *mut f32).add(i) = x[i];
+                *base.add(x_o).aligned_cast::<f32>().add(i) = x[i];
             }
             for i in 0..kk * n {
                 w[i] = ((i * 17 + 3) % 31) as f32 / 31.0 - 0.5;
-                *(base.add(w_o) as *mut f32).add(i) = w[i];
+                *base.add(w_o).aligned_cast::<f32>().add(i) = w[i];
             }
             for i in 0..n {
                 bias[i] = (i % 7) as f32 * 0.1 - 0.3;
-                *(base.add(bias_o) as *mut f32).add(i) = bias[i];
+                *base.add(bias_o).aligned_cast::<f32>().add(i) = bias[i];
             }
         }
         // CPU reference: relu(x·W + bias).
@@ -162,7 +164,7 @@ fn main() {
         let err = |off: usize| unsafe {
             let base = buf.contents() as *const u8;
             (0..m * n)
-                .map(|i| (*(base.add(off) as *const f32).add(i) - r[i]).abs())
+                .map(|i| (*base.add(off).aligned_cast::<f32>().add(i) - r[i]).abs())
                 .fold(0f32, f32::max)
         };
 

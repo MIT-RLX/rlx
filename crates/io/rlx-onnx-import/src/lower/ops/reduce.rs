@@ -319,7 +319,21 @@ pub(super) fn lower_topk(
         }
         Shape::from_dims(&dims, DType::I64)
     };
-    let indices = m.add_node(Op::TopK { k }, vec![x], idx_shape);
+    // `Op::TopK` selects along the LAST axis. For any other axis (LightGlue's
+    // column-wise `max(1)` of the assignment matrix) move `axis` last, select,
+    // and move the indices back — a swap permutation is its own inverse.
+    let in_rank = m.shape(x).rank();
+    let indices = if in_rank >= 2 && axis + 1 < in_rank {
+        let mut perm: Vec<usize> = (0..in_rank).collect();
+        perm.swap(axis, in_rank - 1);
+        let xt = m.transpose_(x, perm.clone());
+        let mut tdims: Vec<Dim> = (0..in_rank).map(|d| idx_shape.dim(perm[d])).collect();
+        tdims[in_rank - 1] = Dim::Static(k);
+        let idx_t = m.add_node(Op::TopK { k }, vec![xt], Shape::from_dims(&tdims, DType::I64));
+        m.transpose_(idx_t, perm)
+    } else {
+        m.add_node(Op::TopK { k }, vec![x], idx_shape)
+    };
     if node.outputs.len() >= 2 && !node.outputs[1].is_empty() {
         ctx.env.insert(node.outputs[1].clone(), indices);
     }

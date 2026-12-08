@@ -17,6 +17,8 @@
 // allow in `src/lib.rs`.
 #![allow(unexpected_cfgs)]
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
@@ -84,11 +86,11 @@ fn main() {
         let (m, k, n) = (256usize, 1024usize, 3072usize);
         let (ao, bo, co) = (0usize, al(m * k * 4), al(al(m * k * 4) + k * n * 2));
         unsafe {
-            let a = base.add(ao) as *mut f32;
+            let a = base.add(ao).aligned_cast::<f32>();
             for i in 0..m * k {
                 *a.add(i) = 0.01;
             }
-            let b = base.add(bo) as *mut f16;
+            let b = base.add(bo).aligned_cast::<f16>();
             for i in 0..k * n {
                 *b.add(i) = f16::from_f32(0.01);
             }
@@ -125,14 +127,14 @@ fn main() {
         }
         // Fill A (f32 + f16) and B (f16 shared).
         unsafe {
-            let a32 = base.add(a_f32_off) as *mut f32;
-            let a16 = base.add(a_f16_off) as *mut f16;
+            let a32 = base.add(a_f32_off).aligned_cast::<f32>();
+            let a16 = base.add(a_f16_off).aligned_cast::<f16>();
             for i in 0..m * k {
                 let v = rnd(i as u64 * 2654435761);
                 *a32.add(i) = v;
                 *a16.add(i) = f16::from_f32(v);
             }
-            let b16 = base.add(b_f16_off) as *mut f16;
+            let b16 = base.add(b_f16_off).aligned_cast::<f16>();
             for i in 0..k * n {
                 *b16.add(i) = f16::from_f32(rnd(0x1234 ^ (i as u64 * 40503)));
             }
@@ -164,8 +166,8 @@ fn main() {
         // Accuracy: max abs diff of the two C's (ours f32 vs MPS f16→f32).
         let mut maxdiff = 0f32;
         unsafe {
-            let c32 = base.add(c_f32_off) as *const f32;
-            let c16 = base.add(c_f16_off) as *const f16;
+            let c32 = base.add(c_f32_off).aligned_cast::<f32>();
+            let c16 = base.add(c_f16_off).aligned_cast::<f16>();
             for i in 0..m * n {
                 let d = (*c32.add(i) - (*c16.add(i)).to_f32()).abs();
                 if d > maxdiff {
@@ -230,7 +232,7 @@ fn main() {
         let dst_off = al(w16_off + k * n * 2);
         let wq_off = al(dst_off + n * 4);
         unsafe {
-            let x = base.add(x_off) as *mut f32;
+            let x = base.add(x_off).aligned_cast::<f32>();
             for i in 0..k {
                 *x.add(i) = rnd(i as u64 * 40503) * 0.1;
             }

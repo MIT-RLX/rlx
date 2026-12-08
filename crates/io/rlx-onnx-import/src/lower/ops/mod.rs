@@ -2485,19 +2485,18 @@ fn eval_static_shape_vector_uncached(
             )
         }
         "Range" if node.inputs.len() >= 3 => {
-            let start =
-                crate::tensor_data::i64_tensor(&ctx.i64_params, &ctx.params, &node.inputs[0])
+            // Each bound is a constant or foldable shape arithmetic (ALIKED's
+            // `Range(0, Cast(Shape(x)[3]), 1)`). An unresolvable bound makes
+            // the whole Range unknown — defaulting it (limit 0) folded the
+            // range to `[start]` and a later `Range[-1:]` to `0` instead of W-1.
+            let scalar = |i: usize| -> Option<i64> {
+                crate::tensor_data::i64_tensor(&ctx.i64_params, &ctx.params, &node.inputs[i])
+                    .or_else(|| eval_static_shape_vector(ctx, m, &node.inputs[i], depth + 1))
                     .and_then(|v| v.first().copied())
-                    .unwrap_or(0);
-            let limit =
-                crate::tensor_data::i64_tensor(&ctx.i64_params, &ctx.params, &node.inputs[1])
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(0);
-            let delta =
-                crate::tensor_data::i64_tensor(&ctx.i64_params, &ctx.params, &node.inputs[2])
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(1)
-                    .max(1);
+            };
+            let start = scalar(0)?;
+            let limit = scalar(1)?;
+            let delta = scalar(2)?.max(1);
             if limit <= start {
                 return Some(vec![start]);
             }

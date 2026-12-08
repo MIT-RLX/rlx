@@ -284,8 +284,9 @@ pub fn process_rss_bytes() -> Option<usize> {
         if rc != 0 {
             return None;
         }
-        // SAFETY: resident_size is the second u64 of the 48-byte buffer.
-        let resident = unsafe { std::ptr::read_unaligned((info.as_ptr() as *const u64).add(1)) };
+        // resident_size is the second u64 of the 48-byte buffer.
+        let b = rlx_ir::bytes::as_bytes(&info);
+        let resident = u64::from_ne_bytes(b[8..16].try_into().unwrap());
         Some(resident as usize)
     }
     #[cfg(target_os = "linux")]

@@ -318,7 +318,15 @@ impl VulkanDevice {
             queue,
             queue_family,
             mem_props,
-            limits: props.limits,
+            limits: {
+                // Testing: cap maxStorageBufferRange to exercise the
+                // sharded-arena path on small graphs.
+                let mut l = props.limits;
+                if let Some(mib) = rlx_ir::env::var("RLX_VULKAN_MAX_RANGE_MIB").and_then(|v| v.parse::<u64>().ok()) {
+                    l.max_storage_buffer_range = l.max_storage_buffer_range.min((mib.max(1) * 1024 * 1024).min(u32::MAX as u64) as u32);
+                }
+                l
+            },
             name,
             portability: is_portability,
             coop_matmul,

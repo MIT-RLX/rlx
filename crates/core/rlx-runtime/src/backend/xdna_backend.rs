@@ -2338,11 +2338,8 @@ impl ExecutableGraph for XdnaDm2Exec {
 
 /// Reinterpret an f32 slice as i32 (same 4-byte cells) for the byte-level shim.
 fn as_i32(x: &[f32]) -> &[i32] {
-    // SAFETY: f32 and i32 have the same size AND the same alignment, so this
-    // neither over-reads nor raises the alignment requirement (unlike a
-    // `&[u8]` → `&[f32]` cast, which does and needs `rlx_ir::bytes`). Every
-    // 4-byte pattern is a valid i32.
-    unsafe { std::slice::from_raw_parts(x.as_ptr() as *const i32, x.len()) }
+    // f32 and i32 share size and alignment, so this cannot fail.
+    rlx_ir::bytes::try_cast_slice(rlx_ir::bytes::as_bytes(x)).expect("f32 → i32 view")
 }
 
 /// A binary f32 op on the NPU (a ⊙ b): two graph inputs → `NpuIo::run2`, f32↔i32

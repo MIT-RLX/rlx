@@ -246,6 +246,33 @@ fn emulated_fma_is_bit_exact() {
         let got = run_fma(d, lowered.clone(), &x);
         let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
         eprintln!("{d:?} emulated fma: {diff}/{n} differ (mul+add would: {naive})");
+        // CoreML's compile folds the error-free transforms (CPU+GPU units: the
+        // result is `mul`+`add` bit for bit), so the emulation can't be exact
+        // there; the backend hosts `Op::Fma` instead (`native_fma_is_bit_exact`).
+        // Asserted so a change in either direction is noticed.
+        let known = d == Device::Ane;
+        if (diff > 0) != known {
+            bad.push(format!("{d:?}: {diff} (known deviation: {known})"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// `Op::Fma` as written — whatever each backend does with it (native
+/// instruction, `LowerFma`, or a host fallback) — rounds once, on every device.
+#[test]
+fn native_fma_is_bit_exact() {
+    let n = 200_000;
+    let x = hard_fma_inputs(n);
+    let want: Vec<u32> = (0..n)
+        .map(|i| x[0][i].mul_add(x[1][i], x[2][i]).to_bits())
+        .collect();
+    let mut bad = vec![];
+    for d in rlx_runtime::device_ext::available_devices() {
+        let _gpu = common::GpuTestGuard::acquire(d);
+        let got = run_fma(d, fma_graph(n), &x);
+        let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        eprintln!("{d:?} fma: {diff}/{n} differ");
         if diff > 0 {
             bad.push(format!("{d:?}: {diff}"));
         }

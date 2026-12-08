@@ -17,6 +17,7 @@
 //! (CPU/WASM), unified memory (Apple Silicon Metal/MPSGraph), and
 //! discrete-VRAM backends (CUDA/ROCm) where reading involves a copy.
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{DType, NodeId};
 
 /// Per-backend arena interface.
@@ -67,26 +68,26 @@ pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], 
             // F64 slots are 8 B/elem; widen the f32 input. (Values carry
             // f32 precision — this is the f32 entry path; `run_typed`'s
             // `all_f64` branch is the full-precision route.)
-            let dst = dst_ptr as *mut f64;
+            let dst = dst_ptr.aligned_cast::<f64>();
             for i in 0..n {
                 *dst.add(i) = src[i] as f64;
             }
         },
         DType::F16 => unsafe {
-            let dst = dst_ptr as *mut half::f16;
+            let dst = dst_ptr.aligned_cast::<half::f16>();
             for i in 0..n {
                 *dst.add(i) = half::f16::from_f32(src[i]);
             }
         },
         DType::BF16 => unsafe {
-            let dst = dst_ptr as *mut half::bf16;
+            let dst = dst_ptr.aligned_cast::<half::bf16>();
             for i in 0..n {
                 *dst.add(i) = half::bf16::from_f32(src[i]);
             }
         },
         DType::C64 => unsafe {
             // Interleaved [re, im, re, im, ...]; `max_elems` is complex count.
-            let dst = dst_ptr as *mut f32;
+            let dst = dst_ptr.aligned_cast::<f32>();
             let n = src.len().min(max_elems.saturating_mul(2));
             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
         },
@@ -94,7 +95,7 @@ pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], 
             // Interleaved [re, im, ...] f64 pairs (16 B/elem); `max_elems`
             // is complex count. This is the f32 entry path: widen each
             // interleaved f32 lane to f64 (values carry f32 precision).
-            let dst = dst_ptr as *mut f64;
+            let dst = dst_ptr.aligned_cast::<f64>();
             let n = src.len().min(max_elems.saturating_mul(2));
             for i in 0..n {
                 *dst.add(i) = src[i] as f64;
@@ -120,7 +121,7 @@ pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], 
         },
         // 2-byte slot.
         DType::I16 => unsafe {
-            let dst = dst_ptr as *mut i16;
+            let dst = dst_ptr.aligned_cast::<i16>();
             for i in 0..n {
                 *dst.add(i) = src[i] as i16;
             }
@@ -128,7 +129,7 @@ pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], 
         // F32 / I32 / U32: 4 B/elem, so the width matches. Integers keep the
         // long-standing f32-bit-aliased representation of the f32 arena here.
         _ => unsafe {
-            let dst = dst_ptr as *mut f32;
+            let dst = dst_ptr.aligned_cast::<f32>();
             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
         },
     }
@@ -141,7 +142,7 @@ pub unsafe fn read_typed_to_f32(src_ptr: *const u8, dtype: DType, n_elems: usize
             // F64 slots are 8 B/elem; narrow to f32 for the f32 read path.
             let mut out = Vec::with_capacity(n_elems);
             unsafe {
-                let src = src_ptr as *const f64;
+                let src = src_ptr.aligned_cast::<f64>();
                 for i in 0..n_elems {
                     out.push(*src.add(i) as f32);
                 }
@@ -151,7 +152,7 @@ pub unsafe fn read_typed_to_f32(src_ptr: *const u8, dtype: DType, n_elems: usize
         DType::F16 => {
             let mut out = Vec::with_capacity(n_elems);
             unsafe {
-                let src = src_ptr as *const half::f16;
+                let src = src_ptr.aligned_cast::<half::f16>();
                 for i in 0..n_elems {
                     out.push((*src.add(i)).to_f32());
                 }
@@ -161,7 +162,7 @@ pub unsafe fn read_typed_to_f32(src_ptr: *const u8, dtype: DType, n_elems: usize
         DType::BF16 => {
             let mut out = Vec::with_capacity(n_elems);
             unsafe {
-                let src = src_ptr as *const half::bf16;
+                let src = src_ptr.aligned_cast::<half::bf16>();
                 for i in 0..n_elems {
                     out.push((*src.add(i)).to_f32());
                 }
@@ -170,13 +171,13 @@ pub unsafe fn read_typed_to_f32(src_ptr: *const u8, dtype: DType, n_elems: usize
         }
         DType::C64 => unsafe {
             // Interleaved [re, im, re, im, ...]; `n_elems` is complex count.
-            let src = src_ptr as *const f32;
+            let src = src_ptr.aligned_cast::<f32>();
             std::slice::from_raw_parts(src, n_elems.saturating_mul(2)).to_vec()
         },
         DType::C128 => unsafe {
             // Interleaved [re, im, ...] f64 pairs (16 B/elem); `n_elems` is
             // complex count. f32 read path: narrow each f64 lane to f32.
-            let src = src_ptr as *const f64;
+            let src = src_ptr.aligned_cast::<f64>();
             let lanes = n_elems.saturating_mul(2);
             let mut out = Vec::with_capacity(lanes);
             for i in 0..lanes {
@@ -195,7 +196,7 @@ pub unsafe fn read_typed_to_f32(src_ptr: *const u8, dtype: DType, n_elems: usize
         // policy change, not a local fix. The WRITE path above is different:
         // it is host input, where a native slot has no room for f32 at all.
         _ => unsafe {
-            let src = src_ptr as *const f32;
+            let src = src_ptr.aligned_cast::<f32>();
             std::slice::from_raw_parts(src, n_elems).to_vec()
         },
     }

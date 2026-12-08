@@ -221,28 +221,10 @@ pub fn with_f32_view<T>(v: &Value, f: impl FnOnce(&[f32]) -> T) -> Option<T> {
     if !matches!(Context::typed_array_type(v), Some(ElementType::Float32)) {
         return None;
     }
-    with_view_bytes(v, |bytes| {
-        let n = bytes.len() / 4;
-        // A `Vec<f32>`-backed buffer is 4-aligned, but an `ArrayBuffer` sliced
-        // at an odd byte offset need not be, so read through `from_ne_bytes`
-        // rather than casting the pointer.
-        let mut scratch: Vec<f32> = Vec::new();
-        let aligned = (bytes.as_ptr() as usize).is_multiple_of(align_of::<f32>());
-        if aligned {
-            // SAFETY: checked alignment, and `n * 4 <= bytes.len()`.
-            let view = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, n) };
-            f(view)
-        } else {
-            scratch.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
-            );
-            f(&scratch)
-        }
-    })
+    // A `Vec<f32>`-backed buffer is 4-aligned, but an `ArrayBuffer` sliced at
+    // an odd byte offset need not be: `decode_le` borrows the former and
+    // copies the latter.
+    with_view_bytes(v, |bytes| f(&rlx_ir::bytes::decode_le::<f32>(bytes)))
 }
 
 /// Read any array-like into `out`, reusing its allocation.

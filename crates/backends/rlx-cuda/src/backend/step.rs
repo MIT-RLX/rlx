@@ -521,6 +521,11 @@ pub(crate) enum Step {
         scale_bits: u32,
         window: u32,
         wrt: u32,
+        /// f32 offset of the `(lse, δ)` row statistics scratch the tiled
+        /// kernels use, or [`ATTN_BWD_NO_STATS`] when the shape takes the
+        /// small shared-memory kernel. Shared by every such step, so it is in
+        /// the write set and the steps serialize.
+        stats_off: u32,
     },
     Rope {
         n_total: u32,
@@ -3096,13 +3101,18 @@ pub(crate) fn step_offsets(step: &Step) -> (Vec<u32>, Vec<u32>) {
             mask_off,
             mask_kind,
             out_off,
+            stats_off,
             ..
         } => {
             let mut r = vec![*q_off, *k_off, *v_off, *dy_off];
             if *mask_kind == 2 || *mask_kind == 4 {
                 r.push(*mask_off);
             }
-            (r, vec![*out_off])
+            let mut w = vec![*out_off];
+            if *stats_off != ATTN_BWD_NO_STATS {
+                w.push(*stats_off);
+            }
+            (r, w)
         }
         Step::Rope {
             in_off,
@@ -4044,6 +4054,17 @@ pub(crate) fn step_offsets(step: &Step) -> (Vec<u32>, Vec<u32>) {
             (reads, vec![*dst_off])
         }
     }
+}
+
+/// [`Step::AttentionBackward::stats_off`] of a step that needs no statistics.
+pub(crate) const ATTN_BWD_NO_STATS: u32 = u32::MAX;
+
+/// Whether an attention backward of this shape takes the block-cooperative
+/// `attention_bwd_small` kernel (the score matrix fits in shared memory). Keep
+/// in sync with `SMALL_ATTN_ELEMS` / `SMALL_ATTN_STAGE` in `attention_bwd.cu`;
+/// every other shape takes `attention_bwd_stats` + `attention_bwd_rows`.
+pub(crate) fn attention_bwd_is_small(seq_q: usize, seq_k: usize, head_dim: usize) -> bool {
+    seq_q * seq_k <= 4096 && seq_k * (head_dim + 1) <= 2560
 }
 
 #[cfg(test)]

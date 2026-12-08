@@ -15,6 +15,8 @@
 //!
 //! Run: cargo run --release --example synth_io_ablation -p rlx-metal
 
+use rlx_ir::bytes::AlignedCast;
+
 #[cfg(target_os = "macos")]
 fn main() {
     use half::f16;
@@ -223,7 +225,11 @@ kernel void gemv_idx4_cbf16(HEAD) {        // L2+L4 stacked
                 best = best.min(t0.elapsed().as_secs_f64() * 1e3 / ITERS as f64);
             }
             let out = unsafe {
-                let p = (buffer.contents() as *const u8).add(dst_off) as *const f32;
+                let p = buffer
+                    .contents()
+                    .cast::<u8>()
+                    .add(dst_off)
+                    .aligned_cast::<f32>();
                 (0..N).map(|i| *p.add(i)).collect()
             };
             (best, out)
@@ -512,7 +518,11 @@ kernel void castf16f32(device float* arena [[buffer(0)]], constant ulong& s_off 
             / s
     };
     let read_dst = || unsafe {
-        let p = (pbuf.contents() as *const u8).add(dstp_off) as *const f32;
+        let p = pbuf
+            .contents()
+            .cast::<u8>()
+            .add(dstp_off)
+            .aligned_cast::<f32>();
         (0..MP * NP).map(|i| *p.add(i)).collect::<Vec<f32>>()
     };
 
@@ -756,7 +766,11 @@ kernel void tiled_db(THEAD) {
             best = best.min(t0.elapsed().as_secs_f64() * 1e3 / ITERS as f64);
         }
         let out = unsafe {
-            let p = (pbuf.contents() as *const u8).add(dstp_off) as *const f32;
+            let p = pbuf
+                .contents()
+                .cast::<u8>()
+                .add(dstp_off)
+                .aligned_cast::<f32>();
             (0..MP * NP).map(|i| *p.add(i)).collect()
         };
         (best, out)

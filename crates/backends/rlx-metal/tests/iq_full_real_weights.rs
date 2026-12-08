@@ -22,6 +22,7 @@
 
 #![cfg(target_os = "macos")]
 
+use rlx_ir::bytes::AlignedCast;
 use std::path::PathBuf;
 
 use rlx_gguf::{GgmlType, GgufFile};
@@ -110,7 +111,11 @@ fn metal_dequant_bytes(scheme_id: u32, packed: &[u8], elems: usize) -> Vec<f32> 
     cmd_buf.wait_until_completed();
     let mut out = vec![0.0f32; elems];
     unsafe {
-        let src = (arena.contents() as *const u8).add(dst_byte_off) as *const f32;
+        let src = arena
+            .contents()
+            .cast::<u8>()
+            .add(dst_byte_off)
+            .aligned_cast::<f32>();
         std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), elems);
     }
     out

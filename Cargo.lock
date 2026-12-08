@@ -5868,8 +5868,10 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "ort",
+ "protobuf",
  "rlx-ir",
  "rlx-onnx-import",
+ "rlx-onnx-proto",
  "rlx-runtime",
  "serde_json",
 ]

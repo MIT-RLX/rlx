@@ -60,7 +60,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use rlx_ir::bytes::{LeBytes, decode_le};
+use rlx_ir::bytes::{ByteReader, BytesError, LeBytes, decode_le};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xxhash_rust::xxh3::xxh3_64;
@@ -311,14 +311,6 @@ pub fn dtype_size(dtype: &str) -> Option<usize> {
     })
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
-}
-
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
-}
-
 #[cfg(feature = "write")]
 fn align_up(n: u64, align: u64) -> u64 {
     n.div_ceil(align) * align
@@ -358,20 +350,27 @@ impl Footer {
     /// The footer at `at`, when it is one and its index is whole.
     fn read(bytes: &[u8], at: usize) -> Option<Self> {
         let b = bytes.get(at..at + FOOTER_SIZE)?;
-        if &b[..8] != FOOTER_MAGIC
-            || u32_at(b, 8) > SECTIONS_VERSION
-            || u64_at(b, 72) != xxh3_64(&b[..72])
-        {
-            return None;
-        }
-        let f = Self {
-            segment_start: u64_at(b, 16),
-            index_offset: u64_at(b, 24),
-            index_len: u64_at(b, 32),
-            prev: u64_at(b, 40),
-            generation: u64_at(b, 48),
-            index_hash: u64_at(b, 56),
+        // Fields in file order; the layout is the mirror of `encode`.
+        let parse = || -> Result<Option<Self>, BytesError> {
+            let mut r = ByteReader::new(b);
+            let magic: [u8; 8] = r.read()?;
+            let version: u32 = r.read()?;
+            r.skip(4)?; // reserved
+            let f = Self {
+                segment_start: r.read()?,
+                index_offset: r.read()?,
+                index_len: r.read()?,
+                prev: r.read()?,
+                generation: r.read()?,
+                index_hash: r.read()?,
+            };
+            r.skip(8)?; // reserved
+            let hash: u64 = r.read()?;
+            let ok =
+                &magic == FOOTER_MAGIC && version <= SECTIONS_VERSION && hash == xxh3_64(&b[..72]);
+            Ok(ok.then_some(f))
         };
+        let f = parse().ok()??;
         let end = f.index_offset.checked_add(f.index_len)?;
         if f.segment_start > f.index_offset || end > at as u64 {
             return None;
@@ -513,15 +512,20 @@ impl<'a> Sections<'a> {
             ix.len() >= INDEX_HEADER && &ix[..8] == INDEX_MAGIC,
             "no section index at {at}"
         );
+        let mut r = ByteReader::at(ix, 8)?;
+        let version: u32 = r.read()?;
         ensure!(
-            u32_at(ix, 8) <= SECTIONS_VERSION,
-            "section index version {} is newer than this reader",
-            u32_at(ix, 8)
+            version <= SECTIONS_VERSION,
+            "section index version {version} is newer than this reader"
         );
-        let n = u32_at(ix, 12) as usize;
-        let strings_len = u64_at(ix, 16) as usize;
+        let n = r.read::<u32>()? as usize;
+        let strings_len = r.read::<u64>()? as usize;
+        // Checked: `strings_len` comes from the file and must not wrap the sum
+        // into a plausible size.
         ensure!(
-            INDEX_HEADER + n * RECORD_SIZE + strings_len == ix.len(),
+            n.checked_mul(RECORD_SIZE)
+                .and_then(|recs| recs.checked_add(strings_len))
+                == Some(r.remaining()),
             "the section index at {at} is not its stated size"
         );
         let seg = Segment {
@@ -547,16 +551,12 @@ impl<'a> Sections<'a> {
 
     /// Record `i`'s string field at `at` (0 name, 8 meta, 16 group).
     fn field(bytes: &'a [u8], seg: &Segment, i: usize, at: usize) -> Result<&'a [u8]> {
-        let r = seg.records + i * RECORD_SIZE;
-        let (off, len) = (
-            u32_at(bytes, r + at) as usize,
-            u32_at(bytes, r + at + 4) as usize,
-        );
-        ensure!(
-            off + len <= seg.strings_len,
-            "section record {i} points past its strings"
-        );
-        Ok(&bytes[seg.strings + off..seg.strings + off + len])
+        let mut r = ByteReader::at(bytes, seg.records + i * RECORD_SIZE + at)?;
+        let (off, len) = (r.read::<u32>()? as usize, r.read::<u32>()? as usize);
+        let Some(end) = off.checked_add(len).filter(|&end| end <= seg.strings_len) else {
+            bail!("section record {i} points past its strings");
+        };
+        Ok(&bytes[seg.strings + off..seg.strings + end])
     }
 
     /// Resolve external parts relative to `dir` (the file's directory).
@@ -772,21 +772,25 @@ impl<'a> Sections<'a> {
             serde_json::from_slice(meta).context("a section's info")?
         };
         let group = text(16)?;
-        let flags = r[27];
+        let mut rd = ByteReader::at(r, 24)?;
+        let [kind, codec, align_log2, flags]: [u8; 4] = rd.read()?;
+        let version: u32 = rd.read()?;
+        let (offset, length, raw_length, checksum): (u64, u64, u64, u64) =
+            (rd.read()?, rd.read()?, rd.read()?, rd.read()?);
         Ok(Section {
             name: text(0)?,
-            kind: SectionKind::of(r[24])?,
-            codec: SectionCodec::of(r[25])?,
-            align: 1u64.checked_shl(r[26] as u32).unwrap_or(0),
+            kind: SectionKind::of(kind)?,
+            codec: SectionCodec::of(codec)?,
+            align: 1u64.checked_shl(align_log2 as u32).unwrap_or(0),
             group: (!group.is_empty()).then_some(group),
-            offset: u64_at(r, 32),
-            length: u64_at(r, 40),
-            raw_length: u64_at(r, 48),
-            checksum: (flags & 2 != 0).then(|| u64_at(r, 56)),
+            offset,
+            length,
+            raw_length,
+            checksum: (flags & 2 != 0).then_some(checksum),
             external: flags & 1 != 0,
             info,
             generation: seg.footer.generation,
-            version: u32_at(r, 28),
+            version,
         })
     }
 
@@ -1113,24 +1117,29 @@ impl Blocks {
             b.len() >= 24 && &b[..4] == BLOCKS_MAGIC,
             "not a block-coded payload"
         );
-        let codec = match b[4] {
+        // Header (24 bytes), then the block-length table, then the blocks.
+        let mut r = ByteReader::at(b, 4)?;
+        let codec = match r.read::<u8>()? {
             1 => SectionCodec::Zstd,
             2 => SectionCodec::Lz4,
             c => bail!("unknown block codec {c}"),
         };
-        let block_size = u32_at(b, 8) as usize;
-        let n = u32_at(b, 12) as usize;
-        let raw_len = u64_at(b, 16) as usize;
+        r.skip(3)?;
+        let block_size = r.read::<u32>()? as usize;
+        let n = r.read::<u32>()? as usize;
+        let raw_len = r.read::<u64>()? as usize;
         ensure!(block_size > 0, "block size 0");
         ensure!(
             n == raw_len.div_ceil(block_size),
             "{n} blocks for {raw_len} bytes of {block_size}"
         );
-        let mut at = 24 + 4 * n;
-        ensure!(at <= b.len(), "block table runs past the payload");
+        let lens = r
+            .slice::<u32>(n)
+            .context("block table runs past the payload")?;
+        let mut at = r.position();
         let mut ranges = Vec::with_capacity(n);
-        for i in 0..n {
-            let len = u32_at(b, 24 + 4 * i) as usize;
+        for (i, &len) in lens.iter().enumerate() {
+            let len = len as usize;
             ensure!(at + len <= b.len(), "block {i} runs past the payload");
             ranges.push((at, at + len));
             at += len;
@@ -2163,7 +2172,7 @@ mod write {
         let newest = sections.newest_all()?;
         let anything = !newest.is_empty();
         if !anything && head.starts_with(FLAT_MAGIC) {
-            let flags = u32_at(&head, 12) & !FLAG_SECTIONS;
+            let flags = ByteReader::at(&head, 12)?.read::<u32>()? & !FLAG_SECTIONS;
             head[12..16].copy_from_slice(&flags.to_le_bytes());
         }
         let mut out = Out {

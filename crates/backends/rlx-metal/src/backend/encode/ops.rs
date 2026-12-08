@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]
 
+use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId, Op};
 use std::collections::{HashMap, HashSet};
 
@@ -7557,7 +7558,8 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf_per_row(
         && n.is_multiple_of(8)
         && !rlx_ir::env::flag("RLX_METAL_Q4K_SG_DISABLE");
     let base = buffer.contents() as *const u8;
-    let idx_host = unsafe { std::slice::from_raw_parts(base.add(expert_idx) as *const f32, m) };
+    let idx_host =
+        unsafe { std::slice::from_raw_parts(base.add(expert_idx).aligned_cast::<f32>(), m) };
     for row in 0..m {
         let e = idx_host[row] as usize;
         debug_assert!(e < num_experts, "expert_idx[{row}]={e} >= {num_experts}");
@@ -7610,8 +7612,8 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
 
     let base = buffer.contents() as *const u8;
     unsafe {
-        let x_host = std::slice::from_raw_parts(base.add(input) as *const f32, m * k_dim);
-        let idx_host = std::slice::from_raw_parts(base.add(expert_idx) as *const f32, m);
+        let x_host = std::slice::from_raw_parts(base.add(input).aligned_cast::<f32>(), m * k_dim);
+        let idx_host = std::slice::from_raw_parts(base.add(expert_idx).aligned_cast::<f32>(), m);
         let (packed_in, original_pos, offsets) =
             rlx_cpu::gguf_matmul::grouped_moe_sort_plan(x_host, idx_host, m, k_dim, num_experts);
 
@@ -7621,7 +7623,7 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
 
         std::ptr::copy_nonoverlapping(
             packed_in.as_ptr(),
-            base.add(pack_in_off) as *mut f32,
+            base.add(pack_in_off).aligned_cast::<f32>().cast_mut(),
             packed_in.len(),
         );
 
@@ -7764,7 +7766,8 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
         cmd_buf.commit();
         cmd_buf.wait_until_completed();
 
-        let pack_out_host = std::slice::from_raw_parts(base.add(pack_out_off) as *const f32, m * n);
+        let pack_out_host =
+            std::slice::from_raw_parts(base.add(pack_out_off).aligned_cast::<f32>(), m * n);
         let mut out_host = vec![0f32; m * n];
         rlx_cpu::gguf_matmul::grouped_moe_unpermute_out(
             pack_out_host,
@@ -7773,7 +7776,11 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
             m,
             n,
         );
-        std::ptr::copy_nonoverlapping(out_host.as_ptr(), base.add(dst) as *mut f32, out_host.len());
+        std::ptr::copy_nonoverlapping(
+            out_host.as_ptr(),
+            base.add(dst).aligned_cast::<f32>().cast_mut(),
+            out_host.len(),
+        );
     }
 }
 

@@ -12,15 +12,15 @@ use crate::device::{
 };
 use crate::host_staging::F32HostSlot;
 use crate::kernels::{
-    ada_layer_norm_backward_kernel, ada_layer_norm_kernel, argmax_kernel, attention_bwd_kernel,
-    attention_kernel, attention_row_kernel, batch_elementwise_region_kernel, binary_kernel,
-    compare_kernel, concat_kernel, conv_transpose2d_kernel, conv1d_kernel, conv2d_kernel,
-    conv3d_kernel, copy_kernel, cumsum_backward_kernel, cumsum_kernel, dequant_matmul_kernel,
-    dispatch_grid_1d, dispatch_grid_prologue_nchw, elementwise_region_kernel, expand_kernel,
-    fused_attn_kernel, fused_binary_unary_kernel, fused_residual_ln_kernel,
-    fused_residual_rms_norm_kernel, gated_delta_net_kernel, gated_residual_backward_kernel,
-    gated_residual_kernel, gather_axis_kernel, gather_backward_kernel, gather_kernel,
-    group_norm_kernel, grouped_matmul_kernel, im2col_kernel, layer_norm2d_kernel, layernorm_kernel,
+    ada_layer_norm_backward_kernel, ada_layer_norm_kernel, argmax_kernel, attention_kernel,
+    attention_row_kernel, batch_elementwise_region_kernel, binary_kernel, compare_kernel,
+    concat_kernel, conv_transpose2d_kernel, conv1d_kernel, conv2d_kernel, conv3d_kernel,
+    copy_kernel, cumsum_backward_kernel, cumsum_kernel, dequant_matmul_kernel, dispatch_grid_1d,
+    dispatch_grid_prologue_nchw, elementwise_region_kernel, expand_kernel, fused_attn_kernel,
+    fused_binary_unary_kernel, fused_residual_ln_kernel, fused_residual_rms_norm_kernel,
+    gated_delta_net_kernel, gated_residual_backward_kernel, gated_residual_kernel,
+    gather_axis_kernel, gather_backward_kernel, gather_kernel, group_norm_kernel,
+    grouped_matmul_kernel, im2col_kernel, layer_norm2d_kernel, layernorm_kernel,
     matmul_epilogue_kernel, matmul_kernel, matmul_wmma_kernel, maxpool2d_backward_kernel,
     narrow_kernel, pool1d_kernel, pool2d_kernel, pool3d_kernel, reduce_kernel,
     resize_nearest_2x_kernel, rms_norm_backward_kernel, rms_norm_bwd_zero_kernel,
@@ -101,6 +101,7 @@ impl CudaExecutable {
 
         let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);
         let gn_stats_scratch = group_norm_stats_bytes(&graph);
+        let attn_bwd_stats_scratch = attention_bwd_stats_bytes(&graph);
         // Native `Op::FusedAttentionBlock`: per-block packed-QKV + attn scratch
         // (the projections are GEMMs into these buffers, read by the
         // `fused_attn_block` kernel). Empty when every FAB was decomposed.
@@ -231,6 +232,13 @@ impl CudaExecutable {
         } else {
             0
         };
+        let mut attn_bwd_stats_off = if attn_bwd_stats_scratch > 0 {
+            let aligned = plan.arena_size.div_ceil(16) * 16;
+            plan.arena_size = aligned + attn_bwd_stats_scratch;
+            aligned
+        } else {
+            0
+        };
 
         crate::arena::place_gguf_params_high(&mut plan, &graph, &hoisted, 16);
         if let Err((id, off, end, size)) = crate::arena::u32_reach_ok(&plan, &graph, &hoisted) {
@@ -292,6 +300,9 @@ impl CudaExecutable {
             }
             if gn_stats_scratch > 0 {
                 gn_stats_scratch_off += arena_act_base;
+            }
+            if attn_bwd_stats_scratch > 0 {
+                attn_bwd_stats_off += arena_act_base;
             }
         }
         let half_widen_scratch_f32 = elem_off_u32(half_widen_scratch_off + arena_act_base);
@@ -2324,27 +2335,19 @@ impl CudaExecutable {
                     if q_shape.len() != 4 {
                         panic!("rlx-cuda AttentionBackward: unfuse should have promoted to rank-4");
                     }
-                    // `scores`/`dp` in attention_bwd.cu are fixed at
-                    // MAX_ATTN_SEQ; past that the kernel returns having written
-                    // nothing and the gradient comes back as exact zeros. A
-                    // silent zero gradient is far worse than a stop — training
-                    // proceeds and learns nothing from these tensors — so refuse
-                    // explicitly. head_dim is no longer bounded: its accumulator
-                    // is tiled at MAX_HEAD_DIM inside the kernel.
-                    const MAX_ATTN_SEQ: usize = 512;
-                    let seq_q_chk = q_shape[2].unwrap_static();
-                    let seq_k_chk = k_shape[2].unwrap_static();
-                    assert!(
-                        seq_q_chk <= MAX_ATTN_SEQ && seq_k_chk <= MAX_ATTN_SEQ,
-                        "{}: seq_q {} / seq_k {} exceed the backward kernel's \
-                         supported {}; it would silently produce zero gradients. \
-                         Decompose Op::AttentionBackward for this shape or extend \
-                         the kernel.",
-                        "rlx-cuda AttentionBackward",
-                        seq_q_chk,
-                        seq_k_chk,
-                        MAX_ATTN_SEQ
-                    );
+                    // Small shapes take `attention_bwd_small`; every other
+                    // shape the tiled `attention_bwd_stats` + `attention_bwd_rows`
+                    // pair, which has no sequence-length bound and reads its
+                    // row statistics from the shared scratch planned above.
+                    let stats_off = if attention_bwd_is_small(
+                        q_shape[2].unwrap_static(),
+                        k_shape[2].unwrap_static(),
+                        *head_dim,
+                    ) {
+                        ATTN_BWD_NO_STATS
+                    } else {
+                        (attn_bwd_stats_off / 4) as u32
+                    };
                     let batch = q_shape[0].unwrap_static() as u32;
                     let heads = q_shape[1].unwrap_static() as u32;
                     let seq_q = q_shape[2].unwrap_static() as u32;
@@ -2381,6 +2384,7 @@ impl CudaExecutable {
                         scale_bits: scale.to_bits(),
                         window,
                         wrt: wrt_id,
+                        stats_off,
                     });
                 }
                 Op::Rope {
@@ -5433,6 +5437,34 @@ fn group_norm_stats_bytes(graph: &rlx_ir::Graph) -> usize {
                 Some(
                     s.dim(0).unwrap_static() * g * count.div_ceil(GN_CHUNK as usize).max(1) * 2 * 4,
                 )
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Bytes of `(lse, δ)` row statistics the largest tiled attention backward
+/// needs: two f32 per (batch, head, query). Shared by all of them (they are
+/// serialized through the step write set).
+fn attention_bwd_stats_bytes(graph: &rlx_ir::Graph) -> usize {
+    graph
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.op {
+            rlx_ir::Op::AttentionBackward { head_dim, .. } => {
+                let q = graph.node(node.inputs[0]).shape.dims();
+                let k = graph.node(node.inputs[1]).shape.dims();
+                if q.len() != 4 || k.len() != 4 {
+                    return None;
+                }
+                let (b, h, sq, sk) = (
+                    q[0].unwrap_static(),
+                    q[1].unwrap_static(),
+                    q[2].unwrap_static(),
+                    k[2].unwrap_static(),
+                );
+                (!attention_bwd_is_small(sq, sk, head_dim)).then_some(b * h * sq * 2 * 4)
             }
             _ => None,
         })

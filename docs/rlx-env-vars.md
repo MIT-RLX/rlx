@@ -13,34 +13,34 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 835  
-**Unregistered mentions (migration leftovers):** 174
+**Registered names:** 868  
+**Unregistered mentions (migration leftovers):** 147
 
 ## Groups
 
 - [compile](#compile) — 32
 - [coreml](#coreml) — 20
-- [cpu](#cpu) — 43
-- [cuda](#cuda) — 78
-- [debug](#debug) — 21
+- [cpu](#cpu) — 44
+- [cuda](#cuda) — 81
+- [debug](#debug) — 22
 - [device](#device) — 4
 - [egpu](#egpu) — 8
 - [fft](#fft) — 13
-- [gpu](#gpu) — 8
+- [gpu](#gpu) — 9
 - [gpu-host](#gpu-host) — 1
-- [metal](#metal) — 222
-- [misc](#misc) — 114
+- [metal](#metal) — 231
+- [misc](#misc) — 117
 - [mlx](#mlx) — 30
 - [oneapi](#oneapi) — 5
 - [onnx](#onnx) — 6
 - [qnn](#qnn) — 1
 - [quant](#quant) — 1
-- [rocm](#rocm) — 35
+- [rocm](#rocm) — 40
 - [runtime](#runtime) — 29
 - [tpu](#tpu) — 4
-- [vulkan](#vulkan) — 21
+- [vulkan](#vulkan) — 29
 - [webgl](#webgl) — 3
-- [wgpu](#wgpu) — 116
+- [wgpu](#wgpu) — 118
 - [xdna](#xdna) — 20
 
 ## compile
@@ -133,6 +133,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_CPU_SHARED_WEIGHTS` | Bisect | BoolOr | Backend(cpu) | Share one copy of each large weight across a scope's CPU executables on shared-memory pages (default on; set 0 to opt out) |
 | `RLX_CPU_SME` | Internal | String | Backend(cpu) | Direct ARM SME2 GEMM path (Apple M4+): opt-in with a vendor BLAS, default in `pure-rust` builds (`0` turns it off) |
 | `RLX_CPU_SME_BF16` | Internal | String | Backend(cpu) | Opt in to the native SME bf16 path (Apple M4+) |
+| `RLX_CPU_SME_DQ` | Bisect | String | Backend(cpu) | 0/off/false disables the Apple SME2 int8 dequant GEMM kernel |
 | `RLX_CPU_SME_THREADS` | Internal | String | Backend(cpu) | Worker threads for the f32 SME2 GEMM (default: the CPU pool size) |
 | `RLX_CPU_SME_W8A8` | Internal | String | Backend(cpu) | Opt in to the wired SME W8A8 integer path (Apple M4+) |
 | `RLX_CPU_SPIN_LINGER_US` | Public | U64 | Backend(cpu) | Microseconds rlx-cpu's idle spin-pool workers keep spinning after a run before parking (default 200; 0 parks at once) |
@@ -170,6 +171,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_CUDA_CAPTURE_DEBUG` | Internal | Bool | Backend(cuda) | Check CUDA graph capture state once per step after dispatch |
 | `RLX_CUDA_COMPILE_MODE` | Bisect | String | Backend(cuda) | CUDA compile mode: jit (default) | aot |
 | `RLX_CUDA_COMPILE_TIMING` | Bisect | Bool | Backend(cuda) | Report NVRTC compile time per kernel |
+| `RLX_CUDA_CONV3D` | Bisect | String | Backend(cuda) | Conv3d kernel: naive (one output per thread), cot or cudnn (default: tuned choice) |
 | `RLX_CUDA_CONV_BWD_CUDNN` | Public | Bool | Backend(cuda) | Allow cuDNN for grouped/degenerate Conv2d backward shapes |
 | `RLX_CUDA_CONV_BWD_HOST` | Public | Bool | Backend(cuda) | Force CUDA Conv2d backward through CPU host-fallback (parity/debug) |
 | `RLX_CUDA_CONV_FORCE_GATHER` | Internal | Bool | Backend(cuda) | Force the gather-based conv path instead of cuDNN |
@@ -190,6 +192,8 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_CUDA_GDN_HOST` | Bisect | Bool | Backend(cuda) | Force GatedDeltaNet through the host D2H-CPU-H2D path |
 | `RLX_CUDA_GGUF_FUSED_M1` | Bisect | Bool | Backend(cuda) | Fused m=1 GGUF decode GEMV; set 0 to keep planning scratch |
 | `RLX_CUDA_GGUF_HOST` | Bisect | Bool | Backend(cuda) | Dequantize GGUF weights on the host instead of on device |
+| `RLX_CUDA_GROUP_NORM` | Bisect | String | Backend(cuda) | GroupNorm kernel: single (single-block kernel, no activation epilogue) to time against the default |
+| `RLX_CUDA_HOIST_MIN_BYTES` | Internal | U64 | Backend(cuda) | Minimum GGUF weight size in bytes to hoist into a shared CUDA buffer (default 64 MiB) |
 | `RLX_CUDA_IM2COL_HOST` | Bisect | Bool | Backend(cuda) | Force the host im2col fallback instead of the GPU kernel |
 | `RLX_CUDA_INDEXING_FULL_ARENA` | Bisect | Bool | Backend(cuda) | Give indexing ops the full arena instead of a window |
 | `RLX_CUDA_INDEXING_HOST` | Bisect | Bool | Backend(cuda) | Force ND indexing (GatherND/GatherElements/Scatter*) to the CPU host route |
@@ -257,6 +261,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_KNOWN_FAILURES_ISSUE` | Public | String | Tooling | Run only the known-failure cases listed under this issue (`#N` or `owner/repo#N`) |
 | `RLX_KNOWN_FAILURES_REPORT` | Public | Path | Tooling | Append one JSON line per known-failures verdict to this file |
 | `RLX_POISON_ARENA` | Bisect | Bool | Backend(cpu) | CPU scratch starts as 0xFF (NaN) instead of zeros, at allocation and before each run, so unwritten outputs read NaN |
+| `RLX_PRELUDE_TEST_UNSET_KEY` | Internal | String | Tooling | Never set: the rlx prelude test checks that reading an unset key returns None |
 | `RLX_REQUIRE_DEVICE` | Public | Bool | Tooling | Make a missing GPU a test FAILURE instead of a silent skip (rig runs) |
 | `RLX_RUN_KNOWN_FAILURES` | Public | Bool | Tooling | Fail listed known failures like any other failure |
 | `RLX_SHOW_VALS` | Internal | Bool | Tooling | Print the first mismatching values when a parity test reports a bad case |
@@ -307,6 +312,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Name | Stability | Kind | Layer | Summary |
 |------|-----------|------|-------|---------|
 | `RLX_FFT_FAST` | Public | Bool | Runtime | Enable native on-chip GPU FFT when compiled (0 disables) |
+| `RLX_GPU_NO_GROUP_NORM_ACT_FOLD` | Bisect | Bool | Backend(gpu) | Keep activations after GroupNorm unfolded (CUDA/ROCm fusion ablation) |
 | `RLX_GPU_NO_SHIPPED_TUNING` | Bisect | Bool | Tooling | Ignore the shipped per-arch dispatch tuning rows (user cache still applies) |
 | `RLX_INDEXING_FULL_ARENA` | Public | Bool | Runtime | Force full-arena mirror for indexing host-fallback (bisect; slow on discrete GPUs) |
 | `RLX_STATIC_WEIGHT_PACK` | Public | Bool | Compile | Materialise step-invariant weight packs once and skip after; `=0` opts out |
@@ -358,7 +364,9 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_METAL_CONV3D_FOLDS` | Bisect | Bool | Backend(metal) | Enable the Conv3D concat/upsample/leaky thunk folds (off: they regress arena liveness) |
 | `RLX_METAL_CONV3D_MIN_M` | Bisect | U64 | Backend(metal) | Minimum Conv3D output-position count before the tiled implicit-GEMM kernel is used (default 8) |
 | `RLX_METAL_CONV_BWD_IMPLICIT` | Bisect | Bool | Backend(metal) | Use implicit GEMM for conv backward-weight; set 0 for explicit |
+| `RLX_METAL_CONV_TRANSPOSE3D` | Bisect | String | Backend(metal) | ConvTranspose3d path: gather (skip the stride-2 upsampling kernel) |
 | `RLX_METAL_DEBUG` | Bisect | Bool | Backend(metal) | Extra Metal validity checks and diagnostics |
+| `RLX_METAL_DEBUG_ARENA` | Internal | U64 | Backend(metal) | Print the N largest (op, slot size) groups of the Metal arena by total bytes |
 | `RLX_METAL_DEQUANT_FORCE_GEMV` | Internal | Bool | Backend(metal) | Run m > 4 dequant matmuls as per-row GEMV too (m <= 4 always is) |
 | `RLX_METAL_DEQUANT_GPU_DISABLE` | Public | Bool | Backend(metal) | Disable Metal GPU GGUF/MLX dequant (host / legacy path) aliases: `RLX_DISABLE_METAL_DEQUANT_GPU` |
 | `RLX_METAL_DEQUANT_MATMUL_LEGACY` | Public | Bool | Backend(metal) | Use pre-fused dequant+matmul path (materializes weights) |
@@ -419,6 +427,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_METAL_MATMUL_TRANSPOSE_FOLD` | Internal | String | Backend(metal) | Opt in to folding transposes into Metal matmul (default off) |
 | `RLX_METAL_MATMUL_TRANSPOSE_FOLD_WEIGHTS` | Internal | String | Backend(metal) | Fold transposes into weight operands of Metal matmul |
 | `RLX_METAL_MLP_SG` | Internal | String | Backend(metal) | Simdgroup MLP kernel; set 0 to disable |
+| `RLX_METAL_MOE_GEMM` | Bisect | Bool | Backend(metal) | Grouped MoE prefill GEMM (m > 64): a routing count and scatter pass then one 64x64 tile per expert group, instead of one routed GEMV per token band |
 | `RLX_METAL_MPSGRAPH_BIG_ARENA` | Bisect | Bool | Backend(metal) | Allow MPSGraph to use the large arena |
 | `RLX_METAL_MPSGRAPH_PAST_CLIFF` | Bisect | Bool | Backend(metal) | Allow MPSGraph for executables whose weight buffer is 4 GiB or larger (off: such executables run on thunks) |
 | `RLX_METAL_MPS_PROFILE` | Bisect | Bool | Backend(metal) | Time MPSGraph and hybrid dispatches |
@@ -432,12 +441,16 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_METAL_NO_FUSED_ELEMENTWISE` | Public | Bool | Compile | Keep pure elementwise programs on per-op kernels, not one generated kernel |
 | `RLX_METAL_NO_FUSE_NARROW_CLUSTERS` | Bisect | Bool | Backend(metal) | Disable Metal's Narrow->SplitLastAxis merge; leaves the arena plan byte-identical, so a verdict change under it means a thunk-reordering bug, not a layout one |
 | `RLX_METAL_NO_FUSION` | Bisect | Bool | Backend(metal) | Skip every Metal pattern fusion |
+| `RLX_METAL_NO_GROUP_NORM_ACT_FOLD` | Bisect | Bool | Backend(metal) | Keep activations after GroupNorm unfolded on Metal (fusion ablation) |
 | `RLX_METAL_NO_SGEMM64` | Bisect | Bool | Backend(metal) | Disable the default 64x64-tile Simd64 sgemm (fall back to Simd4x4) for aligned tall/short-K matmuls. |
 | `RLX_METAL_NO_SHARE` | Bisect | Bool | Backend(metal) | Disable sharing parameter buffers between compiled graphs |
 | `RLX_METAL_NO_SMALL_M_MPS` | Bisect | Bool | Backend(metal) | Opt out of routing small 8-unaligned m against a square operator to MPS |
+| `RLX_METAL_NO_SOFTMAX_ADD_FOLD` | Bisect | Bool | Backend(metal) | Keep Softmax(x + bias) unfolded on Metal (fusion ablation) |
 | `RLX_METAL_NO_WEIGHT_PACKS` | Bisect | Bool | Backend(metal) | Keep fused QKV / gate-up weights as a per-run Concat instead of a pack param written by set_param |
 | `RLX_METAL_NO_WEIGHT_SPLIT` | Bisect | Bool | Backend(metal) | Keep one arena: disable the share-driven split of large F32/F16 params |
 | `RLX_METAL_NO_WEIGHT_TRANSPOSE_FOLD` | Bisect | Bool | Backend(metal) | Materialize a backward graph's weight transposes instead of reading W with transposeRight |
+| `RLX_METAL_NVFP4_MM_OFF` | Bisect | Bool | Backend(metal) | Disable the native NVFP4 GEMMs (small-M tm4/tm8 and the 64x64 simdgroup tile); those matmuls fall back to dequant-to-f32 staging + MPS |
+| `RLX_METAL_NVFP4_MV_DISABLE` | Bisect | Bool | Backend(metal) | Disable the fused NVFP4 matrix-vector kernel |
 | `RLX_METAL_ONNX_QMATMUL_GPU` | Bisect | Bool | Backend(metal) | Run ONNX quantized matmul on the GPU; set 0 to host it |
 | `RLX_METAL_ONNX_QMATMUL_MIN_FLOPS` | Bisect | U64 | Backend(metal) | FLOP threshold above which ONNX qmatmul goes to the GPU |
 | `RLX_METAL_OUTPUT_TRACE` | Bisect | Bool | Backend(metal) | Trace each graph output read back from Metal |
@@ -490,6 +503,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_METAL_RB_FUSED_GEMM` | Internal | Bool | Backend(metal) | Use the register-blocked fused GEMM kernel |
 | `RLX_METAL_REDUCE_SIMD` | Internal | Bool | Backend(metal) | Use the simdgroup reduction kernel for axis reductions |
 | `RLX_METAL_RNN_HOST_FALLBACK` | Bisect | Bool | Backend(metal) | Run RNN ops on the host instead of Metal |
+| `RLX_METAL_ROUTED_MV_DISABLE` | Bisect | Bool | Backend(metal) | Disable the routed grouped (MoE) matrix-vector kernel |
 | `RLX_METAL_SAMPLE_HOST` | Bisect | Bool | Backend(metal) | Run token sampling on the host instead of on device |
 | `RLX_METAL_SDPA_DECODE_M1` | Bisect | Bool | Backend(metal) | Dedicated m=1 SDPA decode kernel; set 0 to disable |
 | `RLX_METAL_SDPA_FA2` | Internal | Bool | Backend(metal) | Use the FlashAttention-2 style SDPA kernel |
@@ -511,6 +525,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_METAL_SGEMM_SPLITK` | Bisect | Bool | Backend(metal) | Enable the split-K 64x64 sgemm for fat-K/small-MN shapes (dW=xT.dq); atomic-accumulate into a pre-zeroed C. |
 | `RLX_METAL_SGEMM_VARIANT` | Bisect | Enum | Backend(metal) | Pin one Metal sgemm variant for an A/B (refused where ineligible) |
 | `RLX_METAL_SHARED_WEIGHTS` | Bisect | BoolOr | Backend(metal) | Share one copy of each weight across a scope's Metal executables (default on; set 0 to opt out) |
+| `RLX_METAL_SHARE_GGUF_DISABLE` | Bisect | Bool | Backend(metal) | Do not share GGUF weight buffers between Metal graphs |
 | `RLX_METAL_SMALL_M_MPS_TRACE` | Bisect | Bool | Backend(metal) | Log each shape the small-m MPS rule routes to MPS |
 | `RLX_METAL_SOFTMAX_TRACE` | Bisect | Bool | Backend(metal) | Trace softmax kernel selection |
 | `RLX_METAL_SSM_CPU` | Bisect | Bool | Backend(metal) | Run the SSM recurrence on the CPU instead of Metal |
@@ -604,6 +619,8 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_IQ_TEST_DIR` | Bisect | Path | Tooling | Directory holding the IQ/TQ test GGUFs |
 | `RLX_IR_DUMP` | Bisect | Bool | Tooling | Write a full pipeline IR dump to this path prefix or directory |
 | `RLX_KEEP_ELEMENTWISE_REGIONS` | Bisect | Bool | Tooling | Keep fused ElementwiseRegion nodes through lowering |
+| `RLX_KIMI_TOKENIZER_DIR` | Internal | Path | Tooling | Kimi tokenizer directory for the rlx-text tiktoken parity test (skipped if unset) |
+| `RLX_KIMI_TOKENIZER_REF` | Internal | Path | Tooling | Reference token ids for the rlx-text Kimi tokenizer parity test |
 | `RLX_KITTEN_IF_STUB_META` | Internal | String | Tooling | Stub the KittenTTS If-branch metadata (debug aid) |
 | `RLX_KITTEN_INORM_ACTIVE` | Internal | String | Tooling | Treat rank-3 channel-axis-1 norms as KittenTTS instance norm |
 | `RLX_KVSTORE_PREAD` | Internal | String | Runtime | Read the KV store with pread instead of mmap (opt-in) |
@@ -666,6 +683,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_WINOGRAD` | Bisect | Bool | Tooling | Opt in to the Winograd convolution path |
 | `RLX_WORKER_DEVICE` | Internal | String | Tooling | Ship-graph training master: device directive sent to every worker (auto, all, or a device name) |
 | `RLX_WORKER_ERR_DIR` | Internal | String | Runtime | Directory distributed workers write captured errors to |
+| `RLX_WSP_EXE` | Internal | Path | Tooling | Path of the rlx-wsp executable for job workers when this process is not rlx-wsp (tests) |
 
 ## mlx
 
@@ -745,7 +763,10 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_ROCM_ARENA_DUMP` | Internal | String | Backend(rocm) | Dump the ROCm arena layout |
 | `RLX_ROCM_ARENA_NO_REUSE` | Internal | String | Backend(rocm) | Give every ROCm tensor one permanent arena slot; disables reuse |
 | `RLX_ROCM_ATTENTION_KV_SPLITS` | Bisect | U64 | Backend(rocm) | Pin the split-KV group count for ROCm decode attention |
+| `RLX_ROCM_CONV3D` | Bisect | String | Backend(rocm) | Conv3d kernel: naive (one output per thread) |
+| `RLX_ROCM_CONV3D_F16` | Bisect | String | Backend(rocm) | F16 Conv3d path: cot (skip the WMMA kernel) |
 | `RLX_ROCM_DISABLE_MIOPEN` | Internal | String | Backend(rocm) | Disable MIOpen whether or not its kernel database is present |
+| `RLX_ROCM_DISABLE_PREWARM` | Bisect | Bool | Backend(rocm) | Skip pre-warming (loading) the scheduled ROCm kernel modules at compile time |
 | `RLX_ROCM_EXEC` | Internal | String | Backend(rocm) | ROCm execution mode: stream | graph | ms<N> |
 | `RLX_ROCM_FAST_FP_ATOMICS` | Internal | Bool | Backend(rocm) | Compile HIP kernels with unsafe fast fp atomics |
 | `RLX_ROCM_FORCE_ATTENTION_ROW` | Bisect | Bool | Backend(rocm) | Force the row attention kernel regardless of head_dim |
@@ -759,7 +780,9 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_ROCM_LEGACY_ATTENTION_ROW` | Internal | Bool | Backend(rocm) | Use the legacy thread-per-row attention kernel instead of warp-per-row |
 | `RLX_ROCM_LOG_FALLBACK` | Bisect | Bool | Backend(rocm) | Log every op that falls back off its native ROCm path |
 | `RLX_ROCM_MFMA` | Bisect | Bool | Backend(rocm) | Use MFMA matrix cores where the arch supports them |
+| `RLX_ROCM_MIOPEN_FIND_ALWAYS` | Bisect | Bool | Backend(rocm) | Run MIOpen's algorithm search on every call instead of caching it |
 | `RLX_ROCM_MIOPEN_FORCE` | Internal | String | Backend(rocm) | Use MIOpen even with no kernel database present (for measuring) |
+| `RLX_ROCM_NO_BCAST_BINARY` | Bisect | Bool | Backend(rocm) | Materialize Expands feeding binary ops instead of broadcasting in the kernel |
 | `RLX_ROCM_NO_DECODE_GEMV` | Internal | Bool | Backend(rocm) | Keep one-row (decode) matmuls on hipBLAS on RDNA GPUs instead of the split-K GEMV, which is faster there by default |
 | `RLX_ROCM_NO_PACKED_BSHD_ATTN` | Bisect | Bool | Backend(rocm) | Disable the packed BSHD attention kernel on ROCm |
 | `RLX_ROCM_NO_TF32` | Internal | Bool | Backend(rocm) | Disable XF32/TF32 on ROCm and compute in true f32 |
@@ -823,19 +846,27 @@ semantics. Curated Public list: `just env-catalog`.
 | Name | Stability | Kind | Layer | Summary |
 |------|-----------|------|-------|---------|
 | `RLX_GLSLANG` | Internal | Path | Backend(vulkan) | Path to `glslangValidator` for GLSL->SPIR-V (naga lacks memoryBarrierShared) |
+| `RLX_VULKAN_ARENA` | Bisect | String | Backend(vulkan) | Vulkan arena placement: host (system RAM instead of host-mapped VRAM) |
 | `RLX_VULKAN_ARENA_DEBUG` | Bisect | Bool | Backend(vulkan) | Report Vulkan arena allocation and slot reuse |
+| `RLX_VULKAN_ATTN_SPLIT` | Bisect | String | Backend(vulkan) | 0 disables split-K decode attention (attention_split + attention_combine) |
+| `RLX_VULKAN_ATTN_TILED` | Bisect | String | Backend(vulkan) | 0 disables tiled prefill attention (attention_tiled) |
 | `RLX_VULKAN_CHECK_BCAST` | Bisect | String | Backend(vulkan) | Verify broadcast strides before each Vulkan dispatch |
 | `RLX_VULKAN_CHECK_CAST` | Bisect | String | Backend(vulkan) | Verify dtype casts during Vulkan pipeline build |
+| `RLX_VULKAN_CONV` | Bisect | String | Backend(vulkan) | Vulkan conv kernel: direct (skip the tiled kernel) |
 | `RLX_VULKAN_DEBUG` | Bisect | Bool | Backend(vulkan) | Extra Vulkan diagnostics and object labelling |
 | `RLX_VULKAN_DUMP_OPS` | Bisect | Bool | Backend(vulkan) | Dump the Vulkan dispatch schedule |
 | `RLX_VULKAN_FULLBARRIER` | Bisect | Bool | Backend(vulkan) | Insert a full barrier between every pair of dispatches |
 | `RLX_VULKAN_HOST_CONV` | Bisect | Bool | Backend(vulkan) | Run convolution on the host instead of a Vulkan kernel |
 | `RLX_VULKAN_HOST_OPS` | Bisect | Bool | Backend(vulkan) | Comma-separated op classes forced onto the host, or all |
 | `RLX_VULKAN_INDEXING_HOST` | Bisect | Bool | Backend(vulkan) | Force ND indexing (GatherND/GatherElements/Scatter*) to the CPU host route |
+| `RLX_VULKAN_KV_FOLD` | Bisect | String | Backend(vulkan) | 0 copies KV-cache concats instead of reading their parts in place |
+| `RLX_VULKAN_LSTM` | Bisect | String | Backend(vulkan) | Vulkan LSTM path: host (run Op::Lstm on the CPU host route) |
 | `RLX_VULKAN_MATMUL` | Bisect | Bool | Backend(vulkan) | Vulkan matmul kernel: auto (default) | scalar | tiled |
+| `RLX_VULKAN_MAX_RANGE_MIB` | Internal | U64 | Backend(vulkan) | Cap maxStorageBufferRange in MiB (testing: forces sharded arenas on small graphs) |
 | `RLX_VULKAN_MLX_NATIVE` | Internal | Bool | Backend(vulkan) | Route dense MLX matmuls back onto the SPIR-V kernels |
 | `RLX_VULKAN_NOBARRIER` | Bisect | Bool | Backend(vulkan) | Drop all pipeline barriers (unsafe; for isolating sync bugs) |
 | `RLX_VULKAN_NOCACHE` | Bisect | Bool | Backend(vulkan) | Disable the command-buffer cache; re-record every run |
+| `RLX_VULKAN_PROFILE` | Bisect | Bool | Backend(vulkan) | Time every Vulkan kernel (one dispatch per submission) and print totals per kernel |
 | `RLX_VULKAN_SCAN_ALL` | Bisect | Bool | Backend(vulkan) | Scan every buffer for NaN/Inf after each run |
 | `RLX_VULKAN_SCHEDULE_MATMUL` | Internal | String | Backend(vulkan) | Source for the GLSL matmul kernel: schedule-IR emitted vs handwritten |
 | `RLX_VULKAN_SEGMENT_DISPATCHES` | Internal | U64 | Backend(vulkan) | Dispatches per Vulkan submission before a long run is split (0 = no limit), against driver job timeouts |
@@ -862,9 +893,11 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_WGPU_ALL_PARAMS_WEIGHT` | Internal | Bool | Backend(wgpu) | Park every parameter in the weight arena rather than splitting |
 | `RLX_WGPU_ARENA_REPORT` | Internal | Bool | Backend(wgpu) | Report which tensors dominate the activation arena after planning |
 | `RLX_WGPU_ATTENTION_SERIAL` | Bisect | Bool | Backend(wgpu) | Attention with one thread per (batch, head, query) row for every step, instead of a workgroup per row while rows are few |
+| `RLX_WGPU_ATTENTION_UNTILED` | Bisect | Bool | Backend(wgpu) | Disable tiled attention on wgpu |
 | `RLX_WGPU_CONCAT_HOST` | Bisect | Bool | Backend(wgpu) | Run Concat on the host instead of a wgpu kernel |
 | `RLX_WGPU_CONV3D_NO_C8` | Bisect | Bool | Backend(wgpu) | Tile Conv3D over four output channels per thread instead of eight (conv3d_ctile_w4, not conv3d_ctile_w4c8) |
 | `RLX_WGPU_CONV3D_NO_K3` | Bisect | Bool | Backend(wgpu) | Run 2-D 3x3 Conv3D (kernel [1,3,3], pad [0,1,1]) on the eight-channel tile instead of conv3d_k3_c8 (weights in workgroup memory) |
+| `RLX_WGPU_CONV3D_NO_K333` | Bisect | Bool | Backend(wgpu) | Disable the specialized 3x3x3 Conv3d kernel on wgpu |
 | `RLX_WGPU_CONV3D_NO_W2` | Bisect | Bool | Backend(wgpu) | Tile Conv3D over one W position per thread instead of four (conv3d_ctile, not conv3d_ctile_w4) |
 | `RLX_WGPU_CONV3D_SCALAR` | Bisect | Bool | Backend(wgpu) | Force the one-element-per-thread Conv3D kernel instead of the 4-channel tiled one |
 | `RLX_WGPU_CONV3D_W2` | Bisect | Bool | Backend(wgpu) | Tile Conv3D over two W positions per thread instead of four (conv3d_ctile_w2, not conv3d_ctile_w4) |
@@ -1020,8 +1053,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_CONCAT_MIDAXIS` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_CORE` | `crates/tooling/rlx-bindgen/src/lua.rs` |
 | `RLX_CT3_K2S2_ARGS` | `crates/backends/rlx-metal/src/kernels.rs` |
-| `RLX_CUDA_CONV3D` | `crates/backends/rlx-cuda/src/backend/run.rs` |
-| `RLX_CUDA_GROUP_NORM` | `crates/backends/rlx-cuda/src/backend/run.rs` |
 | `RLX_DEBUG_TRIP` | `scripts/gen-rlx-env-vars.py` |
 | `RLX_DECOMPOSE_BENCH_RUNS` | `rig.sh` |
 | `RLX_DECOMPOSE_BENCH_WARMUP` | `rig.sh` |
@@ -1063,7 +1094,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_GEM_PLATFORM` | `scripts/bindings_release.py` |
 | `RLX_GN_APPLY_ARGS` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_GN_STATS_ARGS` | `crates/backends/rlx-metal/src/kernels.rs` |
-| `RLX_GPU_NO_GROUP_NORM_ACT_FOLD` | `crates/backends/rlx-cuda/src/backend/compile.rs` |
 | `RLX_H` | `crates/tooling/rlx-bindgen/src/header.rs` |
 | `RLX_HF_TOKEN` | `crates/core/rlx-ir/src/env.rs` |
 | `RLX_JNI_FEATURES` | `android/build.sh` |
@@ -1072,21 +1102,12 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_KERNELS_MSL_FFT_GPU` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_KERNELS_MSL_SPLAT` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_KERNELS_MSL_SPLAT_CONIC` | `crates/backends/rlx-metal/src/kernels.rs` |
-| `RLX_KIMI_TOKENIZER_DIR` | `crates/io/rlx-text/tests/tiktoken_kimi.rs` |
-| `RLX_KIMI_TOKENIZER_REF` | `crates/io/rlx-text/tests/tiktoken_kimi.rs` |
 | `RLX_LOCATEANYTHING_DIR` | `rig.sh` |
 | `RLX_LR` | `docs/benchmarks/coreml-training.md` |
 | `RLX_MAGIC` | `crates/io/rlx-bake/src/format.rs` |
-| `RLX_METAL_CONV_TRANSPOSE3D` | `crates/backends/rlx-metal/src/backend/encode/ops.rs` |
-| `RLX_METAL_DEBUG_ARENA` | `crates/backends/rlx-metal/src/backend/compile.rs` |
 | `RLX_METAL_GDN_NATIVE` | `crates/core/rlx-runtime/tests/cpu_gated_delta_net_parity.rs` |
 | `RLX_METAL_GDN_SG` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_METAL_IQ` | `crates/backends/rlx-metal/README.md` |
-| `RLX_METAL_NO_GROUP_NORM_ACT_FOLD` | `crates/backends/rlx-metal/src/thunk/compile.rs` |
-| `RLX_METAL_NO_SOFTMAX_ADD_FOLD` | `crates/backends/rlx-metal/src/thunk/compile.rs` |
-| `RLX_METAL_NVFP4_MV_DISABLE` | `crates/backends/rlx-metal/src/backend/encode/ops.rs` |
-| `RLX_METAL_ROUTED_MV_DISABLE` | `crates/backends/rlx-metal/src/backend/encode/ops.rs` |
-| `RLX_METAL_SHARE_GGUF_DISABLE` | `crates/backends/rlx-metal/src/backend/compile.rs` |
 | `RLX_MEX_FNS` | `crates/tooling/rlx-bindgen/src/matlab.rs` |
 | `RLX_MEX_NFNS` | `crates/tooling/rlx-bindgen/src/matlab.rs` |
 | `RLX_MICRO_ERR_NULL` | `crates/bindings/rlx-micro/src/lib.rs` |
@@ -1115,7 +1136,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_PIPELINE_ALPN` | `crates/core/rlx-driver/src/lib.rs` |
 | `RLX_POW_SCALAR_FN` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_PREFER_DEVICES` | `docs/backend-selection.md` |
-| `RLX_PRELUDE_TEST_UNSET_KEY` | `crates/rlx/tests/prelude.rs` |
 | `RLX_PROGRAM` | `crates/io/rlx-program/src/lib.rs` |
 | `RLX_QNN_HTP_LIB` | `Justfile` |
 | `RLX_QWEN25_GGUF` | `rig.sh` |
@@ -1136,10 +1156,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_RIG_SKIP_SYNC` | `rig.sh` |
 | `RLX_RIG_SYNC_NO_PRUNE` | `rig.sh` |
 | `RLX_RIG_WORKSPACE` | `rig.sh` |
-| `RLX_ROCM_CONV3D` | `crates/backends/rlx-rocm/src/backend/run.rs` |
-| `RLX_ROCM_CONV3D_F16` | `crates/backends/rlx-rocm/src/backend/run.rs` |
-| `RLX_ROCM_MIOPEN_FIND_ALWAYS` | `crates/backends/rlx-rocm/src/miopen.rs` |
-| `RLX_ROCM_NO_BCAST_BINARY` | `crates/backends/rlx-rocm/src/backend/compile.rs` |
 | `RLX_ROCM_PATH` | `scripts/gen-rlx-env-vars.py` |
 | `RLX_R_SUPPORT_CALLS` | `crates/tooling/rlx-bindgen/src/r.rs` |
 | `RLX_SCALAR_ACT_FNS` | `crates/backends/rlx-metal/src/icb.rs` |
@@ -1165,17 +1181,7 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_USE_MPS_GRAPH` | `crates/backends/rlx-metal/src/mps_graph.rs` |
 | `RLX_VERBSE` | `crates/core/rlx-ir/src/env_registry.rs` |
 | `RLX_VERSION` | `crates/core/rlx-ir/src/rlxmodel/mod.rs` |
-| `RLX_VULKAN_ARENA` | `crates/backends/rlx-vulkan/src/buffer.rs` |
-| `RLX_VULKAN_ATTN_SPLIT` | `crates/backends/rlx-vulkan/src/backend.rs` |
-| `RLX_VULKAN_ATTN_TILED` | `crates/backends/rlx-vulkan/src/backend.rs` |
-| `RLX_VULKAN_CONV` | `crates/backends/rlx-vulkan/src/backend.rs` |
-| `RLX_VULKAN_KV_FOLD` | `crates/backends/rlx-vulkan/src/backend.rs` |
-| `RLX_VULKAN_LSTM` | `crates/backends/rlx-vulkan/src/backend.rs` |
-| `RLX_VULKAN_PROFILE` | `crates/backends/rlx-vulkan/src/backend.rs` |
-| `RLX_WGPU_ATTENTION_UNTILED` | `crates/backends/rlx-wgpu/src/backend/run.rs` |
-| `RLX_WGPU_CONV3D_NO_K333` | `crates/backends/rlx-wgpu/src/backend/run.rs` |
 | `RLX_WHISPER_DIR` | `rig.sh` |
-| `RLX_WSP_EXE` | `crates/tooling/rlx-wsp/src/jobs.rs` |
 | `RLX_XCFRAMEWORK` | `Justfile` |
 | `RLX_ZZZZZZZZZZZZZZZZZZZZ` | `crates/core/rlx-ir/src/env_registry.rs` |
 
