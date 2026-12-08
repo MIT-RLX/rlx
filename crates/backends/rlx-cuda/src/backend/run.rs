@@ -49,7 +49,7 @@ use crate::kernels::{
     scatter_elements_kernel, scatter_nd_reduce_kernel, selective_scan_kernel, slice_kernel,
     softmax_cross_entropy_backward_kernel, softmax_cross_entropy_kernel,
     softmax_cross_entropy_with_logits_kernel, softmax_kernel, topk_kernel, transpose_kernel,
-    unary_kernel, where_kernel,
+    umap_knn_topk_kernel, unary_kernel, where_kernel,
 };
 use cudarc::cublas::{CudaBlas, sys as cublas_sys};
 use cudarc::cublaslt::{result as cublaslt_result, sys as cublaslt_sys};
@@ -5378,6 +5378,39 @@ impl CudaExecutable {
                         *out_len as usize,
                         attrs,
                     );
+                }
+                Step::UmapKnn {
+                    pairwise_off,
+                    out_off,
+                    n,
+                    k,
+                } if *k >= 1
+                    && *k <= 64
+                    && !matches!(
+                        rlx_ir::env::var("RLX_GPU_UMAP_KNN").as_deref(),
+                        Some("0" | "false" | "off")
+                    ) =>
+                {
+                    // On-device top-k: one 256-thread block per row, no copy
+                    // of the [n, n] matrix to the host.
+                    let kernel = umap_knn_topk_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (*n, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(pairwise_off)
+                        .arg(out_off)
+                        .arg(n)
+                        .arg(k);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: umap_knn_topk launch failed");
+                    }
                 }
                 Step::UmapKnn {
                     pairwise_off,

@@ -194,6 +194,14 @@ fn metal_euclidean_pairwise_vs_cpu() {
         .compile(g)
         .run(&[("x", &data)])
         .remove(0);
+    assert!(
+        cpu.iter().chain(&metal).all(|v| v.is_finite()),
+        "NaN / inf in pairwise"
+    );
     let err = max_pairwise_error(&cpu, &metal);
     assert!(err < 1e-4, "euclidean metal vs cpu {err}");
+    assert!(
+        (0..n).all(|i| cpu[i * n + i] == 0.0 && metal[i * n + i] == 0.0),
+        "nonzero diagonal"
+    );
 }

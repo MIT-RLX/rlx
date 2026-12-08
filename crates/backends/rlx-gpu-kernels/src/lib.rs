@@ -295,6 +295,8 @@ pub fn attention_kv_split_smem_bytes(groups: u32, head_dim: u32) -> u32 {
 }
 pub const ATTENTION_BWD_CU: &str = include_str!("../kernels/attention_bwd.cu");
 pub const ARGMAX_CU: &str = include_str!("../kernels/argmax.cu");
+/// `umap.knn` top-k over a square distance matrix (one block per row).
+pub const UMAP_KNN_TOPK_CU: &str = include_str!("../kernels/umap_knn_topk.cu");
 pub const ROPE_CU: &str = include_str!("../kernels/rope.cu");
 pub const CUMSUM_CU: &str = include_str!("../kernels/cumsum.cu");
 pub const CUM_SCAN_CU: &str = include_str!("../kernels/cum_scan.cu");

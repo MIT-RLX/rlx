@@ -3929,6 +3929,29 @@ impl RocmExecutable {
                     out_off,
                     n,
                     k,
+                } if *k >= 1
+                    && *k <= 64
+                    && !matches!(
+                        rlx_ir::env::var("RLX_GPU_UMAP_KNN").as_deref(),
+                        Some("0" | "false" | "off")
+                    ) =>
+                {
+                    // On-device top-k: one 256-thread block per row, no copy
+                    // of the [n, n] matrix to the host.
+                    let kernel = umap_knn_topk_kernel(&self.ctx);
+                    crate::launch_kernel!(
+                        kernel,
+                        stream,
+                        (*n, 1, 1),
+                        (256, 1, 1),
+                        [&mut arena_ptr, pairwise_off, out_off, n, k]
+                    );
+                }
+                Step::UmapKnn {
+                    pairwise_off,
+                    out_off,
+                    n,
+                    k,
                 } => {
                     crate::umap_knn_host::run_umap_knn(
                         &self.ctx,

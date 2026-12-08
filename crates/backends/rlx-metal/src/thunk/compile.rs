@@ -15,6 +15,9 @@ use std::sync::Arc;
 
 use super::*;
 
+/// Largest `k` the on-GPU `umap.knn` kernel handles (its private top-k size).
+const UMAP_KNN_GPU_MAX_K: u32 = 64;
+
 /// "Relu-first" opcode (canonical table in `rlx_ir::opcodes`; `0=relu …
 /// 17=reciprocal`) for the acts that have a native Metal backward kernel. The
 /// tail (`Floor`…`LogSigmoid`) has no native backward kernel — it decomposes at
@@ -5098,6 +5101,24 @@ impl ThunkSchedule {
                         d: x_shape.dim(1).unwrap_static() as u32,
                         k: cb_shape.dim(0).unwrap_static() as u32,
                         metric: attrs.first().copied().unwrap_or(0) as u32,
+                    }
+                }
+
+                // k-NN top-k (rlx-umap's `umap.knn`, attrs = k as u32 LE) on
+                // the GPU; larger k keeps the registered host kernel.
+                Op::Custom { name, attrs, .. }
+                    if name == "umap.knn"
+                        && attrs.len() >= 4
+                        && (1..=UMAP_KNN_GPU_MAX_K).contains(&u32::from_le_bytes([
+                            attrs[0], attrs[1], attrs[2], attrs[3],
+                        ])) =>
+                {
+                    let pw_shape = &graph.node(node.inputs[0]).shape;
+                    Thunk::UmapKnn {
+                        pairwise: off(node.inputs[0]),
+                        out: off(node.id),
+                        n: pw_shape.dim(0).unwrap_static() as u32,
+                        k: u32::from_le_bytes([attrs[0], attrs[1], attrs[2], attrs[3]]),
                     }
                 }
 

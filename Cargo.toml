@@ -102,6 +102,7 @@ members = [
     "crates/numerics/rlx-nnpack",    # torch CPU's NNPACK ft16x16 convolution bit-for-bit
     "crates/numerics/rlx-signal",    # scipy.signal bit-for-bit (IIR/FIR design, lfilter/sosfilt)
     "crates/numerics/rlx-search",    # Host sequence search: argmax/top-k, beam, CTC, forced alignment
+    "crates/numerics/rlx-knn",         # Nearest neighbours: SIMD kernels, fused exact k-NN, NN-Descent, graph search
     "crates/numerics/rlx-vq",          # Fused vector-quantization kernel (nearest-codebook cdist→argmin)
     "crates/numerics/rlx-fdm",         # Force density method — pin-jointed form-finding (jax_fdm port)
     "crates/numerics/rlx-lbm",         # Moment-encoded lattice Boltzmann (HOME-LBM) — D2Q9/D3Q27
@@ -262,6 +263,7 @@ rlx-linux-ref = { path = "crates/numerics/rlx-linux-ref", version = "0.2.20" }
 rlx-zlinalg = { path = "crates/numerics/rlx-zlinalg", version = "0.2.20" }
 rlx-signal = { path = "crates/numerics/rlx-signal", version = "0.2.20" }
 rlx-search = { path = "crates/numerics/rlx-search", version = "0.2.20" }
+rlx-knn = { path = "crates/numerics/rlx-knn", version = "0.2.20" }
 rlx-macros = { path = "crates/core/rlx-macros", version = "0.2.20" }
 rlx-metal = { path = "crates/backends/rlx-metal", version = "0.2.20" }
 rlx-mlx = { path = "crates/backends/rlx-mlx", version = "0.2.20" }

@@ -1,0 +1,29 @@
+[package]
+name = "rlx-knn"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description = "Nearest-neighbour kernels and graphs for RLX: NEON/AVX2 distance kernels, fused tiled exact k-NN, parallel NN-Descent, diversified search graphs, greedy graph search, 8-bit codes and the MIPS transform"
+authors.workspace      = true
+license.workspace      = true
+keywords = ["knn", "ann", "nn-descent", "nearest-neighbor", "simd"]
+categories = ["science", "algorithms"]
+readme                 = "README.md"
+repository.workspace   = true
+documentation.workspace = true
+
+[dependencies]
+rayon = "1.10"
+
+[dev-dependencies]
+# The bench times `exact_knn_gemm` on the vendor BLAS (Accelerate / AMX on Apple).
+rlx-cpu = { workspace = true }
+
+[[example]]
+name = "knn_bench"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args   = ["--cfg", "docsrs"]

@@ -226,6 +226,8 @@ stablehlo = ["dep:rlx-stablehlo"]
 [dependencies]
 rlx-ir = { workspace = true, features = ["serialize"] }
 rlx-search = { workspace = true }
+# Nearest-neighbour kernels, NN-Descent and graph search behind `hnsw`.
+rlx-knn = { workspace = true }
 # Tile parameter space + analytical cost model, for the device-free schedule
 # axis of `check`. Not a GPU dependency: the crate is dependency-free, holds no
 # kernel sources, and touches neither the filesystem nor a driver.

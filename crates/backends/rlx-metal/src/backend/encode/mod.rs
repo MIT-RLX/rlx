@@ -6691,6 +6691,33 @@ impl MetalExecutable {
                     enc.dispatch_thread_groups(grid, tg);
                 }
 
+                Thunk::UmapKnn {
+                    pairwise,
+                    out,
+                    n,
+                    k: kk,
+                } => {
+                    // On-GPU top-k: one threadgroup per row.
+                    let (nn, k_sel) = (*n, *kk);
+                    let enc = e!();
+                    enc.set_compute_pipeline_state(&k.umap_knn_topk);
+                    enc.set_buffer(0, Some(&self.arena.buffer), *pairwise as u64);
+                    enc.set_buffer(1, Some(&self.arena.buffer), *out as u64);
+                    enc.set_bytes(2, 4, &nn as *const u32 as *const _);
+                    enc.set_bytes(3, 4, &k_sel as *const u32 as *const _);
+                    let grid = crate::mtl::MTLSize {
+                        width: nn as u64,
+                        height: 1,
+                        depth: 1,
+                    };
+                    let tg = crate::mtl::MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    };
+                    enc.dispatch_thread_groups(grid, tg);
+                }
+
                 Thunk::ScanHost { desc } => {
                     // Same host-fallback sync pattern as Fft1d: flush the GPU,
                     // run the compiled scan body loop on the CPU against the

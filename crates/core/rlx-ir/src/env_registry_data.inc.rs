@@ -111,6 +111,15 @@
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
+        name: "RLX_GPU_UMAP_KNN",
+        group: "misc",
+        summary: "0 sends CUDA/ROCm umap.knn back to the host path (copy the matrix, select on the CPU) instead of the on-device top-k (k <= 64)",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Tooling,
+    },
+    EnvVarEntry {
         name: "RLX_GRAPH_FUSED",
         group: "misc",
         summary: "Cortex-M trainer: fold SGD+momentum into the graph and run one fused fwd+bwd+update schedule",

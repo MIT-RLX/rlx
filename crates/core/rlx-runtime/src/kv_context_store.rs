@@ -438,22 +438,13 @@ impl KvContextStore {
         if query.len() != self.embed_dim {
             return Vec::new();
         }
-        let mut scored: Vec<(u32, f32)> = self
+        let scored: Vec<(u32, f32)> = self
             .embed_vecs
             .iter()
             .enumerate()
-            .map(|(i, e)| {
-                let d: f32 = e.iter().zip(query).map(|(a, b)| a * b).sum();
-                (self.embed_block[i], d)
-            })
+            .map(|(i, e)| (self.embed_block[i], rlx_knn::distance::dot(e, query)))
             .collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        scored.truncate(k);
-        self.read_blocks_batched(scored)
+        self.read_blocks_batched(top_k_by_score(scored, k))
     }
 
     /// Embedding-index block hits (best-first). 1 embedding/block so node id maps
@@ -862,12 +853,8 @@ impl KvContextStore {
         };
         let d = self.kv_dim;
         let mut best = f32::NEG_INFINITY;
-        for r in 0..br.rows {
-            let row = &k[r * d..(r + 1) * d];
-            let mut dot = 0.0f32;
-            for i in 0..d {
-                dot += query[i] * row[i];
-            }
+        for row in k[..br.rows * d].chunks_exact(d) {
+            let dot = rlx_knn::distance::dot(&query[..d], row);
             if dot > best {
                 best = dot;
             }
@@ -911,16 +898,13 @@ impl KvContextStore {
     /// blocks; HNSW remains the path at million-block scale. Also the exact
     /// upper bound to measure HNSW recall against.
     pub fn retrieve_exact(&self, query: &[f32], k: usize) -> Vec<RetrievedBlock> {
-        let mut scored: Vec<(u32, f32)> = (0..self.blocks.len() as u32)
+        use rayon::prelude::*;
+        // Blocks score independently (each reads its own mmap rows): in parallel.
+        let scored: Vec<(u32, f32)> = (0..self.blocks.len() as u32)
+            .into_par_iter()
             .map(|b| (b, self.block_maxsim(b, query)))
             .collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        scored.truncate(k);
-        self.read_blocks_batched(scored)
+        self.read_blocks_batched(top_k_by_score(scored, k))
     }
 
     /// All-layer MaxSim of a block: for each row, sum the per-layer dot
@@ -1321,6 +1305,21 @@ impl ContextStreamer {
         self.flush()?;
         Ok(self.store)
     }
+}
+
+/// The `k` best `(block, score)` pairs: score descending, then block id
+/// ascending; NaN scores rank last. Selects before sorting (`O(n + k log k)`).
+fn top_k_by_score(mut scored: Vec<(u32, f32)>, k: usize) -> Vec<(u32, f32)> {
+    let key = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
+    let order = |a: &(u32, f32), b: &(u32, f32)| key(b.1).total_cmp(&key(a.1)).then(a.0.cmp(&b.0));
+    let k = k.min(scored.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    scored.select_nth_unstable_by(k - 1, order);
+    scored.truncate(k);
+    scored.sort_by(order);
+    scored
 }
 
 #[cfg(test)]

@@ -114,11 +114,16 @@ fn histogram_l1(a: &[f32], b: &[f32], bins: usize) -> f64 {
     ha.iter().zip(hb.iter()).map(|(x, y)| (x - y).abs()).sum()
 }
 
-/// Compare two flat pairwise matrices (max abs diff).
+/// Compare two flat pairwise matrices (max abs diff). A NaN on one side only
+/// counts as an infinite difference (`f32::max` would otherwise drop it).
 pub fn max_pairwise_error(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     a.iter()
         .zip(b.iter())
-        .map(|(x, y)| (x - y).abs())
+        .map(|(x, y)| match (x.is_nan(), y.is_nan()) {
+            (false, false) => (x - y).abs(),
+            (true, true) => 0.0,
+            _ => f32::INFINITY,
+        })
         .fold(0f32, f32::max)
 }

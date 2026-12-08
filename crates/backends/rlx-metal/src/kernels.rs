@@ -8701,6 +8701,74 @@ kernel void vq_assign(
     if (tid == 0u) out[tg] = float(sidx[0]);
 }
 
+// k-NN top-k selection for `Op::Custom("umap.knn")`: the k smallest
+// off-diagonal entries of each row of a square [N, N] distance matrix, packed
+// [idx_0..idx_{k-1}, dist_0..dist_{k-1}] per row (indices f32-encoded). One
+// threadgroup per row: each thread keeps a sorted top-k of its strided columns
+// in private memory, then k rounds of a threadgroup argmin merge them. Matches
+// the CPU `knn_forward_packed` exactly: ascending (distance, column), entries
+// that are NaN or >= FLT_MAX skipped, empty slots (idx = N, dist = FLT_MAX).
+// Threadgroup size must be a power of two (dispatched at 256); k <= 64.
+#define UMAP_KNN_KMAX 64u
+kernel void umap_knn_topk(
+    device const float* pw  [[buffer(0)]],   // [N, N]
+    device float* out       [[buffer(1)]],   // [N, 2k]
+    constant uint& n        [[buffer(2)]],
+    constant uint& k        [[buffer(3)]],
+    uint tg       [[threadgroup_position_in_grid]],
+    uint tid      [[thread_position_in_threadgroup]],
+    uint nthreads [[threads_per_threadgroup]]
+) {
+    if (tg >= n) return;
+    device const float* row = pw + (ulong)tg * (ulong)n;
+    float bd[UMAP_KNN_KMAX];
+    uint  bi[UMAP_KNN_KMAX];
+    uint cnt = 0u;
+    // Columns arrive in increasing order per thread, so an equal distance
+    // never displaces an earlier column (strict comparisons).
+    for (uint j = tid; j < n; j += nthreads) {
+        float d = row[j];
+        if (j == tg || !(d < FLT_MAX)) continue;
+        if (cnt < k || d < bd[cnt - 1u]) {
+            uint s = (cnt < k) ? cnt++ : cnt - 1u;
+            while (s > 0u && d < bd[s - 1u]) { bd[s] = bd[s - 1u]; bi[s] = bi[s - 1u]; s--; }
+            bd[s] = d;
+            bi[s] = j;
+        }
+    }
+    threadgroup float sval[256];
+    threadgroup uint  sidx[256];
+    threadgroup uint  swho[256];
+    device float* o = out + (ulong)tg * 2ul * (ulong)k;
+    uint head = 0u;
+    for (uint r = 0u; r < k; ++r) {
+        bool has = head < cnt;
+        sval[tid] = has ? bd[head] : INFINITY;
+        sidx[tid] = has ? bi[head] : 0xFFFFFFFFu;
+        swho[tid] = tid;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = nthreads >> 1; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float v = sval[tid + s];
+                uint  i = sidx[tid + s];
+                if (v < sval[tid] || (v == sval[tid] && i < sidx[tid])) {
+                    sval[tid] = v;
+                    sidx[tid] = i;
+                    swho[tid] = swho[tid + s];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        bool found = sidx[0] != 0xFFFFFFFFu;
+        if (found && tid == swho[0]) head++;
+        if (tid == 0u) {
+            o[r]      = found ? float(sidx[0]) : float(n);
+            o[k + r]  = found ? sval[0] : FLT_MAX;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // On-GPU logit sampling: temperature -> top-k -> softmax -> top-p -> Philox
 // inverse-CDF draw. One threadgroup per batch row. Mirrors the CPU algorithm
 // in rlx-cpu `sample_row` / `execute_sample_f32` exactly, including the
@@ -15437,6 +15505,8 @@ pub struct Kernels {
     pub argreduce_lastaxis: ComputePipelineState,
     /// Fused nearest-codebook assignment (`Op::Custom("rlx.vq_assign")`).
     pub vq_assign: ComputePipelineState,
+    /// k-NN top-k over a square distance matrix (`Op::Custom("umap.knn")`).
+    pub umap_knn_topk: ComputePipelineState,
     /// On-GPU temperature/top-k/top-p/Philox logit sampler (one threadgroup
     /// per batch row). Replaces the unified-memory host fallback.
     pub sample_logits: ComputePipelineState,
@@ -16302,6 +16372,7 @@ impl Kernels {
             argreduce: pipeline("argreduce"),
             argreduce_lastaxis: pipeline("argreduce_lastaxis"),
             vq_assign: pipeline("vq_assign"),
+            umap_knn_topk: pipeline("umap_knn_topk"),
             sample_logits: pipeline("sample_logits"),
             rng_normal_philox: pipeline("rng_normal_philox"),
             rng_uniform_philox: pipeline("rng_uniform_philox"),

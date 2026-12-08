@@ -13,7 +13,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 834  
+**Registered names:** 835  
 **Unregistered mentions (migration leftovers):** 174
 
 ## Groups
@@ -29,7 +29,7 @@ semantics. Curated Public list: `just env-catalog`.
 - [gpu](#gpu) — 8
 - [gpu-host](#gpu-host) — 1
 - [metal](#metal) — 222
-- [misc](#misc) — 113
+- [misc](#misc) — 114
 - [mlx](#mlx) — 30
 - [oneapi](#oneapi) — 5
 - [onnx](#onnx) — 6
@@ -590,6 +590,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_GGUF_TRACE` | Bisect | Bool | Tooling | Trace GGUF header and tensor parsing |
 | `RLX_GPU_HANDLE_HOST_MIRROR` | Bisect | Bool | Tooling | Mirror GPU handle outputs to the host on every read |
 | `RLX_GPU_TUNING_CACHE` | Public | Path | Tooling | Path to the persisted GPU dispatch tuning cache (measured kernel-variant + tile winners per arch/op/shape-bucket); unset = under $XDG_CACHE_HOME |
+| `RLX_GPU_UMAP_KNN` | Bisect | Bool | Tooling | 0 sends CUDA/ROCm umap.knn back to the host path (copy the matrix, select on the CPU) instead of the on-device top-k (k <= 64) |
 | `RLX_GRAPH_FUSED` | Internal | Bool | Tooling | Cortex-M trainer: fold SGD+momentum into the graph and run one fused fwd+bwd+update schedule |
 | `RLX_HF_CACHE` | Internal | String | Tooling | HuggingFace cache directory (default $HOME/.cache/rlx/hf) |
 | `RLX_HF_MLX_REPO` | Internal | String | Tooling | HuggingFace repo id to pull MLX weights from |

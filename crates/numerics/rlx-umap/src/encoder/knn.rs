@@ -4,7 +4,8 @@
 
 //! Global k-NN graph construction for the UMAP fit loop.
 //!
-//! - **CPU** (`Device::Cpu`): host reference pairwise + `rlx_cpu::umap_knn` (fast path).
+//! - **CPU** (`Device::Cpu`): exact k-NN without an `[n, n]` matrix
+//!   ([`exact_knn_cpu`]); NN-Descent once exact work passes [`EXACT_KNN_WORK`].
 //! - **GPU backends** (`Metal`, `Gpu`, `Mlx`, …): fused `pairwise → umap.knn` on device.
 //! - **CUDA fit k-NN**: host reference pairwise + CPU k-NN by default (cuBLAS pairwise can
 //!   reorder neighbours vs reference). Set `RLX_UMAP_CUDA_FUSED_KNN=1` for the fused GPU path.
@@ -27,27 +28,80 @@ pub fn build_knn_edges(
     assert!(k < n, "k ({k}) must be < n ({n})");
 
     #[cfg(feature = "nn-descent")]
-    const NN_DESCENT_THRESHOLD: usize = 10_000;
-    #[cfg(feature = "nn-descent")]
-    if n >= NN_DESCENT_THRESHOLD {
-        return knn_edges_nn_descent(data_f32, n, d, k);
+    if uses_nn_descent(n, d, device) {
+        return knn_edges_nn_descent(data_f32, n, d, k, metric);
     }
 
-    let idx = if device == Device::Cpu {
-        knn_indices_cpu(data_f32, n, d, k, metric)
-    } else {
-        #[cfg(feature = "bench")]
-        {
-            knn_indices_for_device(data_f32, n, d, k, metric, device)
-        }
-        #[cfg(not(feature = "bench"))]
-        {
-            let _ = device;
-            knn_indices_cpu(data_f32, n, d, k, metric)
-        }
-    };
+    #[cfg(feature = "bench")]
+    if device != Device::Cpu {
+        let idx = knn_indices_for_device(data_f32, n, d, k, metric, device);
+        return edges_from_indices(&idx, n, k);
+    }
+    let _ = device;
+    edges_from_knn(&exact_knn_cpu(data_f32, d, k, metric))
+}
 
-    edges_from_indices(&idx, n, k)
+/// Rows at least this wide take their dot products from the linked BLAS.
+pub const GEMM_MIN_DIM: usize = 256;
+
+/// Exact self k-NN graph on the CPU without an `[n, n]` matrix: the fused
+/// NEON/AVX2 kernels, or for wide rows the linked BLAS (Accelerate's AMX on
+/// Apple) with exact rescoring.
+pub fn exact_knn_cpu(data_f32: &[f32], d: usize, k: usize, metric: &Metric) -> rlx_knn::KnnGraph {
+    let metric = knn_metric(metric);
+    if d >= GEMM_MIN_DIM && rlx_cpu::blas::linked_blas().is_some() {
+        let gemm = |a: &[f32], b: &[f32], c: &mut [f32], m: usize, kk: usize, n: usize| {
+            rlx_cpu::blas::sgemm_bt(a, b, c, m, kk, n, 1.0)
+        };
+        rlx_knn::exact_knn_gemm(data_f32, data_f32, d, k, metric, true, &gemm)
+    } else {
+        rlx_knn::exact_knn(data_f32, data_f32, d, k, metric, true)
+    }
+}
+
+/// `n² · d` budget for exact k-NN in [`build_knn_edges`]; past it NN-Descent
+/// is used. Exact work grows as `n² d`, NN-Descent's roughly as `n d`, and they
+/// cross near `n² d ≈ 6e9` (M4 Pro, k = 15: about 17k rows at d = 16, 11k at
+/// d = 50, 7.5k at d = 128, 5k at d = 784 with BLAS); a fixed row count was
+/// too early for narrow rows and too late for wide ones.
+#[cfg(feature = "nn-descent")]
+pub const EXACT_KNN_WORK: f64 = 6e9;
+
+/// Rows from which non-CPU devices (pairwise matrix on the device) use
+/// NN-Descent; not re-measured, so unchanged.
+#[cfg(feature = "nn-descent")]
+pub const DEVICE_NN_DESCENT_ROWS: usize = 10_000;
+
+/// Whether [`build_knn_edges`] takes NN-Descent for `n` rows of width `d`.
+#[cfg(feature = "nn-descent")]
+pub fn uses_nn_descent(n: usize, d: usize, device: Device) -> bool {
+    if device == Device::Cpu {
+        (n as f64) * (n as f64) * (d as f64) > EXACT_KNN_WORK
+    } else {
+        n >= DEVICE_NN_DESCENT_ROWS
+    }
+}
+
+/// The `rlx-knn` metric for a UMAP metric (Manhattan and Minkowski use
+/// euclidean neighbours, as the pairwise reference does).
+pub fn knn_metric(metric: &Metric) -> rlx_knn::Metric {
+    match metric {
+        Metric::Cosine => rlx_knn::Metric::Cosine,
+        Metric::Euclidean | Metric::Manhattan | Metric::Minkowski => rlx_knn::Metric::Euclidean,
+    }
+}
+
+fn edges_from_knn(g: &rlx_knn::KnnGraph) -> Vec<(usize, usize)> {
+    let mut edges = Vec::with_capacity(g.n * g.k);
+    for i in 0..g.n {
+        edges.extend(
+            g.row(i)
+                .iter()
+                .filter(|&&j| (j as usize) < g.n)
+                .map(|&j| (i, j as usize)),
+        );
+    }
+    edges
 }
 
 /// CPU reference indices (flat row-major `[n, k]`).
@@ -244,26 +298,24 @@ pub fn knn_edge_match_rate(ref_edges: &[(usize, usize)], got_edges: &[(usize, us
 }
 
 #[cfg(feature = "nn-descent")]
-fn knn_edges_nn_descent(data_f32: &[f32], n: usize, d: usize, k: usize) -> Vec<(usize, usize)> {
-    let (idx, _) = crate::nn_descent::nn_descent(data_f32, n, d, k);
-    edges_from_indices_i32(&idx, n, k)
+fn knn_edges_nn_descent(
+    data_f32: &[f32],
+    n: usize,
+    d: usize,
+    k: usize,
+    metric: &Metric,
+) -> Vec<(usize, usize)> {
+    debug_assert_eq!(data_f32.len(), n * d);
+    let g = rlx_knn::nn_descent(
+        data_f32,
+        d,
+        knn_metric(metric),
+        &rlx_knn::NnDescentParams::new(k),
+    );
+    edges_from_knn(&g)
 }
 
 fn edges_from_indices(idx: &[f32], n: usize, k: usize) -> Vec<(usize, usize)> {
-    let mut edges = Vec::with_capacity(n * k);
-    for i in 0..n {
-        for j in 0..k {
-            let neighbor = idx[i * k + j] as usize;
-            if neighbor < n {
-                edges.push((i, neighbor));
-            }
-        }
-    }
-    edges
-}
-
-#[cfg(feature = "nn-descent")]
-fn edges_from_indices_i32(idx: &[i32], n: usize, k: usize) -> Vec<(usize, usize)> {
     let mut edges = Vec::with_capacity(n * k);
     for i in 0..n {
         for j in 0..k {

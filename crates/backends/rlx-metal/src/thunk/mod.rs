@@ -2202,6 +2202,15 @@ pub enum Thunk {
         k: u32,
         metric: u32,
     },
+    /// `Op::Custom("umap.knn")` (k ≤ 64): per-row top-k of a square distance
+    /// matrix on the GPU, in place of the host callback that reads the whole
+    /// `[n, n]` matrix on the CPU.
+    UmapKnn {
+        pairwise: usize,
+        out: usize,
+        n: u32,
+        k: u32,
+    },
     /// General `Op::Scan` run as a host fallback: the compiled body loops on
     /// the CPU against the unified-memory arena (same sync pattern as `Fft1d`).
     /// Enables recurrences without a native Metal scan kernel — e.g. the IIR
@@ -2631,6 +2640,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::Fft1d { .. } => "fft1d",
         Thunk::Fft1dQ { .. } => "fft1d_q",
         Thunk::VqAssign { .. } => "vq_assign",
+        Thunk::UmapKnn { .. } => "umap_knn",
         Thunk::ScanHost { .. } => "scan_host",
         Thunk::HostOp { .. } => "host_op",
         Thunk::GatherElements { .. } => "gather_elements",

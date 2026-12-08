@@ -5671,6 +5671,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rlx-knn"
+version = "0.2.20"
+dependencies = [
+ "rayon",
+ "rlx-cpu",
+]
+
+[[package]]
 name = "rlx-lbm"
 version = "0.2.20"
 dependencies = [
@@ -6086,6 +6094,7 @@ dependencies = [
  "rlx-gpu-dispatch",
  "rlx-hwprofile",
  "rlx-ir",
+ "rlx-knn",
  "rlx-linalg",
  "rlx-macros",
  "rlx-metal",
@@ -6256,6 +6265,7 @@ dependencies = [
  "rlx-driver",
  "rlx-gguf",
  "rlx-ir",
+ "rlx-knn",
  "rlx-metal",
  "rlx-mlx",
  "rlx-optim",

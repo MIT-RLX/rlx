@@ -93,7 +93,27 @@ pub fn pairwise_euclidean_graph(g: &mut Graph, x: NodeId, n: usize) -> NodeId {
     let neg2_cross = g.mul(neg2, cross);
     let outer = outer_sum_from_vector(g, sq_norms, n);
     let sq_dists = g.add(outer, neg2_cross);
-    g.sqrt(sq_dists)
+    // Clamp like the reference: rounding leaves the diagonal (and any
+    // duplicate pair) slightly negative, which `sqrt` turned into NaN.
+    let sq_dists = g.relu(sq_dists);
+    let dists = g.sqrt(sq_dists);
+    // The diagonal is otherwise `sqrt` of that rounding noise (~1e-3). Zero
+    // it with `clamp(|i − j|, 0, 1)` (exactly 0 on the diagonal, 1 off it):
+    // built from an index vector by the same matmul tiling as
+    // `outer_sum_from_vector` (only same-shape elementwise ops, which every
+    // backend runs; no `[n, n]` constant). Indices are exact in f32 to 2²⁴.
+    let data: Vec<u8> = (0..n).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    let index = g.add_node(Op::Constant { data }, vec![], Shape::new(&[n], DType::F32));
+    let col = g.reshape_(index, vec![n as i64, 1]);
+    let row_ones = row_vector_constant(g, n, 1.0);
+    let i_tile = g.mm(col, row_ones);
+    let row = g.reshape_(index, vec![1, n as i64]);
+    let col_ones = col_vector_constant(g, n, 1.0);
+    let j_tile = g.mm(col_ones, row);
+    let gap = g.sub(i_tile, j_tile);
+    let gap = g.abs(gap);
+    let off_diagonal = g.clamp_(gap, 0.0, 1.0);
+    g.mul(dists, off_diagonal)
 }
 
 /// Cosine distance `1 - cos(θ)` for all pairs (matches [`crate::pairwise::cosine_pairwise_reference`]).

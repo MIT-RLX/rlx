@@ -484,6 +484,7 @@ pub fn compile_thunks_with_rng(
                     }
                 } else if matches!(op, BinaryOp::Add)
                     && node.shape.dtype() == rlx_ir::DType::F32
+                    && lhs_len == out_len
                     && rhs_len < out_len
                     && out_len % rhs_len == 0
                     && is_trailing_bias_broadcast(
@@ -505,6 +506,11 @@ pub fn compile_thunks_with_rng(
                     // `[bh, h, w, 1, w] + [bh, h, w, h, w]` has rhs_len divide
                     // out_len cleanly but is a mid-shape singleton, NOT a
                     // trailing broadcast.
+                    //
+                    // And only when the lhs is the output's own shape: BiasAdd
+                    // reads `src` as `out_len` contiguous values, so an lhs that
+                    // broadcasts too (`[1, T, 1, c] + [s, c]` → `[1, T, s, c]`)
+                    // was read past its end, silently.
                     Thunk::BiasAdd {
                         src: node_offset(arena, node.inputs[0]),
                         bias: node_offset(arena, node.inputs[1]),

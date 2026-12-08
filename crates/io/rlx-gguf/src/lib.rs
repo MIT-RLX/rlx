@@ -471,14 +471,49 @@ enum GgufData {
         map: memmap2::Mmap,
         start: usize,
     },
+    /// A multi-file split, one mapping per part, never copied. Each part's data
+    /// segment sits at `base` in the merged offset space (tensor offsets were
+    /// rebased when the parts were joined), and no tensor straddles two parts.
+    /// Merging into an owned buffer instead read every part into memory and
+    /// then copied it — 72 GB at peak for a 36 GB two-file checkpoint.
+    Split(Vec<SplitPart>),
 }
 
-impl std::ops::Deref for GgufData {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+struct SplitPart {
+    map: memmap2::Mmap,
+    /// Byte offset of this part's data segment within its file.
+    start: usize,
+    /// Byte offset of this part's data segment in the merged offset space.
+    base: usize,
+}
+
+impl SplitPart {
+    fn data(&self) -> &[u8] {
+        &self.map[self.start..]
+    }
+}
+
+impl GgufData {
+    /// End of the data segment in the (merged) offset space.
+    fn len(&self) -> usize {
         match self {
-            GgufData::Owned(v) => v.as_slice(),
-            GgufData::Mmap { map, start } => &map[*start..],
+            GgufData::Owned(v) => v.len(),
+            GgufData::Mmap { map, start } => map.len() - start,
+            GgufData::Split(parts) => parts.last().map_or(0, |p| p.base + p.data().len()),
+        }
+    }
+
+    /// `start..end` of the data segment, or `None` when the range runs past
+    /// the end — or, for a split, crosses from one part into the next.
+    fn range(&self, start: usize, end: usize) -> Option<&[u8]> {
+        match self {
+            GgufData::Owned(v) => v.get(start..end),
+            GgufData::Mmap { map, start: s } => map.get(s + start..s + end),
+            GgufData::Split(parts) => {
+                let i = parts.partition_point(|p| p.base <= start).checked_sub(1)?;
+                let p = &parts[i];
+                p.data().get(start - p.base..end - p.base)
+            }
         }
     }
 }
@@ -526,16 +561,20 @@ impl GgufFile {
     /// No-op for the owned-buffer backing and on platforms without `madvise`.
     pub fn release_mapped_pages(&self) {
         #[cfg(unix)]
-        if let GgufData::Mmap { map, .. } = &self.data {
-            if map.is_empty() {
-                return;
-            }
-            unsafe {
-                libc::madvise(
-                    map.as_ptr() as *mut libc::c_void,
-                    map.len(),
-                    libc::MADV_DONTNEED,
-                );
+        {
+            let maps: Vec<&memmap2::Mmap> = match &self.data {
+                GgufData::Mmap { map, .. } => vec![map],
+                GgufData::Split(parts) => parts.iter().map(|p| &p.map).collect(),
+                GgufData::Owned(_) => Vec::new(),
+            };
+            for map in maps.into_iter().filter(|m| !m.is_empty()) {
+                unsafe {
+                    libc::madvise(
+                        map.as_ptr() as *mut libc::c_void,
+                        map.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
             }
         }
     }
@@ -585,13 +624,21 @@ impl GgufFile {
         if paths.len() == 1 {
             return Self::from_path(paths[0].as_ref());
         }
+        // Platforms that cannot mmap fall back to one owned buffer.
+        if let Ok(merged) = Self::from_split_paths_mmap(paths) {
+            return Ok(merged);
+        }
         let mut parts: Vec<Self> = paths
             .iter()
             .map(|p| Self::from_path(p.as_ref()))
             .collect::<Result<_>>()?;
         let mut merged = parts.remove(0);
         // Splits merge into one owned buffer (the mmap path is single-file).
-        let mut merged_bytes: Vec<u8> = merged.data.to_vec();
+        let mut merged_bytes: Vec<u8> = merged
+            .data
+            .range(0, merged.data.len())
+            .unwrap_or_default()
+            .to_vec();
         for part in parts {
             let base = merged_bytes.len() as u64;
             for (name, mut t) in part.tensors {
@@ -600,9 +647,53 @@ impl GgufFile {
                     bail!("from_split_paths: duplicate tensor name in split merge");
                 }
             }
-            merged_bytes.extend_from_slice(&part.data);
+            merged_bytes.extend_from_slice(part.data.range(0, part.data.len()).unwrap_or_default());
         }
         merged.data = GgufData::Owned(merged_bytes);
+        merged
+            .metadata
+            .insert("split.count".into(), MetaValue::U32(1));
+        merged.metadata.remove("split.no");
+        Ok(merged)
+    }
+
+    /// [`Self::from_split_paths`] over one mmap per part — nothing read
+    /// until a tensor is touched, nothing copied. Part `i`'s data segment is
+    /// placed after part `i-1`'s, aligned, and its tensor offsets rebased by
+    /// that amount, so callers see one offset space as before.
+    ///
+    /// `src_path` stays unset: [`Self::read_tensor_bytes_into`] and the
+    /// absolute offsets [`Self::data_offset`] describes are single-file.
+    fn from_split_paths_mmap(paths: &[impl AsRef<Path>]) -> Result<Self> {
+        let mut merged: Option<Self> = None;
+        let mut parts: Vec<SplitPart> = Vec::with_capacity(paths.len());
+        let mut end = 0usize;
+        for p in paths {
+            let mut part = Self::from_path_mmap(p.as_ref())?;
+            let GgufData::Mmap { map, start } =
+                std::mem::replace(&mut part.data, GgufData::Owned(Vec::new()))
+            else {
+                bail!("from_split_paths: {} did not map", p.as_ref().display());
+            };
+            let align = (part.alignment as usize).max(1);
+            let base = end.div_ceil(align) * align;
+            end = base + (map.len() - start);
+            parts.push(SplitPart { map, start, base });
+            match merged.as_mut() {
+                None => merged = Some(part),
+                Some(m) => {
+                    for (name, mut t) in part.tensors {
+                        t.offset = t.offset.saturating_add(base as u64);
+                        if m.tensors.insert(name, t).is_some() {
+                            bail!("from_split_paths: duplicate tensor name in split merge");
+                        }
+                    }
+                }
+            }
+        }
+        let mut merged = merged.ok_or_else(|| anyhow!("from_split_paths: empty path list"))?;
+        merged.data = GgufData::Split(parts);
+        merged.src_path = None;
         merged
             .metadata
             .insert("split.count".into(), MetaValue::U32(1));
@@ -1078,14 +1169,13 @@ impl GgufFile {
         let end = start
             .checked_add(nbytes)
             .ok_or_else(|| anyhow!("tensor {} byte range overflow", t.name))?;
-        if end > self.data.len() {
-            bail!(
-                "tensor {} extends past data segment ({end} > {})",
+        self.data.range(start, end).ok_or_else(|| {
+            anyhow!(
+                "tensor {} ({start}..{end}) is outside the data segment (len {})",
                 t.name,
                 self.data.len()
-            );
-        }
-        Ok(&self.data[start..end])
+            )
+        })
     }
 }
 

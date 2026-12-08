@@ -19,6 +19,7 @@
 use anyhow::{Result, bail, ensure};
 
 use crate::hnsw::{Hnsw, HnswConfig, Metric};
+use rlx_knn::distance::{dot, norm, sq_l2};
 
 /// Vectors searched exactly by default: a scan of this many is well under a
 /// millisecond at embedding widths, and exact.
@@ -44,6 +45,12 @@ pub struct VectorIndex {
     vectors: Vec<f32>,
     norms: Vec<f32>,
     hnsw: Option<Hnsw>,
+    /// Read-only search index from [`VectorIndex::freeze`].
+    frozen: Option<rlx_knn::SearchIndex>,
+}
+
+thread_local! {
+    static FROZEN_WORKSPACE: std::cell::RefCell<rlx_knn::Workspace> = Default::default();
 }
 
 impl std::fmt::Debug for VectorIndex {
@@ -81,6 +88,7 @@ impl VectorIndex {
             vectors: Vec::new(),
             norms: Vec::new(),
             hnsw: None,
+            frozen: None,
         }
     }
 
@@ -90,6 +98,39 @@ impl VectorIndex {
 
     pub fn metric(&self) -> Metric {
         self.cfg.metric
+    }
+
+    /// Switch searches to a static index for read-only use: rlx-knn's
+    /// [`SearchIndex`](rlx_knn::SearchIndex) (NN-Descent graph, diversified,
+    /// tree-ordered vertices, entry points from an RP tree), searched with
+    /// `ef = max(k, 64)` and `ε = 0.1`. At equal or better recall@10 it was
+    /// 1.2–1.6× faster than the HNSW on 62k real 32-dim embeddings and no
+    /// faster on MNIST (784-dim), measured on a heavily loaded machine. Scores
+    /// are unchanged (this index's own formula). The next [`Self::insert`]
+    /// drops it and search returns to the HNSW, which keeps growing as before;
+    /// [`Self::to_bytes`] is unaffected. While frozen the vectors are held
+    /// twice (the static index keeps its own reordered copy). A no-op at or
+    /// below [`Self::exact_limit`], where search is exact.
+    pub fn freeze(&mut self) {
+        if self.len() <= self.exact_limit || self.len() < 2 {
+            return;
+        }
+        let metric = match self.cfg.metric {
+            Metric::Dot => rlx_knn::Metric::InnerProduct,
+            Metric::Cosine => rlx_knn::Metric::Cosine,
+            Metric::L2 => rlx_knn::Metric::SqEuclidean,
+        };
+        self.frozen = Some(rlx_knn::SearchIndex::build(
+            &self.vectors,
+            self.dim,
+            metric,
+            &rlx_knn::IndexParams::default(),
+        ));
+    }
+
+    /// Whether [`Self::freeze`] is in effect.
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
     }
 
     pub fn exact_limit(&self) -> usize {
@@ -129,6 +170,7 @@ impl VectorIndex {
     /// Add `vector` under `label`; its id.
     pub fn insert(&mut self, label: &str, vector: &[f32]) -> Result<u32> {
         self.check("the vector", vector)?;
+        self.frozen = None;
         let id = self.labels.len() as u32;
         self.labels.push(label.to_string());
         self.vectors.extend_from_slice(vector);
@@ -136,11 +178,8 @@ impl VectorIndex {
         if let Some(h) = &mut self.hnsw {
             h.insert(vector);
         } else if self.len() > self.exact_limit {
-            let mut h = Hnsw::new(self.dim, self.cfg);
-            for i in 0..self.len() as u32 {
-                h.insert(self.vector(i));
-            }
-            self.hnsw = Some(h);
+            // Bulk-load everything so far (parallel); later vectors insert.
+            self.hnsw = Some(Hnsw::build(self.dim, self.cfg, &self.vectors));
         }
         Ok(id)
     }
@@ -153,12 +192,21 @@ impl VectorIndex {
                 let den = q_norm * self.norms[id as usize];
                 if den > 1e-12 { dot(q, v) / den } else { 0.0 }
             }
-            Metric::L2 => -q.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum::<f32>(),
+            Metric::L2 => -sq_l2(q, v),
         }
     }
 
     /// Ids and scores of up to `k` nearest vectors, best first.
     fn nearest(&self, query: &[f32], k: usize) -> Vec<(u32, f32)> {
+        if let Some(f) = &self.frozen {
+            let q_norm = norm(query);
+            return FROZEN_WORKSPACE.with(|ws| {
+                f.search(query, k, k.max(64), 0.1, &mut ws.borrow_mut())
+                    .into_iter()
+                    .map(|(id, _)| (id, self.score(query, q_norm, id)))
+                    .collect()
+            });
+        }
         if let Some(h) = &self.hnsw {
             // Scores from the index's own formula, so both paths agree.
             let q_norm = norm(query);
@@ -303,6 +351,7 @@ impl VectorIndex {
             m0,
             ef_construction,
             metric,
+            ..HnswConfig::default()
         };
         let mut index = Self::with_config(dim, cfg, exact_limit);
         let mut labels = Vec::with_capacity(len.min(1 << 20));
@@ -348,14 +397,6 @@ impl<'a> Reader<'a> {
             self.take(8)?.try_into().expect("8 bytes"),
         ))
     }
-}
-
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-fn norm(v: &[f32]) -> f32 {
-    dot(v, v).sqrt()
 }
 
 #[cfg(test)]
@@ -489,5 +530,55 @@ mod tests {
         }
         assert!(VectorIndex::from_bytes(&bytes[..bytes.len() - 1]).is_err());
         assert!(VectorIndex::from_bytes(b"RLXVIDX0").is_err());
+    }
+
+    #[test]
+    fn frozen_index_matches_exact_and_thaws_on_insert() {
+        let dim = 24;
+        let data = vecs(5000, dim, 21);
+        let queries = vecs(40, dim, 22);
+        for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
+            let cfg = HnswConfig {
+                metric,
+                ..HnswConfig::default()
+            };
+            let mut ix = VectorIndex::with_config(dim, cfg, 100);
+            let mut exact = VectorIndex::with_config(dim, cfg, usize::MAX);
+            for (i, v) in data.iter().enumerate() {
+                ix.insert(&format!("e{i}"), v).unwrap();
+                exact.insert(&format!("e{i}"), v).unwrap();
+            }
+            let recall = |ix: &VectorIndex| -> usize {
+                queries
+                    .iter()
+                    .map(|q| {
+                        let want: Vec<u32> =
+                            exact.search(q, 10).unwrap().iter().map(|h| h.id).collect();
+                        ix.search(q, 10)
+                            .unwrap()
+                            .iter()
+                            .filter(|h| want.contains(&h.id))
+                            .count()
+                    })
+                    .sum()
+            };
+            let hnsw = recall(&ix);
+            ix.freeze();
+            assert!(ix.is_frozen());
+            let frozen = recall(&ix);
+            assert!(
+                frozen >= 380,
+                "{metric:?}: frozen recall {frozen}/400 (hnsw {hnsw}/400)"
+            );
+            // Scores come from the index's formula either way.
+            let q = &queries[0];
+            let (f, e) = (ix.search(q, 1).unwrap()[0], exact.search(q, 1).unwrap()[0]);
+            if f.id == e.id {
+                assert_eq!(f.score, e.score);
+            }
+            ix.insert("late", &queries[1]).unwrap();
+            assert!(!ix.is_frozen());
+            assert_eq!(ix.search(&queries[1], 1).unwrap()[0].label, "late");
+        }
     }
 }

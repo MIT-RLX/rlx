@@ -794,6 +794,12 @@ kernel_cache!(
     "attention_bwd"
 );
 kernel_cache!(ARGMAX, argmax_kernel, ARGMAX_CU, "argmax");
+kernel_cache!(
+    UMAP_KNN_TOPK,
+    umap_knn_topk_kernel,
+    UMAP_KNN_TOPK_CU,
+    "umap_knn_topk"
+);
 kernel_cache!(ROPE, rope_kernel, ROPE_CU, "rope");
 kernel_cache!(CUMSUM, cumsum_kernel, CUMSUM_CU, "cumsum");
 kernel_cache!(CUM_SCAN, cum_scan_kernel, CUM_SCAN_CU, "cum_scan");

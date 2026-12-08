@@ -25,6 +25,59 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-knn`: nearest-neighbour kernels and graphs** (dependency: Rayon only),
+  ported from rinnd / PyNNDescent:
+  - NEON (aarch64) and AVX2+FMA (x86_64, detected at run time) distance kernels:
+    one pair, one query × four rows, a 2×4 register tile, and `f32 × u8` code
+    kernels; every shape reduces in the same order, so a pair gets the same bits
+    from any kernel;
+  - `exact_knn`: blocked brute force with distance and top-k fused (no distance
+    matrix); `exact_knn_gemm` takes the dot products from a caller's GEMM
+    (`rlx-umap` passes Accelerate / BLAS for rows ≥ 256 wide) and rescores
+    each widened candidate list exactly, so results match `exact_knn`;
+  - `nn_descent`: RP-forest seeded, parallel, deterministic for any thread
+    count (recall 0.862 vs rinnd's 0.845 in the same 0.18 s on 20k × 64);
+  - search graphs (diversified forward ∪ reverse edges, reverse Cuthill–McKee
+    order), best-first search with a reusable workspace, batched distances,
+    prefetch and an `ε` stop rule, `SearchIndex`, and per-feature 8-bit codes;
+  - `examples/knn_bench` reports time and recall against the exact answer
+    (synthetic or `.fvecs` data).
+- **`umap.knn` top-k on the GPU.** rlx-metal runs `Op::Custom("umap.knn")`
+  (k ≤ 64) as a native MSL kernel (`umap_knn_topk`: one threadgroup per row,
+  per-thread top-k merged by k threadgroup argmin rounds) instead of the host
+  callback over the `[n, n]` matrix; bit-identical to `knn_forward_packed`,
+  ties, NaN and `+inf` included (`rlx-umap/tests/metal_knn.rs`). Metal
+  pairwise + k-NN end to end: 17.7 → 12.2 ms at n = 2000, 124 → 100 ms at
+  n = 8000. The same kernel (`rlx-gpu-kernels/kernels/umap_knn_topk.cu`) is
+  the default in rlx-cuda and rlx-rocm, replacing the device → host → device
+  round trip of the matrix (`RLX_GPU_UMAP_KNN=0` restores it). Its source was
+  validated bit for bit on CPU threads (barrier-emulated); it has not yet run
+  on CUDA / ROCm hardware — `knn_fit_parity` on such a machine is the check.
+- **`HnswConfig::half_storage`**: vectors stored as IEEE half floats, half the
+  vector memory (`Hnsw::vector_bytes`). Every distance (construction, search,
+  the rerank after `quantize`) is computed on the stored halves, widened
+  exactly in registers (`rlx_knn::half`: NEON `fcvtl` fused into the
+  distance loops, bit-identical to the `f32` kernels on the widened row; F16C
+  or scalar elsewhere). Search is as fast as `f32` (MNIST 784-dim: 16.5k vs
+  13.5k QPS at `ef = 16`, equal recall); builds are 1.5–1.8× slower; recall@10
+  on 62k real 32-dim keys dips from 0.999 to 0.996 at `ef = 64` (half
+  rounding). Off by default.
+- **`VectorIndex::freeze` / `is_frozen`**: opt-in read-only search through
+  `rlx_knn::SearchIndex` (ε = 0.1); the next insert returns to the HNSW, and
+  serialization is unchanged. At equal or better recall@10 it was 1.2–1.6×
+  faster on 62k real 32-dim embeddings and no faster on MNIST; while frozen
+  the vectors are held twice.
+- **HNSW: `Hnsw::build`, `HnswConfig::epsilon`, `HnswConfig::quantize`.**
+  `build` bulk-loads a known set with the same ids, levels and upper layers as
+  sequential inserts, the level-0 graph coming from a parallel NN-Descent graph
+  pruned by the same heuristic and refined once with each node's search path
+  (Vamana-style: without it, tight clusters get no bridging links and recall
+  on real 32-dim embeddings stalled at 0.85 for any `ef`; guarded by
+  `bulk_build_bridges_tight_clusters`); `VectorIndex` uses it when it outgrows its
+  exact limit. Storage is now contiguous (flat level-0 links) and layer search
+  runs on `rlx_knn::greedy`. The new config fields default to the previous
+  behaviour.
+
 - **`Op::DynQuantMatMul`: dynamically quantized int8 matmul** (ONNX Runtime's
   `DynamicQuantizeLinear` → `MatMulInteger` → scale, per row so batched streams
   stay independent). Inputs are f32 `x [.., K]`, int8 `w [N, K]`, f32 per-output
@@ -44,6 +97,32 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
     `SDOT` alone. 480×64×192 takes 21 µs against 53 µs.
 
 ### Fixed
+
+- **`rlx_umap::pairwise_euclidean_graph` produced NaN on the diagonal** (21 of
+  64 on CPU, 10 on Metal, n = 64): `‖x‖² + ‖x‖² − 2 x·x` rounds slightly
+  negative and was passed to `sqrt` unclamped. It is now clamped at 0 like
+  `euclidean_pairwise_reference`. `max_pairwise_error` dropped those NaNs
+  (`f32::max` ignores them); a NaN on one side now counts as infinite. The
+  diagonal, `sqrt` of rounding noise (~1e-3, which failed
+  `metal_euclidean_pairwise_vs_cpu` at 1e-4), is now exactly 0: the graph
+  multiplies by `clamp(|i − j|, 0, 1)` built from an index vector (no `[n, n]`
+  constant; Metal's `Compare` cannot broadcast `[n, 1]` against `[1, n]`).
+- **`rlx_umap::nn_descent` returned near-random neighbours** (recall@15 of 0.077
+  at 20k × 50 and 0.017 at 100k × 50), took `O(n²)` to initialise, ignored the
+  metric (cosine fits ran euclidean NN-Descent) and applied updates on one
+  thread. It is now `rlx_knn::nn_descent`: recall 0.998 in 0.09 s (was 2.8 s)
+  and 0.966 in 0.60 s (was 78 s), under the fit's metric
+  (`cargo run --release -p rlx-umap --example bench_nn_descent -- 100000 50 15`).
+- **UMAP CPU fit picks exact k-NN or NN-Descent by work, not row count.**
+  Exact costs `n² d`, so a fixed 10k-row cut was too early for narrow rows and
+  too late for wide ones; the CPU path now stays exact while `n² d ≤ 6e9`
+  (`EXACT_KNN_WORK`; measured crossovers ≈ 17k rows at d = 16, 11k at 50, 7.5k
+  at 128, 5k at 784). Device paths keep the 10k-row cut. BLAS dot products
+  start at d = 256 (`GEMM_MIN_DIM`; at 128 they lost below 20k rows).
+- **UMAP CPU fit k-NN no longer builds an `[n, n]` matrix** below the NN-Descent
+  threshold: `build_knn_edges` uses the fused `rlx_knn::exact_knn` (same
+  neighbours, `O(n·k)` memory; 4.3× faster at 20k × 64). `knn_indices_cpu`
+  stays the pairwise reference for parity tests.
 
 - **ROCm: executables used from several threads compute what they compute
   alone.** Every `RocmExecutable` shares one HIP context and stream. Their host-side
@@ -97,6 +176,32 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   handles (`~49 ms` / `302 MiB` saved on multi-chunk prefill).
 
 ### Performance
+
+- **HNSW (`rlx-runtime::hnsw`) search and build, Apple M4 Pro, 64-dim Gaussian
+  mixture (1024 overlapping centres), 1000 queries, k = 10.** Same recall at each
+  `ef`; queries 4.9–6.6× faster, inserts 4.4–5.5× faster:
+
+  | n, metric | build (insert) | `Hnsw::build` | ef=16 QPS | ef=64 QPS |
+  |---|---|---|---|---|
+  | 20k, dot | 12.3 s → 2.8 s | 0.62 s | 18.8k → 102k | 4.7k → 31k |
+  | 20k, L2 | 10.5 s → 2.5 s | 0.68 s | 18.5k → 107k | 5.1k → 29k |
+  | 100k, L2 | 71.8 s → 13.0 s | — | 14.7k → 73k | 4.3k → 27k |
+
+  Old and new run back to back under the same background load (load average
+  30–40 on 14 cores, so absolute times are pessimistic; 1000 held-out
+  queries; recall@10 / single-thread QPS at `ef = 64`):
+
+  | data | old HNSW | insert | `Hnsw::build` |
+  |---|---|---|---|
+  | 100k × 64 mixture, L2 | 108.8 s; 0.987 @ 3.1k | 23.6 s; 0.987 @ 17.5k | 5.5 s; 0.991 @ 24.4k |
+  | 61.6k × 32 embeddings, dot | 19.8 s; 0.993 @ 6.7k | 7.2 s; 0.993 @ 27.9k | 2.8 s; 0.999 @ 73.9k |
+  | same, cosine | 25.9 s; 0.991 @ 14.3k | 4.9 s; 0.993 @ 42.5k | 1.7 s; 0.998 @ 68.4k |
+  | MNIST 60k × 784, L2 | 307 s; 0.998 @ 1.5k | 37.3 s; 0.998 @ 4.4k | 12.1 s; 0.999 @ 5.0k |
+
+  At `ef = 16` the bulk build's recall on the embeddings is 0.988 (dot) and
+  0.991 (cosine), against 0.903 / 0.959 for the old index. Reproduce with
+  `cargo run --release -p rlx-runtime --example hnsw_bench -- 100000 64 l2 1`
+  (or `-- 60000 784 l2 1 mnist.fvecs`).
 
 - **CUDA (`rlx-cuda`): hoist GGUF weights above the 16 GiB 32-bit element index
   reach.** `gguf_weight_params`, `place_gguf_params_high`, and `u32_reach_ok`
