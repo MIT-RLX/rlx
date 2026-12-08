@@ -124,7 +124,7 @@ pub fn data() -> Result<&'static Mnist, String> {
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("RLX_MNIST_DIR")
+    rlx_ir::env::var_os("RLX_MNIST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".mnist"))
 }

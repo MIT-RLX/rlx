@@ -126,7 +126,7 @@ pub fn submit(ws: &mut WeightSpace, mut call: Value) -> Result<Value, String> {
     let log = std::fs::File::create(dir.join("log.txt")).map_err(|e| e.to_string())?;
     // The `rlx-wsp` executable (`RLX_WSP_EXE` where this process is not it,
     // e.g. a test harness).
-    let exe = match std::env::var_os("RLX_WSP_EXE") {
+    let exe = match rlx_ir::env::var_os("RLX_WSP_EXE") {
         Some(p) => PathBuf::from(p),
         None => std::env::current_exe().map_err(|e| e.to_string())?,
     };

@@ -279,7 +279,7 @@ impl CoremlModel {
 
             // RLX_COREML_PLAN_OPS=1: also print, per operator, how many ops land
             // on each device and the estimated cost share of each device.
-            let dump = std::env::var("RLX_COREML_PLAN_OPS").is_ok_and(|v| v.starts_with('1'));
+            let dump = rlx_ir::env::var("RLX_COREML_PLAN_OPS").is_some_and(|v| v.starts_with('1'));
             let mut per = std::collections::BTreeMap::<String, i32>::new();
             let mut counts = [0i32; 4];
             let mut cost = [0f64; 4];
@@ -313,7 +313,7 @@ impl CoremlModel {
                     // SAFETY: a plain getter.
                     let weight = c.as_ref().map(|c| unsafe { c.weight() });
                     cost[d] += weight.unwrap_or(0.0);
-                    if d == 0 && std::env::var_os("RLX_COREML_PLAN_CPU_NAMES").is_some() {
+                    if d == 0 && rlx_ir::env::var_os("RLX_COREML_PLAN_CPU_NAMES").is_some() {
                         // SAFETY: plain getters.
                         let out =
                             unsafe { op.outputs().firstObject().map(|o| o.name().to_string()) };

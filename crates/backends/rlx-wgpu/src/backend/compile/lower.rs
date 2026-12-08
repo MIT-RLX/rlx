@@ -425,7 +425,7 @@ fn wgpu_prefer_structure_host(arena: &crate::buffer::Arena) -> bool {
 /// Debug: `RLX_WGPU_STAGE_SKIP=a-b,c` keeps those node ids off the staging
 /// stripe (they host).
 fn stage_skipped(id: usize) -> bool {
-    let Ok(s) = std::env::var("RLX_WGPU_STAGE_SKIP") else {
+    let Some(s) = rlx_ir::env::var("RLX_WGPU_STAGE_SKIP") else {
         return false;
     };
     s.split(',').any(|p| match p.split_once('-') {

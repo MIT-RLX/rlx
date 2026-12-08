@@ -142,14 +142,18 @@ pub struct RuleHost {
 
 pub const UPDATER: &str = "updater.json";
 
-/// `name` next to this executable (or one folder up, where cargo puts test
-/// executables), else on `PATH`; `None` when it is in neither.
+/// `name` next to this executable or in the nearest folder above it that has
+/// it — where cargo puts the profile's binaries relative to a test executable:
+/// one level up in the old layout (`target/<profile>/deps/`), four in the
+/// build-dir layout cargo 1.100 uses (`target/<profile>/build/<pkg>/<hash>/out/`)
+/// — else on `PATH`; `None` when it is in neither.
 pub fn find_tool(name: &str) -> Option<std::path::PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let near = std::env::current_exe().ok().and_then(|exe| {
-        let dir = exe.parent()?.to_path_buf();
-        [dir.join(&file), dir.parent()?.join(&file)]
-            .into_iter()
+        exe.ancestors()
+            .skip(1)
+            .take(6)
+            .map(|dir| dir.join(&file))
             .find(|p| p.is_file())
     });
     near.or_else(|| {

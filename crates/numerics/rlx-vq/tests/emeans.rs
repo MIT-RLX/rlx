@@ -272,7 +272,7 @@ fn matrix(test: &str, title: &str, body: &dyn Fn(Device, Prec) -> Result<String,
         println!("{RESULT_MARK}{tag}\t{}", msg.replace('\n', " "));
         return;
     }
-    let require = std::env::var("RLX_REQUIRE_DEVICE").is_ok_and(|v| v == "1");
+    let require = rlx_ir::env::var("RLX_REQUIRE_DEVICE").is_some_and(|v| v == "1");
     let exe = std::env::current_exe().expect("test binary path");
     let mut failures = Vec::new();
     eprintln!("\n== {title}");
