@@ -25,6 +25,11 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-text`: tail-seeded incremental streaming detokenizer.**
+  `DetokenizerState` (`crates/io/rlx-text/src/detokenize.rs`) primes a bounded
+  tail window (`INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET = 5` non-empty tokens
+  plus up to 3 UTF-8 boundary extension tokens) instead of re-decoding the full
+  prompt prefix on every token.
 - **`rlx-knn`: nearest-neighbour kernels and graphs** (dependency: Rayon only),
   ported from rinnd / PyNNDescent:
   - NEON (aarch64) and AVX2+FMA (x86_64, detected at run time) distance kernels:
@@ -196,6 +201,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- **`rlx-text` tail-seeded streaming detokenizer** (`DetokenizerState` vs
+  full-prefix `incremental_emit`, AMD Ryzen AI MAX+ 395 CPU, `--release`, 1+3
+  warm floor, 100% character-for-character delta parity): first-delta latency
+  drops from `0.330 ms` → `0.003 ms` (`115.2×`) at 2K tokens up to
+  `24.346 ms` → `0.003 ms` (`7,853.5×`) at 131K tokens; 128-token stream
+  drops from `21.871 ms` → `0.396 ms` (`55.3×`) at 2K up to
+  `1,782.897 ms` → `0.389 ms` (`4,582.7×`) at 131K.
 - **MLX keeps F16 / BF16 matmul weights at half width.** The f32 execution
   rewrite (`prepare_f32_exec_graph`) widened every half param for MLX, though
   MLX's matmul promotes a half weight against f32 activations itself (same
