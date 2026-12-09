@@ -149,7 +149,7 @@ pub fn outer_chunk(units: usize) -> usize {
     (units / num_threads().max(1)).max(1)
 }
 
-/// [`crate::spin_pool::split`] when the `spin-pool` feature is on: `f` run
+/// `crate::spin_pool::split` when the `spin-pool` feature is on: `f` run
 /// over `0..units` on an engaged spin pool, `true` if it ran. Without the
 /// feature (or with no engaged pool) `false`, and the caller takes its usual
 /// path.

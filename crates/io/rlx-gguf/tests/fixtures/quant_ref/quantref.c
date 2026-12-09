@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // llama.cpp reference encoder: quantref <type> <in.f32> <out.bin> [weights.f32 | -]
 // Encodes rows of 256 with ggml-quants.c's `quantize_<type>`: unit importance
 // weights, the given ones (256 floats), or none (`-`, the no-imatrix path).

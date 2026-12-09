@@ -601,6 +601,37 @@ pub unsafe extern "C" fn rlx_graph_relu(
     })
 }
 
+/// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+/// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rlx_graph_prelu(
+    graph: *mut RlxGraph,
+    x: u32,
+    slope: u32,
+    ret: *mut u32,
+) -> i32 {
+    guard(|| unsafe {
+        let g = graph_mut(graph)?;
+        let r = rlx_bind::ops::prelu(g, x, slope)?;
+        out::put(ret, r, "rlx_graph_prelu")
+    })
+}
+
+/// [`prelu`] with one constant slope.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rlx_graph_prelu_scalar(
+    graph: *mut RlxGraph,
+    x: u32,
+    slope: f32,
+    ret: *mut u32,
+) -> i32 {
+    guard(|| unsafe {
+        let g = graph_mut(graph)?;
+        let r = rlx_bind::ops::prelu_scalar(g, x, slope)?;
+        out::put(ret, r, "rlx_graph_prelu_scalar")
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rlx_graph_exp(
     graph: *mut RlxGraph,
@@ -2535,6 +2566,27 @@ pub unsafe extern "C" fn rlx_graph_q_matmul(
         let g = graph_mut(graph)?;
         let r = rlx_bind::ops::q_matmul(g, x, w, bias, x_zp, w_zp, out_zp, mult)?;
         out::put(ret, r, "rlx_graph_q_matmul")
+    })
+}
+
+/// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+/// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+///
+/// - `bias`: a node id, or `RLX_NONE` (default None)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rlx_graph_dyn_quant_matmul(
+    graph: *mut RlxGraph,
+    x: u32,
+    w: u32,
+    w_scale: u32,
+    bias: u32,
+    ret: *mut u32,
+) -> i32 {
+    guard(|| unsafe {
+        let bias = arg::opt_node(bias);
+        let g = graph_mut(graph)?;
+        let r = rlx_bind::ops::dyn_quant_matmul(g, x, w, w_scale, bias)?;
+        out::put(ret, r, "rlx_graph_dyn_quant_matmul")
     })
 }
 

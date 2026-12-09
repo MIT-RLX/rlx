@@ -10,7 +10,7 @@ keyword-or-positional parameters in Python, flattened parameters in C and
 Swift). See [`bindings.md`](bindings.md) for how the table becomes each
 binding.
 
-206 ops.
+209 ops.
 
 | Python | JS | C | Swift | arguments | returns |
 |--------|----|---|-------|-----------|---------|
@@ -51,6 +51,8 @@ binding.
 | `gelu_approx` | `geluApprox` | `rlx_graph_gelu_approx` | `geluApprox` | x: node | node |
 | `silu` | `silu` | `rlx_graph_silu` | `silu` | x: node | node |
 | `relu` | `relu` | `rlx_graph_relu` | `relu` | x: node | node |
+| `prelu` | `prelu` | `rlx_graph_prelu` | `prelu` | x: node, slope: node | node |
+| `prelu_scalar` | `preluScalar` | `rlx_graph_prelu_scalar` | `preluScalar` | x: node, slope: f32 | node |
 | `exp` | `exp` | `rlx_graph_exp` | `exp` | x: node | node |
 | `sqrt` | `sqrt` | `rlx_graph_sqrt` | `sqrt` | x: node | node |
 | `neg` | `neg` | `rlx_graph_neg` | `neg` | x: node | node |
@@ -152,6 +154,7 @@ binding.
 | `dequant_grouped_matmul_packed` | `dequantGroupedMatmulPacked` | `rlx_graph_dequant_grouped_matmul_packed` | `dequantGroupedMatmulPacked` | x: node, bank: node, expert_idx: node, scheme: quant_scheme, n: usize | node |
 | `dequant_matmul_nvfp4` | `dequantMatmulNvfp4` | `rlx_graph_dequant_matmul_nvfp4` | `dequantMatmulNvfp4` | x: node, w_q: node, block_scales: node, global_scale: node, n: usize | node |
 | `q_matmul` | `qMatmul` | `rlx_graph_q_matmul` | `qMatmul` | x: node, w: node, bias: node, x_zp: i32, w_zp: i32, out_zp: i32, mult: f32 | node |
+| `dyn_quant_matmul` | `dynQuantMatmul` | `rlx_graph_dyn_quant_matmul` | `dynQuantMatmul` | x: node, w: node, w_scale: node, bias: opt_node = None | node |
 | `synth_matmul` | `synthMatmul` | `rlx_graph_synth_matmul` | `synthMatmul` | x: node, indices: node, codebook: node, entry_dim: u32, num_entries: u32 | node |
 | `spline_activation` | `splineActivation` | `rlx_graph_spline_activation` | `splineActivation` | x: node, coeff: node, num_basis: u32, grid_min: f32 = -1.0, grid_max: f32 = 1.0 | node |
 | `vector_quantize` | `vectorQuantize` | `rlx_graph_vector_quantize` | `vectorQuantize` | x: node, codebook: node, metric: vq_metric = "l2" | pair |

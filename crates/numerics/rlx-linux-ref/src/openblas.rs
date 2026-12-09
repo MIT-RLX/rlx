@@ -1296,7 +1296,7 @@ fn syrk_lower_ranges(n: usize, nthreads: usize) -> Vec<(usize, usize)> {
 /// `dsyr2k('L', 'N', n, k, alpha, A, lda, B, ldb, 1, C, ldc)` as OpenBLAS 0.3.30
 /// Haswell computes it (returns `false`, `C` untouched, past one `GEMM_Q`/`GEMM_P`
 /// block): one thread below `n·k = 1000`, else [`REFERENCE_THREADS`] over the
-/// column ranges of [`syrk_lower_ranges`]. Each thread runs `level3_syr2k.c` on
+/// column ranges of `syrk_lower_ranges`. Each thread runs `level3_syr2k.c` on
 /// its columns `js..js+w` — `alpha·A·Bᵀ` (flag 1) then `alpha·B·Aᵀ` (flag 0)
 /// through `syr2k_kernel.c`: the rows below its `w × w` block in one kernel call
 /// `w` wide, then the block in 8-column strips — a strip's diagonal block computed

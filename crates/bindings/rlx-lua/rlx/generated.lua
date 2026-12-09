@@ -1573,6 +1573,21 @@ function M.Graph:relu(x)
   return r0_0
 end
 
+--- PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+--- per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+function M.Graph:prelu(x, slope)
+  local rc, r0_0 = core.rlx_graph_prelu(self.handle, x, slope)
+  S.check(rc)
+  return r0_0
+end
+
+--- [`prelu`] with one constant slope.
+function M.Graph:prelu_scalar(x, slope)
+  local rc, r0_0 = core.rlx_graph_prelu_scalar(self.handle, x, slope)
+  S.check(rc)
+  return r0_0
+end
+
 function M.Graph:exp(x)
   local rc, r0_0 = core.rlx_graph_exp(self.handle, x)
   S.check(rc)
@@ -2282,6 +2297,15 @@ end
 --- INT8-arithmetic matmul: i8 in, i32 bias, i8 out; `mult = x_scale·w_scale/out_scale`.
 function M.Graph:q_matmul(x, w, bias, x_zp, w_zp, out_zp, mult)
   local rc, r0_0 = core.rlx_graph_q_matmul(self.handle, x, w, bias, x_zp, w_zp, out_zp, mult)
+  S.check(rc)
+  return r0_0
+end
+
+--- Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+--- levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+function M.Graph:dyn_quant_matmul(x, w, w_scale, opts)
+  opts = opts or {}
+  local rc, r0_0 = core.rlx_graph_dyn_quant_matmul(self.handle, x, w, w_scale, opts.bias or S.NONE)
   S.check(rc)
   return r0_0
 end

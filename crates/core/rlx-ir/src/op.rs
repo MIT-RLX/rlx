@@ -1635,7 +1635,9 @@ pub enum Op {
     ///   `out[n] = f32(Σₖ (q[k] − zp)·w[n, k]) · (s · w_scale[n]) [+ bias[n]]`
     /// The integer sum is exact; backends without a native kernel lower the op
     /// to that arithmetic in f32 (exact while `|Σ| < 2²⁴`).
-    DynQuantMatMul { has_bias: bool },
+    DynQuantMatMul {
+        has_bias: bool,
+    },
 
     /// Real INT8-arithmetic 2-D convolution with i32 accumulation.
     /// Inputs:

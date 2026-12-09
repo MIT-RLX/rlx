@@ -216,6 +216,10 @@ fn check(label: &str, got: &[f32], want: &[f32]) -> f32 {
 
 #[test]
 fn conv3d_networks_match_cpu() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        eprintln!("[rlx-cuda conv3d_networks_match_cpu] no CUDA device — skipping");
+        return;
+    }
     const NAMES: [&str; 8] = [
         "conv",
         "+bias",
@@ -251,6 +255,10 @@ fn conv3d_networks_match_cpu() {
 /// input, filter and output, f32 accumulation): f16's precision, ~1e-3.
 #[test]
 fn conv3d_networks_f16_match_cpu() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        eprintln!("[rlx-cuda conv3d_networks_f16_match_cpu] no CUDA device — skipping");
+        return;
+    }
     let mut failed = Vec::new();
     for d in [16, 48] {
         for (label, case) in [

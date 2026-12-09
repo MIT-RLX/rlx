@@ -8,7 +8,7 @@
 //!
 //! - **Training:** `rlx_runtime::model::trainer::prepare` makes the
 //!   package's trainable function a LoRA loss (cross-entropy on the
-//!   reference answer); a [`ResidentTrainer`] runs forward, backward and the
+//!   reference answer); a `ResidentTrainer` runs forward, backward and the
 //!   optimizer in one graph, with a rate per factor and a freeze gate per
 //!   factor. `train {steps}` advances it; `train {background: true}` runs
 //!   it in a thread while the agent keeps working (its updater and gate are

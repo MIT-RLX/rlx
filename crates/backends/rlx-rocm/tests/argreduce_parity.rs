@@ -38,6 +38,10 @@ fn arg(device: Device, dims: &[usize], axis: usize, max: bool, x: &[f32]) -> Vec
 
 #[test]
 fn argreduce_matches_cpu() {
+    if rlx_ir::env::skip_unless_device("rocm", true, rlx_rocm::is_available()) {
+        eprintln!("[rlx-rocm argreduce_matches_cpu] no ROCm device — skipping");
+        return;
+    }
     for (dims, axis) in [
         (&[1usize, 33, 16, 16, 16][..], 1),
         (&[2, 7, 300][..], 1),

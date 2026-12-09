@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# RLX — versatile ML compiler + runtime.
+# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Fixture for tests/resample.rs: SciPy's own resample_poly / upfirdn / kaiser / special.i0.
 
     python3 tools/gen_resample_vectors.py > tests/vectors/scipy_resample.txt

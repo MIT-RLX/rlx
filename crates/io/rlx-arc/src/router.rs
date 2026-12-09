@@ -41,10 +41,10 @@ pub struct RouterConfig {
     pub candidates: usize,
     /// Passed to the embedder's [`Model::embed`] (for entries and queries).
     pub embed_options: Value,
-    /// Passed to [`extract`] (sampling; the format is always the schema).
+    /// Passed to [`extract`](fn@crate::extract::extract) (sampling; the format is always the schema).
     pub extract_options: Value,
     /// The extractor may refuse a query that asks something else (on): the
-    /// `abstain` of [`extract`] where `extract_options` do not say. For an
+    /// `abstain` of [`extract`](fn@crate::extract::extract) where `extract_options` do not say. For an
     /// extractor trained on hard negatives (`sft::hard_negatives`); off for
     /// one that is not.
     pub abstain: bool,

@@ -79,8 +79,6 @@ mod cache;
 mod handle;
 #[cfg(feature = "ndarray")]
 mod interop;
-/// Generic low-precision numerics — the `float_format!` macro + `fXmYeZ`
-/// quantizer for emulated any-precision (nvf4 / f8 / bf8 / …) training.
 pub mod lowp;
 #[cfg(feature = "eval")]
 mod model;

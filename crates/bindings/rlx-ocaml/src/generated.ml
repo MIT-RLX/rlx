@@ -247,6 +247,8 @@ module C = struct
   external c_rlx_graph_gelu_approx : graph_h option -> int -> int = "caml_rlx_graph_gelu_approx"
   external c_rlx_graph_silu : graph_h option -> int -> int = "caml_rlx_graph_silu"
   external c_rlx_graph_relu : graph_h option -> int -> int = "caml_rlx_graph_relu"
+  external c_rlx_graph_prelu : graph_h option -> int -> int -> int = "caml_rlx_graph_prelu"
+  external c_rlx_graph_prelu_scalar : graph_h option -> int -> float -> int = "caml_rlx_graph_prelu_scalar"
   external c_rlx_graph_exp : graph_h option -> int -> int = "caml_rlx_graph_exp"
   external c_rlx_graph_sqrt : graph_h option -> int -> int = "caml_rlx_graph_sqrt"
   external c_rlx_graph_neg : graph_h option -> int -> int = "caml_rlx_graph_neg"
@@ -348,6 +350,7 @@ module C = struct
   external c_rlx_graph_dequant_grouped_matmul_packed : graph_h option -> int -> int -> int -> string option -> int -> int = "caml_rlx_graph_dequant_grouped_matmul_packed_byte" "caml_rlx_graph_dequant_grouped_matmul_packed"
   external c_rlx_graph_dequant_matmul_nvfp4 : graph_h option -> int -> int -> int -> int -> int -> int = "caml_rlx_graph_dequant_matmul_nvfp4_byte" "caml_rlx_graph_dequant_matmul_nvfp4"
   external c_rlx_graph_q_matmul : graph_h option -> int -> int -> int -> int -> int -> int -> float -> int = "caml_rlx_graph_q_matmul_byte" "caml_rlx_graph_q_matmul"
+  external c_rlx_graph_dyn_quant_matmul : graph_h option -> int -> int -> int -> int -> int = "caml_rlx_graph_dyn_quant_matmul"
   external c_rlx_graph_synth_matmul : graph_h option -> int -> int -> int -> int -> int -> int = "caml_rlx_graph_synth_matmul_byte" "caml_rlx_graph_synth_matmul"
   external c_rlx_graph_spline_activation : graph_h option -> int -> int -> int -> float -> float -> int = "caml_rlx_graph_spline_activation_byte" "caml_rlx_graph_spline_activation"
   external c_rlx_graph_vector_quantize : graph_h option -> int -> int -> string option -> int * int = "caml_rlx_graph_vector_quantize"
@@ -782,6 +785,17 @@ module Graph = struct
 
   let relu self (x : int) =
     let r = c_rlx_graph_relu (Some self) x in
+    r
+
+  (* PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value *)
+  (* per channel shaped to broadcast against `x` (`[1, C, 1, …]`). *)
+  let prelu self (x : int) (slope : int) =
+    let r = c_rlx_graph_prelu (Some self) x slope in
+    r
+
+  (* [`prelu`] with one constant slope. *)
+  let prelu_scalar self (x : int) (slope : float) =
+    let r = c_rlx_graph_prelu_scalar (Some self) x slope in
     r
 
   let exp self (x : int) =
@@ -1239,6 +1253,12 @@ module Graph = struct
   (* INT8-arithmetic matmul: i8 in, i32 bias, i8 out; `mult = x_scale·w_scale/out_scale`. *)
   let q_matmul self (x : int) (w : int) (bias : int) (x_zp : int) (w_zp : int) (out_zp : int) (mult : float) =
     let r = c_rlx_graph_q_matmul (Some self) x w bias x_zp w_zp out_zp mult in
+    r
+
+  (* Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8 *)
+  (* levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`. *)
+  let dyn_quant_matmul ?bias self (x : int) (w : int) (w_scale : int) =
+    let r = c_rlx_graph_dyn_quant_matmul (Some self) x w w_scale (Option.value bias ~default:none) in
     r
 
   (* Matmul whose weight is synthesized from a learned VQ codebook in-loop. *)

@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use protobuf::Message;
 use rlx_onnx::{OnnxCompileLevel, OnnxModel, OnnxTensor};
 use rlx_onnx_proto::onnx::{
-    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorShapeProto, TypeProto,
-    ValueInfoProto, attribute_proto, tensor_proto, tensor_shape_proto, type_proto,
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorShapeProto,
+    TypeProto, ValueInfoProto, attribute_proto, tensor_proto, tensor_shape_proto, type_proto,
 };
 use rlx_runtime::Device;
 
@@ -39,7 +39,11 @@ fn value_info(name: &str, dims: &[usize]) -> ValueInfoProto {
 fn reference(eq: &str, a: &[f32], da: &[usize], b: &[f32], db: &[usize]) -> (Vec<f32>, Vec<usize>) {
     let (lhs, out) = eq.split_once("->").unwrap();
     let (ta, tb) = lhs.split_once(',').unwrap();
-    let (ta, tb, to): (Vec<char>, Vec<char>, Vec<char>) = (ta.chars().collect(), tb.chars().collect(), out.chars().collect());
+    let (ta, tb, to): (Vec<char>, Vec<char>, Vec<char>) = (
+        ta.chars().collect(),
+        tb.chars().collect(),
+        out.chars().collect(),
+    );
     let mut size = HashMap::new();
     for (t, d) in [(&ta, da), (&tb, db)] {
         for (c, &n) in t.iter().zip(d) {
@@ -50,7 +54,9 @@ fn reference(eq: &str, a: &[f32], da: &[usize], b: &[f32], db: &[usize]) -> (Vec
     labels.sort();
     let od: Vec<usize> = to.iter().map(|c| size[c]).collect();
     let mut outv = vec![0f32; od.iter().product::<usize>().max(1)];
-    let flat = |t: &[char], d: &[usize], at: &HashMap<char, usize>| t.iter().zip(d).fold(0usize, |acc, (c, &n)| acc * n + at[c]);
+    let flat = |t: &[char], d: &[usize], at: &HashMap<char, usize>| {
+        t.iter().zip(d).fold(0usize, |acc, (c, &n)| acc * n + at[c])
+    };
     let total: usize = labels.iter().map(|c| size[c]).product();
     let mut at: HashMap<char, usize> = labels.iter().map(|&c| (c, 0)).collect();
     for mut lin in 0..total {
@@ -77,7 +83,9 @@ fn run(eq: &str, da: &[usize], db: &[usize]) {
     let mut rnd = |n: usize| -> Vec<f32> {
         (0..n)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
             })
             .collect()
@@ -91,7 +99,9 @@ fn run(eq: &str, da: &[usize], db: &[usize]) {
     node.output = vec!["y".into()];
     let mut attr = AttributeProto::new();
     attr.name = Some("equation".into());
-    attr.type_ = Some(protobuf::EnumOrUnknown::new(attribute_proto::AttributeType::STRING));
+    attr.type_ = Some(protobuf::EnumOrUnknown::new(
+        attribute_proto::AttributeType::STRING,
+    ));
     attr.s = Some(eq.as_bytes().to_vec());
     node.attribute.push(attr);
     let mut graph = GraphProto::new();
@@ -105,17 +115,30 @@ fn run(eq: &str, da: &[usize], db: &[usize]) {
     opset.version = Some(17);
     model.opset_import.push(opset);
     model.graph = protobuf::MessageField::some(graph);
-    let path = std::env::temp_dir().join(format!("rlx-einsum-{}-{}.onnx", std::process::id(), eq.replace([',', '>', '-'], "_")));
+    let path = std::env::temp_dir().join(format!(
+        "rlx-einsum-{}-{}.onnx",
+        std::process::id(),
+        eq.replace([',', '>', '-'], "_")
+    ));
     std::fs::write(&path, model.write_to_bytes().unwrap()).unwrap();
 
     let mut m = OnnxModel::load_native(&path, Device::Cpu, OnnxCompileLevel::Level3, 1).unwrap();
     let _ = std::fs::remove_file(&path);
-    let feed = HashMap::from([("a".to_string(), OnnxTensor::F32(a.clone())), ("b".to_string(), OnnxTensor::F32(b.clone()))]);
+    let feed = HashMap::from([
+        ("a".to_string(), OnnxTensor::F32(a.clone())),
+        ("b".to_string(), OnnxTensor::F32(b.clone())),
+    ]);
     let out = m.run(&feed).unwrap();
-    let OnnxTensor::F32(got) = &out[0] else { panic!("expected f32") };
+    let OnnxTensor::F32(got) = &out[0] else {
+        panic!("expected f32")
+    };
     let (want, _) = reference(eq, &a, da, &b, db);
     assert_eq!(got.len(), want.len(), "{eq}: size");
-    let err = got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let err = got
+        .iter()
+        .zip(&want)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
     assert!(err < 1e-4, "{eq}: max |diff| {err}");
 }
 

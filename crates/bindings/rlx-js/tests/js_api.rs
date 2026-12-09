@@ -2194,12 +2194,13 @@ fn the_resident_path_refuses_what_it_cannot_fuse() {
         const d = x.matmul(m.param("w", [2, 2])).sub(t);
         m.output(d.mul(d).mean([0, 1], false));
     "#;
-    // Only Adam/AdamW are fused; and `clipNorm` needs the gradients on the host,
+    // Only the kinds in `FUSED_KINDS` are fused (Adam/AdamW, Muon and their
+    // compositions — not Lion); and `clipNorm` needs the gradients on the host,
     // which the fused path never brings back. Both must be stated, not ignored.
     for (extra, wanted) in [
         (
-            r#"optimizer: { kind: "muon", lr: 0.01 }, resident: true"#,
-            "only 'adam' and 'adamw'",
+            r#"optimizer: { kind: "lion", lr: 0.01 }, resident: true"#,
+            "are fused into the graph; 'lion' runs on the host",
         ),
         (
             r#"optimizer: { kind: "adamw", lr: 0.01 }, clipNorm: 1.0, resident: true"#,

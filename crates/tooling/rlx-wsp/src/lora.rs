@@ -11,7 +11,7 @@
 //!   factors stepped by `lr · (f₊ − f₋)/2eps · z`. Forward passes only, so it
 //!   runs on any package (a decode-only language model included) and any
 //!   task network — slowly: one step is two evaluations.
-//! - **Backprop** ([`train_backprop`]): a package exported with a trainable
+//! - **Backprop** (`train_backprop`): a package exported with a trainable
 //!   full-sequence function (rlx-models: `rlx-export … --variant train`) is
 //!   trained by `rlx_runtime::model::trainer` (LoRA rewrite, next-token
 //!   cross-entropy masked to the reference answer, AdamW); the trained

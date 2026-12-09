@@ -101,7 +101,7 @@ cargo test -p rlx-bispectrum --features metal,mlx,gpu     # + GPU backends
 
 ## Latency
 
-`examples/bench.rs` times the paper's configurations (batch 16, F32, min /
+`examples/bispectrum_bench.rs` times the paper's configurations (batch 16, F32, min /
 median over 300 calls, plus a one-matmul runtime floor);
 `scripts/bench_reference.py` runs the same configurations through the PyTorch
 library.
@@ -172,6 +172,9 @@ CPU gather/transpose fast paths; CPU FFT = rlx-cpu's batched radix-2):
 | 256×256 | 24.2 / 13.6 | 3.0 / 2.7 | 10.0 / 4.2 | 5.3 / 3.2 |
 
 ```sh
-just throttle && cargo run --release -p rlx-bispectrum --features metal,mlx,gpu --example bench [filter]
+just throttle && cargo run --release -p rlx-bispectrum --features metal,mlx,gpu --example bispectrum_bench [filter]
 PYTHONPATH=<bispectrum>/src python scripts/bench_reference.py
 ```
+## License
+
+MIT OR Apache-2.0.

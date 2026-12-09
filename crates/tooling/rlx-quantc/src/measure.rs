@@ -354,7 +354,7 @@ impl GraphModel {
         })
     }
 
-    /// Hessians per param (as [`crate::ldlq::HessianTap`] collects them) for
+    /// Hessians per param (as `crate::ldlq::HessianTap` collects them) for
     /// LDLQ placement of the items stored as `x @ W` (feature `ldlq`).
     pub fn with_hessians(mut self, hessians: HashMap<String, Vec<f64>>) -> Self {
         self.hessians = hessians;

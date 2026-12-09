@@ -1342,7 +1342,7 @@ fn load_checkpoint(
 /// A whole `dist_node MODE=trainserve` worker for a cluster-options job
 /// (`TrainSpec::options` set — what `rlx-vision-bench --coordinate --cluster`
 /// and `model::distributed::TrainJob` ship), in the order every rank runs it:
-/// a barrier once connected, [`recv_train`], [`run_train_group`], then the
+/// a barrier once connected, `recv_train`, [`run_train_group`], then the
 /// post-job and final barriers. A rank that is not `dist_node` (the iOS /
 /// Android node) uses this; any collective out of that order stalls the mesh.
 pub fn trainserve_worker(group: &ProcessGroup, log: bool) -> Result<TrainMetrics, String> {

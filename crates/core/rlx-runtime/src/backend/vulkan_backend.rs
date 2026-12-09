@@ -121,7 +121,9 @@ impl ExecutableGraph for VulkanExecutableWrapper {
     /// bytes go through untouched (halves the weight the GPU streams).
     fn set_param_typed(&mut self, name: &str, data: &[u8], dtype: rlx_ir::DType) {
         match dtype {
-            rlx_ir::DType::U8 | rlx_ir::DType::I8 => self.inner.set_param_bytes(name, data),
+            rlx_ir::DType::U8 | rlx_ir::DType::I8 if !self.inner.is_lane_int_param(name) => {
+                self.inner.set_param_bytes(name, data)
+            }
             rlx_ir::DType::F32 => {
                 let s = rlx_ir::bytes::decode_le::<f32>(data);
                 self.inner.set_param(name, s.as_ref());
@@ -146,8 +148,10 @@ impl ExecutableGraph for VulkanExecutableWrapper {
         for (name, data, dt) in inputs {
             // U8/I8 stay packed bytes, same as the constant-upload path: their
             // arena slot is 1 B/elem, so widening to f32 and writing that would
-            // store f32 lane bytes where quant codes are expected.
+            // store f32 lane bytes where quant codes are expected. An input read
+            // only through Casts is lane-stored instead, and widened below.
             if matches!(*dt, rlx_ir::DType::U8 | rlx_ir::DType::I8)
+                && !self.inner.is_lane_int_param(name)
                 && self.inner.write_input_bytes(name, data)
             {
                 continue;

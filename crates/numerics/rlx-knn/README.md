@@ -46,3 +46,6 @@ Reducing maximum inner product search to euclidean search (augmenting every
 point to a common norm) was tried in the HNSW and dropped: recall@10 at
 `ef = 64` fell from 0.986 to 0.786. `Metric::InnerProduct` builds graphs on
 inner products directly.
+## License
+
+MIT OR Apache-2.0.

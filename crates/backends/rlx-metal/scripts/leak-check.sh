@@ -41,20 +41,37 @@ if [[ ${#TESTS[@]} -eq 0 ]]; then
 fi
 
 echo "leak-check: building test binaries…"
-cargo test --release -p rlx-metal --no-run -q 2>/dev/null
+# Ask cargo where each test binary went rather than guessing the directory:
+# cargo 1.100 moved them from target/<profile>/deps/ to
+# target/<profile>/build/<pkg>/<hash>/out/, and the old guess then found none.
+artifacts="$(cargo test --release -p rlx-metal --no-run --message-format=json 2>/dev/null)"
+exe_for() {
+    printf '%s\n' "$artifacts" | python3 -c '
+import json, sys
+want, path = sys.argv[1], ""
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("executable") \
+            and m.get("target", {}).get("name") == want:
+        path = m["executable"]
+print(path)' "$1"
+}
 
 status=0
 for t in "${TESTS[@]}"; do
-    # Cargo suffixes each test binary with a hash; take the newest match so a
-    # stale build from an earlier revision can't be silently measured instead.
-    bin="$(ls -t target/release/deps 2>/dev/null | grep -E "^${t}-[0-9a-f]+$" | head -1 || true)"
+    # The binary this build produced, so a stale one from an earlier revision
+    # can't be silently measured instead.
+    bin="$(exe_for "$t")"
     if [[ -z "$bin" ]]; then
         echo "leak-check: FAIL ${t} — no built binary found"
         status=1
         continue
     fi
 
-    out="$(MallocStackLogging=1 leaks --atExit -- "target/release/deps/${bin}" 2>&1 || true)"
+    out="$(MallocStackLogging=1 leaks --atExit -- "${bin}" 2>&1 || true)"
     summary="$(printf '%s\n' "$out" | grep -E 'leaks for [0-9]+ total leaked bytes' | tail -1 || true)"
 
     if printf '%s\n' "$out" | grep -q '0 leaks for 0 total leaked bytes'; then

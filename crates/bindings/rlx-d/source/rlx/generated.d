@@ -600,6 +600,23 @@ final class Graph : Handle
         return o0;
     }
 
+    /// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+    /// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+    uint prelu(uint x, uint slope)
+    {
+        uint o0;
+        checkRc(capi.rlx_graph_prelu(h, x, slope, &o0));
+        return o0;
+    }
+
+    /// [`prelu`] with one constant slope.
+    uint preluScalar(uint x, float slope)
+    {
+        uint o0;
+        checkRc(capi.rlx_graph_prelu_scalar(h, x, slope, &o0));
+        return o0;
+    }
+
     uint exp(uint x)
     {
         uint o0;
@@ -1360,6 +1377,15 @@ final class Graph : Handle
     {
         uint o0;
         checkRc(capi.rlx_graph_q_matmul(h, x, w, bias, xZp, wZp, outZp, mult, &o0));
+        return o0;
+    }
+
+    /// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+    /// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+    uint dynQuantMatmul(uint x, uint w, uint wScale, uint bias = NONE)
+    {
+        uint o0;
+        checkRc(capi.rlx_graph_dyn_quant_matmul(h, x, w, wScale, bias, &o0));
         return o0;
     }
 

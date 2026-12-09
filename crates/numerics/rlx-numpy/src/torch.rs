@@ -459,7 +459,7 @@ mod sleef_pow {
         if d.x < -104.0 { 0.0 } else { u }
     }
 
-    /// `Sleef_powf_u10` for one lane (see [`pow_f32`]).
+    /// `Sleef_powf_u10` for one lane (see `pow_f32`).
     pub fn powf_u10(x: f32, y: f32) -> f32 {
         let yisint = y.trunc() == y || y.abs() > (1 << 24) as f32;
         let yisodd = ((y as i32) & 1) == 1 && yisint && y.abs() < (1 << 24) as f32;

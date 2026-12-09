@@ -31,7 +31,7 @@ pub struct Qwen3DecodeLayerSpec {
     pub attention_bias: bool,
     /// Tokens this layer sees, the decoded one's own included; `None` for all
     /// before it. A cache that can outgrow it is masked in the graph
-    /// ([`windowed_mask`]), so every caller feeds the plain `mask`.
+    /// (`windowed_mask`), so every caller feeds the plain `mask`.
     pub window: Option<usize>,
     /// A sparse MoE MLP in place of the dense one (this layer's experts).
     pub moe: Option<super::moe::Qwen3Moe>,

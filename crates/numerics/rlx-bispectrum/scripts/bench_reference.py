@@ -1,7 +1,7 @@
 # RLX — versatile ML compiler + runtime.
 # Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""PyTorch `bispectrum` latency on the configurations of `examples/bench.rs`.
+"""PyTorch `bispectrum` latency on the configurations of `examples/bispectrum_bench.rs`.
 
     PYTHONPATH=<bispectrum>/src python bench_reference.py [--threads N] [--filter S]
 

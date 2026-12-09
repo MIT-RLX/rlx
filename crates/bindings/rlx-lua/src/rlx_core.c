@@ -2059,6 +2059,24 @@ static int l_rlx_graph_relu(lua_State* L) {
     return 2;
 }
 
+static int l_rlx_graph_prelu(lua_State* L) {
+    uint32_t o3 = 0;
+    int32_t rc = rlx_graph_prelu((RlxGraph*)rlx_lua_ptr(L, 1), (uint32_t)luaL_checkinteger(L, 2), (uint32_t)luaL_checkinteger(L, 3), &o3);
+    lua_pushinteger(L, rc);
+    if (rc != RLX_OK) return 1;
+    lua_pushinteger(L, (lua_Integer)o3);
+    return 2;
+}
+
+static int l_rlx_graph_prelu_scalar(lua_State* L) {
+    uint32_t o3 = 0;
+    int32_t rc = rlx_graph_prelu_scalar((RlxGraph*)rlx_lua_ptr(L, 1), (uint32_t)luaL_checkinteger(L, 2), (float)luaL_checknumber(L, 3), &o3);
+    lua_pushinteger(L, rc);
+    if (rc != RLX_OK) return 1;
+    lua_pushinteger(L, (lua_Integer)o3);
+    return 2;
+}
+
 static int l_rlx_graph_exp(lua_State* L) {
     uint32_t o2 = 0;
     int32_t rc = rlx_graph_exp((RlxGraph*)rlx_lua_ptr(L, 1), (uint32_t)luaL_checkinteger(L, 2), &o2);
@@ -3082,6 +3100,15 @@ static int l_rlx_graph_q_matmul(lua_State* L) {
     return 2;
 }
 
+static int l_rlx_graph_dyn_quant_matmul(lua_State* L) {
+    uint32_t o5 = 0;
+    int32_t rc = rlx_graph_dyn_quant_matmul((RlxGraph*)rlx_lua_ptr(L, 1), (uint32_t)luaL_checkinteger(L, 2), (uint32_t)luaL_checkinteger(L, 3), (uint32_t)luaL_checkinteger(L, 4), (uint32_t)luaL_checkinteger(L, 5), &o5);
+    lua_pushinteger(L, rc);
+    if (rc != RLX_OK) return 1;
+    lua_pushinteger(L, (lua_Integer)o5);
+    return 2;
+}
+
 static int l_rlx_graph_synth_matmul(lua_State* L) {
     uint32_t o6 = 0;
     int32_t rc = rlx_graph_synth_matmul((RlxGraph*)rlx_lua_ptr(L, 1), (uint32_t)luaL_checkinteger(L, 2), (uint32_t)luaL_checkinteger(L, 3), (uint32_t)luaL_checkinteger(L, 4), (uint32_t)luaL_checkinteger(L, 5), (uint32_t)luaL_checkinteger(L, 6), &o6);
@@ -4046,6 +4073,8 @@ static const luaL_Reg RLX_CORE[] = {
     {"rlx_graph_gelu_approx", l_rlx_graph_gelu_approx},
     {"rlx_graph_silu", l_rlx_graph_silu},
     {"rlx_graph_relu", l_rlx_graph_relu},
+    {"rlx_graph_prelu", l_rlx_graph_prelu},
+    {"rlx_graph_prelu_scalar", l_rlx_graph_prelu_scalar},
     {"rlx_graph_exp", l_rlx_graph_exp},
     {"rlx_graph_sqrt", l_rlx_graph_sqrt},
     {"rlx_graph_neg", l_rlx_graph_neg},
@@ -4147,6 +4176,7 @@ static const luaL_Reg RLX_CORE[] = {
     {"rlx_graph_dequant_grouped_matmul_packed", l_rlx_graph_dequant_grouped_matmul_packed},
     {"rlx_graph_dequant_matmul_nvfp4", l_rlx_graph_dequant_matmul_nvfp4},
     {"rlx_graph_q_matmul", l_rlx_graph_q_matmul},
+    {"rlx_graph_dyn_quant_matmul", l_rlx_graph_dyn_quant_matmul},
     {"rlx_graph_synth_matmul", l_rlx_graph_synth_matmul},
     {"rlx_graph_spline_activation", l_rlx_graph_spline_activation},
     {"rlx_graph_vector_quantize", l_rlx_graph_vector_quantize},

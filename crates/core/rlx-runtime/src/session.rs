@@ -247,8 +247,9 @@ impl Session {
     /// `NumberFormat::F64` on the CPU runs every F64 value through an f64
     /// kernel. An op without one would be handed to its f32 kernel over f64
     /// buffers (or skipped), so refuse the graph instead.
-    // `graph` is only read by the `cpu` arm; without that feature it is unused.
-    #[cfg_attr(not(feature = "cpu"), allow(unused_variables))]
+    // `graph` is only read by the `cpu` arm; without that feature it is unused,
+    // and the early `return` is the body's last statement.
+    #[cfg_attr(not(feature = "cpu"), allow(unused_variables, clippy::needless_return))]
     fn check_native_f64(&self, graph: &Graph, options: &crate::CompileOptions) {
         if self.device != Device::Cpu || options.number_format != Some(rlx_ir::NumberFormat::F64) {
             return;

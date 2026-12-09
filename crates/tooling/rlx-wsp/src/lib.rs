@@ -13,7 +13,7 @@
 //!
 //! - [`graphops`] — model-independent units (`node[i]`), channel provenance
 //!   and graph rewrites (masks, inserted linear maps).
-//! - [`env`] — scored environments with labelled observations (`Bounce`).
+//! - [`env`](mod@env) — scored environments with labelled observations (`Bounce`).
 //! - [`orchard`] — `Orchard`: many objects, fruit and bombs; a planner reference.
 //!   `Gusts`: the same game with motion rules the agent must discover.
 //! - [`mnist`] — `mnist-fix`: repair a backdoored MNIST classifier.

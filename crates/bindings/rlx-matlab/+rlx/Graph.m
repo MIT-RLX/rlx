@@ -292,6 +292,21 @@ classdef Graph < rlx.internal.Handle
             r = r0_0;
         end
 
+        function r = prelu(self, x, slope)
+            % PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+            % per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+            [rc, r0_0] = rlx_mex('rlx_graph_prelu', self.h, x, slope);
+            rlx.internal.check(rc);
+            r = r0_0;
+        end
+
+        function r = prelu_scalar(self, x, slope)
+            % [`prelu`] with one constant slope.
+            [rc, r0_0] = rlx_mex('rlx_graph_prelu_scalar', self.h, x, slope);
+            rlx.internal.check(rc);
+            r = r0_0;
+        end
+
         function r = exp(self, x)
             [rc, r0_0] = rlx_mex('rlx_graph_exp', self.h, x);
             rlx.internal.check(rc);
@@ -1006,6 +1021,15 @@ classdef Graph < rlx.internal.Handle
         function r = q_matmul(self, x, w, bias, x_zp, w_zp, out_zp, mult)
             % INT8-arithmetic matmul: i8 in, i32 bias, i8 out; `mult = x_scale·w_scale/out_scale`.
             [rc, r0_0] = rlx_mex('rlx_graph_q_matmul', self.h, x, w, bias, x_zp, w_zp, out_zp, mult);
+            rlx.internal.check(rc);
+            r = r0_0;
+        end
+
+        function r = dyn_quant_matmul(self, x, w, w_scale, varargin)
+            % Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+            % levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+            o = rlx.internal.opts(varargin, {'bias'}, {[]});
+            [rc, r0_0] = rlx_mex('rlx_graph_dyn_quant_matmul', self.h, x, w, w_scale, rlx.internal.node(o.bias));
             rlx.internal.check(rc);
             r = r0_0;
         end

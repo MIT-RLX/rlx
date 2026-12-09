@@ -512,7 +512,7 @@ pub fn weight_buf_tag() -> usize {
 /// `[base(), 2^32)`. The split starts at 3 GiB. In the browser only packed
 /// quant weights are parked in the weight buffer (f32 params stay in the
 /// arena), so a process that has tagged no weight offset yet may move the
-/// split up to admit a larger arena ([`admit_arena`]); after that, weight
+/// split up to admit a larger arena (`admit_arena`); after that, weight
 /// offsets must fit below 2^32 - base.
 pub mod tag32 {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

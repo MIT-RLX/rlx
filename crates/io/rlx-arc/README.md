@@ -272,3 +272,6 @@ of its near misses; routed, it took 3 more valid queries than without refusals
 and let 20 near misses through instead of 71.
 
 Domain-agnostic: entries are data, programs are package entries.
+## License
+
+MIT OR Apache-2.0.

@@ -144,6 +144,15 @@ export class Graph {
   geluApprox(x: number): number;
   silu(x: number): number;
   relu(x: number): number;
+  /**
+   * PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+   * per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+   */
+  prelu(x: number, slope: number): number;
+  /**
+   * [`prelu`] with one constant slope.
+   */
+  preluScalar(x: number, slope: number): number;
   exp(x: number): number;
   sqrt(x: number): number;
   neg(x: number): number;
@@ -398,6 +407,11 @@ export class Graph {
    * INT8-arithmetic matmul: i8 in, i32 bias, i8 out; `mult = x_scale·w_scale/out_scale`.
    */
   qMatmul(x: number, w: number, bias: number, xZp: number, wZp: number, outZp: number, mult: number): number;
+  /**
+   * Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+   * levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+   */
+  dynQuantMatmul(x: number, w: number, wScale: number, opts?: { bias?: number | null }): number;
   /**
    * Matmul whose weight is synthesized from a learned VQ codebook in-loop.
    */

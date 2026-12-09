@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Ruby (Fiddle): the functions bound under their C names, the callback
 //! types as `Fiddle::Closure::BlockCaller` makers, the structures as
 //! `Fiddle::Importer` structs, and a wrapper per function marshaling by

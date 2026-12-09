@@ -2286,6 +2286,24 @@ static void m_rlx_graph_relu(int nlhs, mxArray** plhs, int nrhs, const mxArray**
     plhs[1] = mxCreateDoubleScalar((double)o2);
 }
 
+static void m_rlx_graph_prelu(int nlhs, mxArray** plhs, int nrhs, const mxArray** prhs) {
+    rlx_mx_arity("rlx_graph_prelu", nlhs, 2, nrhs, 3);
+    uint32_t o3 = 0;
+    int32_t rc = rlx_graph_prelu((RlxGraph*)rlx_mx_ptr(prhs[0]), (uint32_t)rlx_mx_u64(prhs[1]), (uint32_t)rlx_mx_u64(prhs[2]), &o3);
+    plhs[0] = mxCreateDoubleScalar(rc);
+    if (rc != RLX_OK) { rlx_mx_empty(plhs, 2); return; }
+    plhs[1] = mxCreateDoubleScalar((double)o3);
+}
+
+static void m_rlx_graph_prelu_scalar(int nlhs, mxArray** plhs, int nrhs, const mxArray** prhs) {
+    rlx_mx_arity("rlx_graph_prelu_scalar", nlhs, 2, nrhs, 3);
+    uint32_t o3 = 0;
+    int32_t rc = rlx_graph_prelu_scalar((RlxGraph*)rlx_mx_ptr(prhs[0]), (uint32_t)rlx_mx_u64(prhs[1]), (float)rlx_mx_double(prhs[2]), &o3);
+    plhs[0] = mxCreateDoubleScalar(rc);
+    if (rc != RLX_OK) { rlx_mx_empty(plhs, 2); return; }
+    plhs[1] = mxCreateDoubleScalar((double)o3);
+}
+
 static void m_rlx_graph_exp(int nlhs, mxArray** plhs, int nrhs, const mxArray** prhs) {
     rlx_mx_arity("rlx_graph_exp", nlhs, 2, nrhs, 2);
     uint32_t o2 = 0;
@@ -3371,6 +3389,15 @@ static void m_rlx_graph_q_matmul(int nlhs, mxArray** plhs, int nrhs, const mxArr
     plhs[1] = mxCreateDoubleScalar((double)o8);
 }
 
+static void m_rlx_graph_dyn_quant_matmul(int nlhs, mxArray** plhs, int nrhs, const mxArray** prhs) {
+    rlx_mx_arity("rlx_graph_dyn_quant_matmul", nlhs, 2, nrhs, 5);
+    uint32_t o5 = 0;
+    int32_t rc = rlx_graph_dyn_quant_matmul((RlxGraph*)rlx_mx_ptr(prhs[0]), (uint32_t)rlx_mx_u64(prhs[1]), (uint32_t)rlx_mx_u64(prhs[2]), (uint32_t)rlx_mx_u64(prhs[3]), (uint32_t)rlx_mx_u64(prhs[4]), &o5);
+    plhs[0] = mxCreateDoubleScalar(rc);
+    if (rc != RLX_OK) { rlx_mx_empty(plhs, 2); return; }
+    plhs[1] = mxCreateDoubleScalar((double)o5);
+}
+
 static void m_rlx_graph_synth_matmul(int nlhs, mxArray** plhs, int nrhs, const mxArray** prhs) {
     rlx_mx_arity("rlx_graph_synth_matmul", nlhs, 2, nrhs, 6);
     uint32_t o6 = 0;
@@ -4282,6 +4309,7 @@ const RlxMexFn RLX_MEX_FNS[] = {
     {"rlx_graph_det", m_rlx_graph_det},
     {"rlx_graph_differential_entropy", m_rlx_graph_differential_entropy},
     {"rlx_graph_div", m_rlx_graph_div},
+    {"rlx_graph_dyn_quant_matmul", m_rlx_graph_dyn_quant_matmul},
     {"rlx_graph_eigh", m_rlx_graph_eigh},
     {"rlx_graph_eigh_batch", m_rlx_graph_eigh_batch},
     {"rlx_graph_envelope", m_rlx_graph_envelope},
@@ -4364,6 +4392,8 @@ const RlxMexFn RLX_MEX_FNS[] = {
     {"rlx_graph_param_names", m_rlx_graph_param_names},
     {"rlx_graph_partitioned_conv1d", m_rlx_graph_partitioned_conv1d},
     {"rlx_graph_pool2d", m_rlx_graph_pool2d},
+    {"rlx_graph_prelu", m_rlx_graph_prelu},
+    {"rlx_graph_prelu_scalar", m_rlx_graph_prelu_scalar},
     {"rlx_graph_psd", m_rlx_graph_psd},
     {"rlx_graph_psd_real", m_rlx_graph_psd_real},
     {"rlx_graph_q_conv2d", m_rlx_graph_q_conv2d},

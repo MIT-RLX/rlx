@@ -814,6 +814,25 @@ public static partial class RLX
             return o0;
         }
 
+        /// <summary>
+        /// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+        /// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+        /// </summary>
+        public unsafe uint Prelu(uint x, uint slope) {
+            uint o0 = default;
+            Support.Check(Native.rlx_graph_prelu(H, x, slope, (IntPtr)(&o0)));
+            return o0;
+        }
+
+        /// <summary>
+        /// [`prelu`] with one constant slope.
+        /// </summary>
+        public unsafe uint PreluScalar(uint x, float slope) {
+            uint o0 = default;
+            Support.Check(Native.rlx_graph_prelu_scalar(H, x, slope, (IntPtr)(&o0)));
+            return o0;
+        }
+
         public unsafe uint Exp(uint x) {
             uint o0 = default;
             Support.Check(Native.rlx_graph_exp(H, x, (IntPtr)(&o0)));
@@ -1782,6 +1801,16 @@ public static partial class RLX
         public unsafe uint QMatmul(uint x, uint w, uint bias, int xZp, int wZp, int outZp, float mult) {
             uint o0 = default;
             Support.Check(Native.rlx_graph_q_matmul(H, x, w, bias, xZp, wZp, outZp, mult, (IntPtr)(&o0)));
+            return o0;
+        }
+
+        /// <summary>
+        /// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+        /// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+        /// </summary>
+        public unsafe uint DynQuantMatmul(uint x, uint w, uint wScale, uint? bias = null) {
+            uint o0 = default;
+            Support.Check(Native.rlx_graph_dyn_quant_matmul(H, x, w, wScale, (bias ?? None), (IntPtr)(&o0)));
             return o0;
         }
 
@@ -4189,6 +4218,8 @@ public static partial class RLX
         [DllImport(Lib, EntryPoint = "rlx_graph_gelu_approx")] internal static extern int rlx_graph_gelu_approx(IntPtr a0, uint a1, IntPtr a2);
         [DllImport(Lib, EntryPoint = "rlx_graph_silu")] internal static extern int rlx_graph_silu(IntPtr a0, uint a1, IntPtr a2);
         [DllImport(Lib, EntryPoint = "rlx_graph_relu")] internal static extern int rlx_graph_relu(IntPtr a0, uint a1, IntPtr a2);
+        [DllImport(Lib, EntryPoint = "rlx_graph_prelu")] internal static extern int rlx_graph_prelu(IntPtr a0, uint a1, uint a2, IntPtr a3);
+        [DllImport(Lib, EntryPoint = "rlx_graph_prelu_scalar")] internal static extern int rlx_graph_prelu_scalar(IntPtr a0, uint a1, float a2, IntPtr a3);
         [DllImport(Lib, EntryPoint = "rlx_graph_exp")] internal static extern int rlx_graph_exp(IntPtr a0, uint a1, IntPtr a2);
         [DllImport(Lib, EntryPoint = "rlx_graph_sqrt")] internal static extern int rlx_graph_sqrt(IntPtr a0, uint a1, IntPtr a2);
         [DllImport(Lib, EntryPoint = "rlx_graph_neg")] internal static extern int rlx_graph_neg(IntPtr a0, uint a1, IntPtr a2);
@@ -4290,6 +4321,7 @@ public static partial class RLX
         [DllImport(Lib, EntryPoint = "rlx_graph_dequant_grouped_matmul_packed")] internal static extern int rlx_graph_dequant_grouped_matmul_packed(IntPtr a0, uint a1, uint a2, uint a3, IntPtr a4, nuint a5, IntPtr a6);
         [DllImport(Lib, EntryPoint = "rlx_graph_dequant_matmul_nvfp4")] internal static extern int rlx_graph_dequant_matmul_nvfp4(IntPtr a0, uint a1, uint a2, uint a3, uint a4, nuint a5, IntPtr a6);
         [DllImport(Lib, EntryPoint = "rlx_graph_q_matmul")] internal static extern int rlx_graph_q_matmul(IntPtr a0, uint a1, uint a2, uint a3, int a4, int a5, int a6, float a7, IntPtr a8);
+        [DllImport(Lib, EntryPoint = "rlx_graph_dyn_quant_matmul")] internal static extern int rlx_graph_dyn_quant_matmul(IntPtr a0, uint a1, uint a2, uint a3, uint a4, IntPtr a5);
         [DllImport(Lib, EntryPoint = "rlx_graph_synth_matmul")] internal static extern int rlx_graph_synth_matmul(IntPtr a0, uint a1, uint a2, uint a3, uint a4, uint a5, IntPtr a6);
         [DllImport(Lib, EntryPoint = "rlx_graph_spline_activation")] internal static extern int rlx_graph_spline_activation(IntPtr a0, uint a1, uint a2, uint a3, float a4, float a5, IntPtr a6);
         [DllImport(Lib, EntryPoint = "rlx_graph_vector_quantize")] internal static extern int rlx_graph_vector_quantize(IntPtr a0, uint a1, uint a2, IntPtr a3, IntPtr a4, IntPtr a5);

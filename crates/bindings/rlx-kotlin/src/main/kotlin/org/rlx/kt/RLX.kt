@@ -224,6 +224,8 @@ internal object Native {
     @JvmStatic external fun rlx_graph_gelu_approx(a0: Long, a1: Int, a2: IntArray?): Int
     @JvmStatic external fun rlx_graph_silu(a0: Long, a1: Int, a2: IntArray?): Int
     @JvmStatic external fun rlx_graph_relu(a0: Long, a1: Int, a2: IntArray?): Int
+    @JvmStatic external fun rlx_graph_prelu(a0: Long, a1: Int, a2: Int, a3: IntArray?): Int
+    @JvmStatic external fun rlx_graph_prelu_scalar(a0: Long, a1: Int, a2: Float, a3: IntArray?): Int
     @JvmStatic external fun rlx_graph_exp(a0: Long, a1: Int, a2: IntArray?): Int
     @JvmStatic external fun rlx_graph_sqrt(a0: Long, a1: Int, a2: IntArray?): Int
     @JvmStatic external fun rlx_graph_neg(a0: Long, a1: Int, a2: IntArray?): Int
@@ -325,6 +327,7 @@ internal object Native {
     @JvmStatic external fun rlx_graph_dequant_grouped_matmul_packed(a0: Long, a1: Int, a2: Int, a3: Int, a4: String?, a5: Long, a6: IntArray?): Int
     @JvmStatic external fun rlx_graph_dequant_matmul_nvfp4(a0: Long, a1: Int, a2: Int, a3: Int, a4: Int, a5: Long, a6: IntArray?): Int
     @JvmStatic external fun rlx_graph_q_matmul(a0: Long, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Float, a8: IntArray?): Int
+    @JvmStatic external fun rlx_graph_dyn_quant_matmul(a0: Long, a1: Int, a2: Int, a3: Int, a4: Int, a5: IntArray?): Int
     @JvmStatic external fun rlx_graph_synth_matmul(a0: Long, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: IntArray?): Int
     @JvmStatic external fun rlx_graph_spline_activation(a0: Long, a1: Int, a2: Int, a3: Int, a4: Float, a5: Float, a6: IntArray?): Int
     @JvmStatic external fun rlx_graph_vector_quantize(a0: Long, a1: Int, a2: Int, a3: String?, a4: IntArray?, a5: IntArray?): Int
@@ -728,6 +731,25 @@ class Graph internal constructor(h: Long) : Handle(h, Native::rlx_graph_free) {
     fun relu(x: Int): Int {
         val o0 = IntArray(1)
         S.check(Native.rlx_graph_relu(h, x, o0))
+        return o0[0]
+    }
+
+    /**
+     * PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+     * per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+     */
+    fun prelu(x: Int, slope: Int): Int {
+        val o0 = IntArray(1)
+        S.check(Native.rlx_graph_prelu(h, x, slope, o0))
+        return o0[0]
+    }
+
+    /**
+     * [`prelu`] with one constant slope.
+     */
+    fun preluScalar(x: Int, slope: Float): Int {
+        val o0 = IntArray(1)
+        S.check(Native.rlx_graph_prelu_scalar(h, x, slope, o0))
         return o0[0]
     }
 
@@ -1495,6 +1517,16 @@ class Graph internal constructor(h: Long) : Handle(h, Native::rlx_graph_free) {
     fun qMatmul(x: Int, w: Int, bias: Int, xZp: Int, wZp: Int, outZp: Int, mult: Float): Int {
         val o0 = IntArray(1)
         S.check(Native.rlx_graph_q_matmul(h, x, w, bias, xZp, wZp, outZp, mult, o0))
+        return o0[0]
+    }
+
+    /**
+     * Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+     * levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+     */
+    fun dynQuantMatmul(x: Int, w: Int, wScale: Int, bias: Int? = null): Int {
+        val o0 = IntArray(1)
+        S.check(Native.rlx_graph_dyn_quant_matmul(h, x, w, wScale, (bias ?: NONE), o0))
         return o0[0]
     }
 

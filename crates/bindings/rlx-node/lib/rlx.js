@@ -331,6 +331,25 @@ class Graph extends S.Handle {
     return o0[0];
   }
 
+  /**
+   * PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+   * per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+   */
+  prelu(x, slope) {
+    const o0 = [0];
+    S.check(S.fn("rlx_graph_prelu", "int32_t rlx_graph_prelu(void*, uint32_t, uint32_t, _Out_ uint32_t*)")(this.handle, x, slope, o0));
+    return o0[0];
+  }
+
+  /**
+   * [`prelu`] with one constant slope.
+   */
+  preluScalar(x, slope) {
+    const o0 = [0];
+    S.check(S.fn("rlx_graph_prelu_scalar", "int32_t rlx_graph_prelu_scalar(void*, uint32_t, float, _Out_ uint32_t*)")(this.handle, x, slope, o0));
+    return o0[0];
+  }
+
   exp(x) {
     const o0 = [0];
     S.check(S.fn("rlx_graph_exp", "int32_t rlx_graph_exp(void*, uint32_t, _Out_ uint32_t*)")(this.handle, x, o0));
@@ -1089,6 +1108,16 @@ class Graph extends S.Handle {
   qMatmul(x, w, bias, xZp, wZp, outZp, mult) {
     const o0 = [0];
     S.check(S.fn("rlx_graph_q_matmul", "int32_t rlx_graph_q_matmul(void*, uint32_t, uint32_t, uint32_t, int32_t, int32_t, int32_t, float, _Out_ uint32_t*)")(this.handle, x, w, bias, xZp, wZp, outZp, mult, o0));
+    return o0[0];
+  }
+
+  /**
+   * Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+   * levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+   */
+  dynQuantMatmul(x, w, wScale, opts = {}) {
+    const o0 = [0];
+    S.check(S.fn("rlx_graph_dyn_quant_matmul", "int32_t rlx_graph_dyn_quant_matmul(void*, uint32_t, uint32_t, uint32_t, uint32_t, _Out_ uint32_t*)")(this.handle, x, w, wScale, (opts.bias ?? null) ?? S.NONE, o0));
     return o0[0];
   }
 

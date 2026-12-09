@@ -32,9 +32,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 cd "$ROOT"
 
 echo "mpsgraph-soak: building ${TEST}…"
-cargo test --release -p rlx-metal --test "$TEST" --no-run -q 2>/dev/null
-
-bin="$(ls -t target/release/deps 2>/dev/null | grep -E "^${TEST}-[0-9a-f]+$" | head -1 || true)"
+# Ask cargo where the binary went: cargo 1.100 moved test binaries out of
+# target/<profile>/deps/, where this used to look.
+bin="$(cargo test --release -p rlx-metal --test "$TEST" --no-run --message-format=json 2>/dev/null \
+    | python3 -c '
+import json, sys
+path = ""
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("executable"):
+        path = m["executable"]
+print(path)')"
 if [[ -z "$bin" ]]; then
     echo "mpsgraph-soak: no built binary for ${TEST}"
     exit 1
@@ -44,7 +55,7 @@ echo "mpsgraph-soak: ${N} runs of ${bin}"
 crashes=0
 failures=0
 for ((i = 1; i <= N; i++)); do
-    if ! out="$("target/release/deps/${bin}" 2>&1)"; then
+    if ! out="$("${bin}" 2>&1)"; then
         code=$?
         # >128 means killed by a signal: SIGSEGV/SIGABRT is the crash we care
         # about. A plain non-zero exit is an ordinary test failure, which is a

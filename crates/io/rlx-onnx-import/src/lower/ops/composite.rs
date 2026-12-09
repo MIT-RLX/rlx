@@ -6,10 +6,22 @@ use super::*;
 use rlx_ir::op::{CmpOp, ReduceOp};
 
 /// ONNX `Selu(x) = gamma * (x > 0 ? x : alpha * (exp(x) - 1))`.
-pub(super) fn lower_selu(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node: &BundleNode) -> Result<bool> {
+pub(super) fn lower_selu(
+    m: &mut HirMut<'_>,
+    ctx: &mut LowerCtx<'_>,
+    node: &BundleNode,
+) -> Result<bool> {
     let x = ctx.tensor(&node.inputs[0])?;
-    let alpha = node.attrs.get("alpha").and_then(|v| v.as_f64()).unwrap_or(1.673_263_192_176_818_8) as f32;
-    let gamma = node.attrs.get("gamma").and_then(|v| v.as_f64()).unwrap_or(1.050_701_022_148_132_3) as f32;
+    let alpha = node
+        .attrs
+        .get("alpha")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.673_263_192_176_818_8) as f32;
+    let gamma = node
+        .attrs
+        .get("gamma")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.050_701_022_148_132_3) as f32;
     let s = unary_out_shape(ctx, node, m, x);
     let name = &node.name;
     let pos = m.add_node(Op::Activation(Activation::Relu), vec![x], s.clone());
@@ -30,7 +42,11 @@ pub(super) fn lower_selu(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node: &Bund
 }
 
 /// ONNX variadic `Sum(x0, x1, ...)` with NumPy broadcasting.
-pub(super) fn lower_sum(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node: &BundleNode) -> Result<bool> {
+pub(super) fn lower_sum(
+    m: &mut HirMut<'_>,
+    ctx: &mut LowerCtx<'_>,
+    node: &BundleNode,
+) -> Result<bool> {
     let mut acc = ctx.tensor(&node.inputs[0])?;
     for input in &node.inputs[1..] {
         if input.is_empty() {
@@ -48,13 +64,32 @@ pub(super) fn lower_sum(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node: &Bundl
 /// ONNX `LogSoftmax(x, axis)` (opset >= 13 semantics) as
 /// `x - max - log(sum(exp(x - max)))`, which stays finite where
 /// `log(softmax(x))` would underflow to `-inf`.
-pub(super) fn lower_log_softmax(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node: &BundleNode) -> Result<bool> {
+pub(super) fn lower_log_softmax(
+    m: &mut HirMut<'_>,
+    ctx: &mut LowerCtx<'_>,
+    node: &BundleNode,
+) -> Result<bool> {
     let x = ctx.tensor(&node.inputs[0])?;
     let xs = m.shape(x).clone();
     let rank = xs.rank().max(1);
-    let axis = normalize_axis(node.attrs.get("axis").and_then(|v| v.as_i64()).unwrap_or(-1), rank);
-    let red_s = rlx_ir::shape::reduce_shape(&xs, &[axis], true).map_err(|e| anyhow!("LogSoftmax {}: {e}", node.name))?;
-    let mx = m.add_node(Op::Reduce { op: ReduceOp::Max, axes: vec![axis], keep_dim: true }, vec![x], red_s);
+    let axis = normalize_axis(
+        node.attrs
+            .get("axis")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1),
+        rank,
+    );
+    let red_s = rlx_ir::shape::reduce_shape(&xs, &[axis], true)
+        .map_err(|e| anyhow!("LogSoftmax {}: {e}", node.name))?;
+    let mx = m.add_node(
+        Op::Reduce {
+            op: ReduceOp::Max,
+            axes: vec![axis],
+            keep_dim: true,
+        },
+        vec![x],
+        red_s,
+    );
     let shifted = binary_infer(m, BinaryOp::Sub, x, mx, &node.name);
     let ss = m.shape(shifted).clone();
     let ex = m.add_node(Op::Activation(Activation::Exp), vec![shifted], ss);
@@ -76,41 +111,79 @@ pub(super) fn lower_log_softmax(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node
 /// clamped (border padding). Validity masks are computed arithmetically,
 /// `1 - min(|x - clamp(x)|, 1)` on integer coordinates, because the CPU
 /// `Compare` kernel does not broadcast.
-pub(super) fn lower_grid_sample(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node: &BundleNode) -> Result<bool> {
+pub(super) fn lower_grid_sample(
+    m: &mut HirMut<'_>,
+    ctx: &mut LowerCtx<'_>,
+    node: &BundleNode,
+) -> Result<bool> {
     let x = ctx.tensor(&node.inputs[0])?;
     let grid = ctx.tensor(&node.inputs[1])?;
-    let mode = node.attrs.get("mode").and_then(|v| v.as_str()).unwrap_or("bilinear");
+    let mode = node
+        .attrs
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bilinear");
     if mode != "bilinear" && mode != "linear" {
-        bail!("GridSample {}: mode `{mode}` is not supported (bilinear only)", node.name);
+        bail!(
+            "GridSample {}: mode `{mode}` is not supported (bilinear only)",
+            node.name
+        );
     }
-    let padding = node.attrs.get("padding_mode").and_then(|v| v.as_str()).unwrap_or("zeros").to_string();
+    let padding = node
+        .attrs
+        .get("padding_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("zeros")
+        .to_string();
     if padding != "zeros" && padding != "border" {
-        bail!("GridSample {}: padding_mode `{padding}` is not supported", node.name);
+        bail!(
+            "GridSample {}: padding_mode `{padding}` is not supported",
+            node.name
+        );
     }
-    let align = node.attrs.get("align_corners").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+    let align = node
+        .attrs
+        .get("align_corners")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        != 0;
     let xs = m.shape(x).clone();
     let gs = m.shape(grid).clone();
     if xs.rank() != 4 || gs.rank() != 4 {
         bail!("GridSample {}: only 4-D inputs are supported", node.name);
     }
     let stat = |d: Dim, what: &str| -> Result<usize> {
-        if d.is_static() { Ok(d.unwrap_static()) } else { bail!("GridSample {}: {what} must be static", node.name) }
+        if d.is_static() {
+            Ok(d.unwrap_static())
+        } else {
+            bail!("GridSample {}: {what} must be static", node.name)
+        }
     };
     let n = stat(xs.dim(0), "batch")?;
     if n != 1 {
-        bail!("GridSample {}: batch size {n} is not supported (only 1)", node.name);
+        bail!(
+            "GridSample {}: batch size {n} is not supported (only 1)",
+            node.name
+        );
     }
     let c = stat(xs.dim(1), "channels")?;
     let h = stat(xs.dim(2), "height")?;
     let w = stat(xs.dim(3), "width")?;
     let (ho, wo) = (gs.dim(1), gs.dim(2));
     let name = node.name.clone();
-    let p = |ctx: &mut LowerCtx<'_>, m: &mut HirMut<'_>, tag: &str, v: f32| ctx.f32_scalar_param(m, &format!("__gridsample_{tag}__/{name}"), v);
+    let p = |ctx: &mut LowerCtx<'_>, m: &mut HirMut<'_>, tag: &str, v: f32| {
+        ctx.f32_scalar_param(m, &format!("__gridsample_{tag}__/{name}"), v)
+    };
 
     // Pixel coordinates of the samples, each [1, Ho, Wo, 1].
     let gx = m.narrow_(grid, 3, 0, 1);
     let gy = m.narrow_(grid, 3, 1, 1);
-    let to_pixel = |m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, g: HirNodeId, size: usize, tag: &str| -> HirNodeId {
+    let to_pixel = |m: &mut HirMut<'_>,
+                    ctx: &mut LowerCtx<'_>,
+                    g: HirNodeId,
+                    size: usize,
+                    tag: &str|
+     -> HirNodeId {
         let one = p(ctx, m, "one", 1.0);
         let gp1 = binary_infer(m, BinaryOp::Add, g, one, &name);
         if align {
@@ -130,7 +203,11 @@ pub(super) fn lower_grid_sample(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node
     let floor = |m: &mut HirMut<'_>, v: HirNodeId| -> HirNodeId {
         let s = m.shape(v).clone();
         let r = m.add_node(Op::Activation(Activation::Round), vec![v], s.clone());
-        let gt = m.add_node(Op::Compare(CmpOp::Gt), vec![r, v], s.clone().with_dtype(DType::Bool));
+        let gt = m.add_node(
+            Op::Compare(CmpOp::Gt),
+            vec![r, v],
+            s.clone().with_dtype(DType::Bool),
+        );
         let gtf = m.add_node(Op::Cast { to: DType::F32 }, vec![gt], s.clone());
         m.add_node(Op::Binary(BinaryOp::Sub), vec![r, gtf], s)
     };
@@ -167,7 +244,12 @@ pub(super) fn lower_grid_sample(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node
     };
 
     let mut acc: Option<HirNodeId> = None;
-    for (xi, yi, wxi, wyi) in [(x0, y0, wx0, wy0), (x1, y0, wx1, wy0), (x0, y1, wx0, wy1), (x1, y1, wx1, wy1)] {
+    for (xi, yi, wxi, wyi) in [
+        (x0, y0, wx0, wy0),
+        (x1, y0, wx1, wy0),
+        (x0, y1, wx0, wy1),
+        (x1, y1, wx1, wy1),
+    ] {
         let xc = clamp(m, xi, wmax);
         let yc = clamp(m, yi, hmax);
         let mut weight = binary_infer(m, BinaryOp::Mul, wxi, wyi, &name);
@@ -197,7 +279,10 @@ pub(super) fn lower_grid_sample(m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, node
     let out_dims: Vec<i64> = match (ho.is_static(), wo.is_static()) {
         (true, _) => vec![1, c as i64, ho.unwrap_static() as i64, -1],
         (false, true) => vec![1, c as i64, -1, wo.unwrap_static() as i64],
-        (false, false) => bail!("GridSample {}: grid height and width are both dynamic", node.name),
+        (false, false) => bail!(
+            "GridSample {}: grid height and width are both dynamic",
+            node.name
+        ),
     };
     let id = m.reshape_(ck, out_dims);
     ctx.env.insert(node.outputs[0].clone(), id);

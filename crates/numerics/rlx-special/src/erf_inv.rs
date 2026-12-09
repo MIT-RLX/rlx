@@ -6,7 +6,7 @@
 //!
 //! Unlike the rest of the crate these are not Boost's `erf_inv` bit for bit:
 //! an initial estimate (Giles, "Approximating the erfinv function", 2010) is
-//! polished by Halley steps on [`erf`](crate::erf) / [`erfc`](crate::erfc),
+//! polished by Halley steps on [`erf`](fn@crate::erf) / [`erfc`],
 //! which lands within a couple of ulp of SciPy.
 
 use crate::erf::{erf, erfc};

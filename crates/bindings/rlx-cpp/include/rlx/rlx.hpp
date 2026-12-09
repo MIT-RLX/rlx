@@ -746,6 +746,11 @@ struct ScaledDequantizeOpts {
     std::string layout = "per_tensor";
 };
 
+/// The optional parameters of `dyn_quant_matmul`, at their defaults.
+struct DynQuantMatmulOpts {
+    std::optional<Node> bias;
+};
+
 /// The optional parameters of `spline_activation`, at their defaults.
 struct SplineActivationOpts {
     float grid_min = -1.0;
@@ -1091,6 +1096,13 @@ public:
 
     uint32_t relu(Node x);
 
+    /// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+    /// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+    uint32_t prelu(Node x, Node slope);
+
+    /// [`prelu`] with one constant slope.
+    uint32_t prelu_scalar(Node x, float slope);
+
     uint32_t exp(Node x);
 
     uint32_t sqrt(Node x);
@@ -1345,6 +1357,10 @@ public:
 
     /// INT8-arithmetic matmul: i8 in, i32 bias, i8 out; `mult = x_scale·w_scale/out_scale`.
     uint32_t q_matmul(Node x, Node w, Node bias, int32_t x_zp, int32_t w_zp, int32_t out_zp, float mult);
+
+    /// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+    /// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+    uint32_t dyn_quant_matmul(Node x, Node w, Node w_scale, const DynQuantMatmulOpts& opts = {});
 
     /// Matmul whose weight is synthesized from a learned VQ codebook in-loop.
     uint32_t synth_matmul(Node x, Node indices, Node codebook, uint32_t entry_dim, uint32_t num_entries);
@@ -2296,6 +2312,18 @@ inline uint32_t Graph::relu(Node x) {
     return o0;
 }
 
+inline uint32_t Graph::prelu(Node x, Node slope) {
+    uint32_t o0{};
+    detail::check(::rlx_graph_prelu(h_, x, slope, &o0));
+    return o0;
+}
+
+inline uint32_t Graph::prelu_scalar(Node x, float slope) {
+    uint32_t o0{};
+    detail::check(::rlx_graph_prelu_scalar(h_, x, slope, &o0));
+    return o0;
+}
+
 inline uint32_t Graph::exp(Node x) {
     uint32_t o0{};
     detail::check(::rlx_graph_exp(h_, x, &o0));
@@ -2902,6 +2930,12 @@ inline uint32_t Graph::dequant_matmul_nvfp4(Node x, Node w_q, Node block_scales,
 inline uint32_t Graph::q_matmul(Node x, Node w, Node bias, int32_t x_zp, int32_t w_zp, int32_t out_zp, float mult) {
     uint32_t o0{};
     detail::check(::rlx_graph_q_matmul(h_, x, w, bias, x_zp, w_zp, out_zp, mult, &o0));
+    return o0;
+}
+
+inline uint32_t Graph::dyn_quant_matmul(Node x, Node w, Node w_scale, const DynQuantMatmulOpts& opts) {
+    uint32_t o0{};
+    detail::check(::rlx_graph_dyn_quant_matmul(h_, x, w, w_scale, opts.bias.value_or(NONE), &o0));
     return o0;
 }
 

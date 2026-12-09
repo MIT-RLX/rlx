@@ -18,8 +18,9 @@
 //! made those wrong instead.
 //!
 //! Graphs serialized before opset 2 are migrated on load with
-//! [`migrate_legacy_conv1d`]: every conv the old guess would have
-//! reinterpreted is rewritten to the plain conv that computes the same —
+//! [`migrate_legacy_conv1d`](crate::conv_layout::migrate_legacy_conv1d): every
+//! conv the old guess would have reinterpreted is rewritten to the plain conv
+//! that computes the same —
 //! kernel `[1, k]`, stride `[1, s]`, padding `[0, p]`, dilation `[1, d]`, the
 //! weight relabelled `[C_out, C_in/g, 1, k]` (the same bytes). Such files thus
 //! compute what rlx-cpu computed for them before, now on every backend.

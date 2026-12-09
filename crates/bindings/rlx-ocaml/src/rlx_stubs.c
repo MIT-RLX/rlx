@@ -2620,6 +2620,26 @@ value caml_rlx_graph_relu(value v0, value v1) {
     CAMLreturn(Val_long((intnat)o2));
 }
 
+value caml_rlx_graph_prelu(value v0, value v1, value v2) {
+    CAMLparam3(v0, v1, v2);
+    uint32_t o3 = 0;
+    caml_release_runtime_system();
+    int32_t rc = rlx_graph_prelu((RlxGraph*)rlx_ml_ptr(v0), (uint32_t)Long_val(v1), (uint32_t)Long_val(v2), &o3);
+    caml_acquire_runtime_system();
+    rlx_ml_check(rc);
+    CAMLreturn(Val_long((intnat)o3));
+}
+
+value caml_rlx_graph_prelu_scalar(value v0, value v1, value v2) {
+    CAMLparam3(v0, v1, v2);
+    uint32_t o3 = 0;
+    caml_release_runtime_system();
+    int32_t rc = rlx_graph_prelu_scalar((RlxGraph*)rlx_ml_ptr(v0), (uint32_t)Long_val(v1), (float)Double_val(v2), &o3);
+    caml_acquire_runtime_system();
+    rlx_ml_check(rc);
+    CAMLreturn(Val_long((intnat)o3));
+}
+
 value caml_rlx_graph_exp(value v0, value v1) {
     CAMLparam2(v0, v1);
     uint32_t o2 = 0;
@@ -3988,6 +4008,16 @@ value caml_rlx_graph_q_matmul(value v0, value v1, value v2, value v3, value v4, 
 value caml_rlx_graph_q_matmul_byte(value* argv, int argn) {
     (void)argn;
     return caml_rlx_graph_q_matmul(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+}
+
+value caml_rlx_graph_dyn_quant_matmul(value v0, value v1, value v2, value v3, value v4) {
+    CAMLparam5(v0, v1, v2, v3, v4);
+    uint32_t o5 = 0;
+    caml_release_runtime_system();
+    int32_t rc = rlx_graph_dyn_quant_matmul((RlxGraph*)rlx_ml_ptr(v0), (uint32_t)Long_val(v1), (uint32_t)Long_val(v2), (uint32_t)Long_val(v3), (uint32_t)Long_val(v4), &o5);
+    caml_acquire_runtime_system();
+    rlx_ml_check(rc);
+    CAMLreturn(Val_long((intnat)o5));
 }
 
 value caml_rlx_graph_synth_matmul(value v0, value v1, value v2, value v3, value v4, value v5) {

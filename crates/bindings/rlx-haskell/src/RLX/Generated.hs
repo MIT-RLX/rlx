@@ -442,6 +442,8 @@ module RLX.Generated
   , geluApprox
   , silu
   , relu
+  , prelu
+  , preluScalar
   , exp
   , sqrt
   , neg
@@ -705,6 +707,10 @@ module RLX.Generated
   , dequantGroupedMatmulPacked
   , dequantMatmulNvfp4
   , qMatmul
+  , DynQuantMatmulOpts (..)
+  , defDynQuantMatmul
+  , dynQuantMatmul
+  , dynQuantMatmulWith
   , synthMatmul
   , SplineActivationOpts (..)
   , defSplineActivation
@@ -1111,6 +1117,8 @@ foreign import ccall safe "rlx_graph_gelu" c_rlx_graph_gelu :: Ptr () -> Word32 
 foreign import ccall safe "rlx_graph_gelu_approx" c_rlx_graph_gelu_approx :: Ptr () -> Word32 -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_silu" c_rlx_graph_silu :: Ptr () -> Word32 -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_relu" c_rlx_graph_relu :: Ptr () -> Word32 -> Ptr () -> IO Int32
+foreign import ccall safe "rlx_graph_prelu" c_rlx_graph_prelu :: Ptr () -> Word32 -> Word32 -> Ptr () -> IO Int32
+foreign import ccall safe "rlx_graph_prelu_scalar" c_rlx_graph_prelu_scalar :: Ptr () -> Word32 -> CFloat -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_exp" c_rlx_graph_exp :: Ptr () -> Word32 -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_sqrt" c_rlx_graph_sqrt :: Ptr () -> Word32 -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_neg" c_rlx_graph_neg :: Ptr () -> Word32 -> Ptr () -> IO Int32
@@ -1212,6 +1220,7 @@ foreign import ccall safe "rlx_graph_dequant_matmul_packed" c_rlx_graph_dequant_
 foreign import ccall safe "rlx_graph_dequant_grouped_matmul_packed" c_rlx_graph_dequant_grouped_matmul_packed :: Ptr () -> Word32 -> Word32 -> Word32 -> Ptr () -> CSize -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_dequant_matmul_nvfp4" c_rlx_graph_dequant_matmul_nvfp4 :: Ptr () -> Word32 -> Word32 -> Word32 -> Word32 -> CSize -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_q_matmul" c_rlx_graph_q_matmul :: Ptr () -> Word32 -> Word32 -> Word32 -> Int32 -> Int32 -> Int32 -> CFloat -> Ptr () -> IO Int32
+foreign import ccall safe "rlx_graph_dyn_quant_matmul" c_rlx_graph_dyn_quant_matmul :: Ptr () -> Word32 -> Word32 -> Word32 -> Word32 -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_synth_matmul" c_rlx_graph_synth_matmul :: Ptr () -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_spline_activation" c_rlx_graph_spline_activation :: Ptr () -> Word32 -> Word32 -> Word32 -> CFloat -> CFloat -> Ptr () -> IO Int32
 foreign import ccall safe "rlx_graph_vector_quantize" c_rlx_graph_vector_quantize :: Ptr () -> Word32 -> Word32 -> Ptr () -> Ptr () -> Ptr () -> IO Int32
@@ -4337,6 +4346,25 @@ relu self' x =
     checkRc P.=<< c_rlx_graph_relu a0 x o0
     peekU32 o0
 
+-- | PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+-- per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+prelu :: Graph -> Node -> Node -> IO Node
+prelu self' x slope =
+  withH self' $ \a0 ->
+  allocaOut $ \o0 ->
+  do
+    checkRc P.=<< c_rlx_graph_prelu a0 x slope o0
+    peekU32 o0
+
+-- | [`prelu`] with one constant slope.
+preluScalar :: Graph -> Node -> Float -> IO Node
+preluScalar self' x slope =
+  withH self' $ \a0 ->
+  allocaOut $ \o0 ->
+  do
+    checkRc P.=<< c_rlx_graph_prelu_scalar a0 x (P.realToFrac slope) o0
+    peekU32 o0
+
 exp :: Graph -> Node -> IO Node
 exp self' x =
   withH self' $ \a0 ->
@@ -6150,6 +6178,30 @@ qMatmul self' x w bias xZp wZp outZp mult =
   allocaOut $ \o0 ->
   do
     checkRc P.=<< c_rlx_graph_q_matmul a0 x w bias (P.fromIntegral xZp) (P.fromIntegral wZp) (P.fromIntegral outZp) (P.realToFrac mult) o0
+    peekU32 o0
+
+-- | The optional parameters of 'dynQuantMatmul'; 'defDynQuantMatmul' holds the defaults.
+data DynQuantMatmulOpts = DynQuantMatmulOpts
+  { dynQuantMatmulBias :: Maybe Node
+  }
+
+defDynQuantMatmul :: DynQuantMatmulOpts
+defDynQuantMatmul = DynQuantMatmulOpts
+  { dynQuantMatmulBias = Nothing
+  }
+
+-- | Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+-- levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+dynQuantMatmul :: Graph -> Node -> Node -> Node -> IO Node
+dynQuantMatmul = dynQuantMatmulWith defDynQuantMatmul
+
+-- | 'dynQuantMatmul' with explicit optional parameters.
+dynQuantMatmulWith :: DynQuantMatmulOpts -> Graph -> Node -> Node -> Node -> IO Node
+dynQuantMatmulWith opts' self' x w wScale =
+  withH self' $ \a0 ->
+  allocaOut $ \o0 ->
+  do
+    checkRc P.=<< c_rlx_graph_dyn_quant_matmul a0 x w wScale (P.maybe none P.id (dynQuantMatmulBias opts')) o0
     peekU32 o0
 
 -- | Matmul whose weight is synthesized from a learned VQ codebook in-loop.

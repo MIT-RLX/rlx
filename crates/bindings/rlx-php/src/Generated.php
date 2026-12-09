@@ -734,6 +734,27 @@ final class Graph extends Handle
         return $o0->cdata;
     }
 
+    /**
+     * PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+     * per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+     */
+    public function prelu(int $x, int $slope): int
+    {
+        $o0 = S::ffi()->new('uint32_t');
+        S::check(S::ffi()->rlx_graph_prelu($this->h, $x, $slope, FFI::addr($o0)));
+        return $o0->cdata;
+    }
+
+    /**
+     * [`prelu`] with one constant slope.
+     */
+    public function preluScalar(int $x, float $slope): int
+    {
+        $o0 = S::ffi()->new('uint32_t');
+        S::check(S::ffi()->rlx_graph_prelu_scalar($this->h, $x, $slope, FFI::addr($o0)));
+        return $o0->cdata;
+    }
+
     public function exp(int $x): int
     {
         $o0 = S::ffi()->new('uint32_t');
@@ -1627,6 +1648,17 @@ final class Graph extends Handle
     {
         $o0 = S::ffi()->new('uint32_t');
         S::check(S::ffi()->rlx_graph_q_matmul($this->h, $x, $w, $bias, $xZp, $wZp, $outZp, $mult, FFI::addr($o0)));
+        return $o0->cdata;
+    }
+
+    /**
+     * Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+     * levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+     */
+    public function dynQuantMatmul(int $x, int $w, int $wScale, ?int $bias = null): int
+    {
+        $o0 = S::ffi()->new('uint32_t');
+        S::check(S::ffi()->rlx_graph_dyn_quant_matmul($this->h, $x, $w, $wScale, $bias ?? NONE, FFI::addr($o0)));
         return $o0->cdata;
     }
 

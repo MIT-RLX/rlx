@@ -11,10 +11,20 @@ use std::sync::OnceLock;
 
 /// `target/<profile>`, from this test binary's location (`…/<profile>/deps/<test>`).
 fn profile_dir() -> PathBuf {
+    // `target/<profile>/deps/<test>` before cargo 1.100's build-dir layout,
+    // `target/<profile>/build/<pkg>/<hash>/out/<test>` with it: the profile
+    // folder is the parent of the nearest `deps` or `build`.
     let exe = std::env::current_exe().expect("test binary path");
-    exe.parent()
-        .and_then(|deps| deps.parent())
-        .expect("target dir")
+    exe.ancestors()
+        .skip(1)
+        .find(|a| {
+            matches!(
+                a.file_name().and_then(|n| n.to_str()),
+                Some("deps" | "build")
+            )
+        })
+        .and_then(|a| a.parent())
+        .expect("target/<profile> above the test binary")
         .to_path_buf()
 }
 

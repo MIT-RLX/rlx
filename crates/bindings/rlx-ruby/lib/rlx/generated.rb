@@ -85,6 +85,8 @@ module RLX
     rlx_graph_gelu_approx: [[:VOIDP, :UINT32_T, :VOIDP], :INT32_T],
     rlx_graph_silu: [[:VOIDP, :UINT32_T, :VOIDP], :INT32_T],
     rlx_graph_relu: [[:VOIDP, :UINT32_T, :VOIDP], :INT32_T],
+    rlx_graph_prelu: [[:VOIDP, :UINT32_T, :UINT32_T, :VOIDP], :INT32_T],
+    rlx_graph_prelu_scalar: [[:VOIDP, :UINT32_T, :FLOAT, :VOIDP], :INT32_T],
     rlx_graph_exp: [[:VOIDP, :UINT32_T, :VOIDP], :INT32_T],
     rlx_graph_sqrt: [[:VOIDP, :UINT32_T, :VOIDP], :INT32_T],
     rlx_graph_neg: [[:VOIDP, :UINT32_T, :VOIDP], :INT32_T],
@@ -186,6 +188,7 @@ module RLX
     rlx_graph_dequant_grouped_matmul_packed: [[:VOIDP, :UINT32_T, :UINT32_T, :UINT32_T, :VOIDP, :SIZE_T, :VOIDP], :INT32_T],
     rlx_graph_dequant_matmul_nvfp4: [[:VOIDP, :UINT32_T, :UINT32_T, :UINT32_T, :UINT32_T, :SIZE_T, :VOIDP], :INT32_T],
     rlx_graph_q_matmul: [[:VOIDP, :UINT32_T, :UINT32_T, :UINT32_T, :INT32_T, :INT32_T, :INT32_T, :FLOAT, :VOIDP], :INT32_T],
+    rlx_graph_dyn_quant_matmul: [[:VOIDP, :UINT32_T, :UINT32_T, :UINT32_T, :UINT32_T, :VOIDP], :INT32_T],
     rlx_graph_synth_matmul: [[:VOIDP, :UINT32_T, :UINT32_T, :UINT32_T, :UINT32_T, :UINT32_T, :VOIDP], :INT32_T],
     rlx_graph_spline_activation: [[:VOIDP, :UINT32_T, :UINT32_T, :UINT32_T, :FLOAT, :FLOAT, :VOIDP], :INT32_T],
     rlx_graph_vector_quantize: [[:VOIDP, :UINT32_T, :UINT32_T, :VOIDP, :VOIDP, :VOIDP], :INT32_T],
@@ -980,6 +983,21 @@ module RLX
       o0[0, 4].unpack1("L")
     end
 
+    # PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+    # per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+    def prelu(x, slope)
+      o0 = RLX.out(4)
+      RLX.check_rc(RLX.call(:rlx_graph_prelu, @handle, x, slope, o0))
+      o0[0, 4].unpack1("L")
+    end
+
+    # [`prelu`] with one constant slope.
+    def prelu_scalar(x, slope)
+      o0 = RLX.out(4)
+      RLX.check_rc(RLX.call(:rlx_graph_prelu_scalar, @handle, x, slope.to_f, o0))
+      o0[0, 4].unpack1("L")
+    end
+
     def exp(x)
       o0 = RLX.out(4)
       RLX.check_rc(RLX.call(:rlx_graph_exp, @handle, x, o0))
@@ -1724,6 +1742,14 @@ module RLX
     def q_matmul(x, w, bias, x_zp, w_zp, out_zp, mult)
       o0 = RLX.out(4)
       RLX.check_rc(RLX.call(:rlx_graph_q_matmul, @handle, x, w, bias, x_zp, w_zp, out_zp, mult.to_f, o0))
+      o0[0, 4].unpack1("L")
+    end
+
+    # Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+    # levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+    def dyn_quant_matmul(x, w, w_scale, bias: nil)
+      o0 = RLX.out(4)
+      RLX.check_rc(RLX.call(:rlx_graph_dyn_quant_matmul, @handle, x, w, w_scale, (bias || NONE), o0))
       o0[0, 4].unpack1("L")
     end
 

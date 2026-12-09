@@ -419,8 +419,11 @@ test-pyrlx:
     [[ -x .venv/bin/python ]] || python3 -m venv .venv
     .venv/bin/python -m pytest --version >/dev/null 2>&1 \
         || .venv/bin/pip install -q maturin numpy pytest safetensors
-    .venv/bin/python -c 'import pyrlx' >/dev/null 2>&1 \
-        || .venv/bin/maturin develop --features cpu,gguf-convert
+    # Always rebuild: gating this on `import pyrlx` failing kept a stale
+    # extension forever, and the suite then failed on features the Rust side
+    # had since gained (composed `chain` / `groups` optimizers). Incremental,
+    # so it costs little when nothing changed.
+    .venv/bin/maturin develop --features cpu,gguf-convert
     .venv/bin/python -m pytest tests/ -q
 
 # PyTorch → RLX: convert a torch model file to an RLX bundle + generated crate.

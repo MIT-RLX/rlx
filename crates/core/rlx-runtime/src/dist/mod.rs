@@ -64,7 +64,7 @@ pub struct WeightRef {
     pub packed: bool,
 }
 
-/// [`resolve_device`] for callers outside `dist` (the package jobs).
+/// `resolve_device` for callers outside `dist` (the package jobs).
 pub fn resolve_device_pub(spec: &str) -> Device {
     resolve_device(spec)
 }

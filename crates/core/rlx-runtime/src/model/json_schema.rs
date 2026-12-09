@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A JSON Schema subset as a decoding constraint: like
-//! [`JsonPrefix`](super::json_prefix::JsonPrefix), fed a character at a time,
+//! [`JsonPrefix`], fed a character at a time,
 //! but keeping to the values the schema admits. Every prefix it accepts can
 //! still be completed to an admitted value, so constrained decoding never
 //! writes itself into a corner.

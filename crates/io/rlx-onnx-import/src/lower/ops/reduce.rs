@@ -312,7 +312,11 @@ pub(super) fn lower_topk(
         // resolved to rank 1 for a `[1, H*W]` score row) is unusable — fall back
         // to the input's own dims.
         let meta = output_shape(ctx, node, m, x);
-        let base = if meta.rank() == m.shape(x).rank() { meta } else { m.shape(x).clone() };
+        let base = if meta.rank() == m.shape(x).rank() {
+            meta
+        } else {
+            m.shape(x).clone()
+        };
         let mut dims: Vec<Dim> = (0..base.rank()).map(|d| base.dim(d)).collect();
         if axis < dims.len() {
             dims[axis] = Dim::Static(k);
@@ -329,7 +333,11 @@ pub(super) fn lower_topk(
         let xt = m.transpose_(x, perm.clone());
         let mut tdims: Vec<Dim> = (0..in_rank).map(|d| idx_shape.dim(perm[d])).collect();
         tdims[in_rank - 1] = Dim::Static(k);
-        let idx_t = m.add_node(Op::TopK { k }, vec![xt], Shape::from_dims(&tdims, DType::I64));
+        let idx_t = m.add_node(
+            Op::TopK { k },
+            vec![xt],
+            Shape::from_dims(&tdims, DType::I64),
+        );
         m.transpose_(idx_t, perm)
     } else {
         m.add_node(Op::TopK { k }, vec![x], idx_shape)

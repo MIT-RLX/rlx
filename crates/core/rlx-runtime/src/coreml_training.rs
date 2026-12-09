@@ -10,7 +10,7 @@
 //! cross-entropy or MSE) and a built-in optimizer (SGD / Adam). `rlx-coreml`
 //! emits **ML Program** (MIL) models — which `MLUpdateTask` cannot update — so
 //! on-device training takes the **gradient path**: the autodiff backward graph
-//! runs on [`Device::Ane`] to produce gradients, and a host-side optimizer step
+//! runs on `Device::Ane` to produce gradients, and a host-side optimizer step
 //! updates the weights. This matches the "best-effort `MLUpdateTask`, fall back
 //! to gradients" contract: [`CoremlTrainingSession::mlupdatetask_eligibility`]
 //! reports *why* the task path is unavailable and [`step`](CoremlTrainingSession::step)
@@ -220,7 +220,7 @@ pub struct StepReport {
 ///
 /// Build it from a forward graph whose single output is a scalar loss and the
 /// names of the [`Param`](rlx_ir::Op::Param)s to train; each [`step`](Self::step)
-/// runs forward+backward on the configured device (default [`Device::Ane`]) and
+/// runs forward+backward on the configured device (default `Device::Ane`) and
 /// applies the host optimizer to the held weights.
 pub struct CoremlTrainingSession {
     /// `grad_with_loss(forward, trainable)` — outputs `[loss, grad₀, grad₁, …]`.

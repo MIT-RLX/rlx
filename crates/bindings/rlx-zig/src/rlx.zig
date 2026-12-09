@@ -649,6 +649,21 @@ pub const Graph = struct {
         return out0;
     }
 
+    /// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+    /// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+    pub fn prelu(self: Graph, x: Node, slope: Node) Error!Node {
+        var out0: u32 = 0;
+        try support.check(c.rlx_graph_prelu(self.h, x, slope, &out0));
+        return out0;
+    }
+
+    /// [`prelu`] with one constant slope.
+    pub fn prelu_scalar(self: Graph, x: Node, slope: f32) Error!Node {
+        var out0: u32 = 0;
+        try support.check(c.rlx_graph_prelu_scalar(self.h, x, slope, &out0));
+        return out0;
+    }
+
     pub fn exp(self: Graph, x: Node) Error!Node {
         var out0: u32 = 0;
         try support.check(c.rlx_graph_exp(self.h, x, &out0));
@@ -1587,6 +1602,18 @@ pub const Graph = struct {
     pub fn q_matmul(self: Graph, x: Node, w: Node, bias: Node, x_zp: i32, w_zp: i32, out_zp: i32, mult: f32) Error!Node {
         var out0: u32 = 0;
         try support.check(c.rlx_graph_q_matmul(self.h, x, w, bias, x_zp, w_zp, out_zp, mult, &out0));
+        return out0;
+    }
+
+    /// The optional parameters of `dyn_quant_matmul`.
+    pub const DynQuantMatmulOpts = struct {
+        bias: ?Node = null,
+    };
+    /// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+    /// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+    pub fn dyn_quant_matmul(self: Graph, x: Node, w: Node, w_scale: Node, opts: DynQuantMatmulOpts) Error!Node {
+        var out0: u32 = 0;
+        try support.check(c.rlx_graph_dyn_quant_matmul(self.h, x, w, w_scale, opts.bias orelse NONE, &out0));
         return out0;
     }
 

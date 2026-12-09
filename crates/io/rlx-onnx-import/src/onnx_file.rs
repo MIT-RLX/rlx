@@ -154,7 +154,12 @@ fn tensor_to_f32(name: &str, t: &TensorProto) -> Result<Vec<f32>> {
             }
             let raw = t.raw_data();
             if raw.len() == n * 8 {
-                return Ok(raw.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c) as f32).collect());
+                return Ok(raw
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| f64::from_le_bytes(*c) as f32)
+                    .collect());
             }
         }
         _ => {}

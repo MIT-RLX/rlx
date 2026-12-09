@@ -227,6 +227,10 @@ fn check(label: &str, got: &[f32], want: &[f32]) -> f32 {
 
 #[test]
 fn conv3d_networks_match_cpu() {
+    if rlx_ir::env::skip_unless_device("rocm", true, rlx_rocm::is_available()) {
+        eprintln!("[rlx-rocm conv3d_networks_match_cpu] no ROCm device — skipping");
+        return;
+    }
     const NAMES: [&str; 8] = [
         "conv",
         "+bias",
@@ -261,6 +265,10 @@ fn conv3d_networks_match_cpu() {
 /// (`conv3d_cot_h`, f32 accumulation): f16's precision, ~1e-3.
 #[test]
 fn conv3d_networks_f16_match_cpu() {
+    if rlx_ir::env::skip_unless_device("rocm", true, rlx_rocm::is_available()) {
+        eprintln!("[rlx-rocm conv3d_networks_f16_match_cpu] no ROCm device — skipping");
+        return;
+    }
     let mut failed = Vec::new();
     for d in [16, 48] {
         for (label, case) in [

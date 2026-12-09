@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A plain C header read into the foreign binding IR: the structures, the
 //! callback types and the exported functions (with the comments before
 //! them as their docs). A small reader for the C of a library's API

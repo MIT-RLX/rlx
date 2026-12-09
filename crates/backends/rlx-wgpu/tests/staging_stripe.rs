@@ -1,4 +1,8 @@
 // RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// RLX — versatile ML compiler + runtime.
 //
 // The staging stripe (`RLX_WGPU_STRADDLE_STAGE`): an op whose operands lie in
 // two arena stripes runs on copies of them in one extra stripe, its output

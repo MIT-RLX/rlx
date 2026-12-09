@@ -192,6 +192,11 @@ macro_rules! for_each_graph_op {
         gelu_approx(x: node) => |g| { g.gelu_approx(x) };
         silu(x: node) => |g| { g.silu(x) };
         relu(x: node) => |g| { g.relu(x) };
+        /// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+        /// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+        prelu(x: node, slope: node) => |g| { g.prelu(x, slope) };
+        /// [`prelu`] with one constant slope.
+        prelu_scalar(x: node, slope: f32) => |g| { g.prelu_scalar(x, slope) };
         exp(x: node) => |g| { g.exp(x) };
         sqrt(x: node) => |g| { g.sqrt(x) };
         neg(x: node) => |g| { g.neg(x) };
@@ -571,6 +576,14 @@ macro_rules! for_each_graph_op {
         q_matmul(x: node, w: node, bias: node, x_zp: i32, w_zp: i32, out_zp: i32, mult: f32) => |g| {
             let s = $crate::shapes::matmul(g, x, w, "q_matmul")?.with_dtype(::rlx_ir::DType::I8);
             g.q_matmul(x, w, bias, x_zp, w_zp, out_zp, mult, s)
+        };
+        /// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+        /// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+        dyn_quant_matmul(x: node, w: node, w_scale: node, bias: opt_node = None) => |g| {
+            match bias {
+                None => g.dyn_quant_matmul(x, w, w_scale),
+                Some(b) => g.dyn_quant_matmul_with(x, w, w_scale, Some(b)),
+            }
         };
         /// Matmul whose weight is synthesized from a learned VQ codebook in-loop.
         synth_matmul(x: node, indices: node, codebook: node, entry_dim: u32, num_entries: u32) => |g| {

@@ -228,6 +228,8 @@ proc c_rlx_graph_gelu(a0: pointer, a1: uint32, a2: pointer): int32 {.importc: "r
 proc c_rlx_graph_gelu_approx(a0: pointer, a1: uint32, a2: pointer): int32 {.importc: "rlx_graph_gelu_approx", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_silu(a0: pointer, a1: uint32, a2: pointer): int32 {.importc: "rlx_graph_silu", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_relu(a0: pointer, a1: uint32, a2: pointer): int32 {.importc: "rlx_graph_relu", dynlib: rlxLib, cdecl.}
+proc c_rlx_graph_prelu(a0: pointer, a1: uint32, a2: uint32, a3: pointer): int32 {.importc: "rlx_graph_prelu", dynlib: rlxLib, cdecl.}
+proc c_rlx_graph_prelu_scalar(a0: pointer, a1: uint32, a2: cfloat, a3: pointer): int32 {.importc: "rlx_graph_prelu_scalar", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_exp(a0: pointer, a1: uint32, a2: pointer): int32 {.importc: "rlx_graph_exp", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_sqrt(a0: pointer, a1: uint32, a2: pointer): int32 {.importc: "rlx_graph_sqrt", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_neg(a0: pointer, a1: uint32, a2: pointer): int32 {.importc: "rlx_graph_neg", dynlib: rlxLib, cdecl.}
@@ -329,6 +331,7 @@ proc c_rlx_graph_dequant_matmul_packed(a0: pointer, a1: uint32, a2: uint32, a3: 
 proc c_rlx_graph_dequant_grouped_matmul_packed(a0: pointer, a1: uint32, a2: uint32, a3: uint32, a4: cstring, a5: csize_t, a6: pointer): int32 {.importc: "rlx_graph_dequant_grouped_matmul_packed", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_dequant_matmul_nvfp4(a0: pointer, a1: uint32, a2: uint32, a3: uint32, a4: uint32, a5: csize_t, a6: pointer): int32 {.importc: "rlx_graph_dequant_matmul_nvfp4", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_q_matmul(a0: pointer, a1: uint32, a2: uint32, a3: uint32, a4: int32, a5: int32, a6: int32, a7: cfloat, a8: pointer): int32 {.importc: "rlx_graph_q_matmul", dynlib: rlxLib, cdecl.}
+proc c_rlx_graph_dyn_quant_matmul(a0: pointer, a1: uint32, a2: uint32, a3: uint32, a4: uint32, a5: pointer): int32 {.importc: "rlx_graph_dyn_quant_matmul", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_synth_matmul(a0: pointer, a1: uint32, a2: uint32, a3: uint32, a4: uint32, a5: uint32, a6: pointer): int32 {.importc: "rlx_graph_synth_matmul", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_spline_activation(a0: pointer, a1: uint32, a2: uint32, a3: uint32, a4: cfloat, a5: cfloat, a6: pointer): int32 {.importc: "rlx_graph_spline_activation", dynlib: rlxLib, cdecl.}
 proc c_rlx_graph_vector_quantize(a0: pointer, a1: uint32, a2: uint32, a3: cstring, a4: pointer, a5: pointer): int32 {.importc: "rlx_graph_vector_quantize", dynlib: rlxLib, cdecl.}
@@ -1966,6 +1969,19 @@ proc relu*(self: Graph; x: int): int =
   check c_rlx_graph_relu(self.h, uint32(x), addr o0)
   int(o0)
 
+proc prelu*(self: Graph; x: int; slope: int): int =
+  ## PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+  ## per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+  var o0: uint32
+  check c_rlx_graph_prelu(self.h, uint32(x), uint32(slope), addr o0)
+  int(o0)
+
+proc preluScalar*(self: Graph; x: int; slope: float): int =
+  ## [`prelu`] with one constant slope.
+  var o0: uint32
+  check c_rlx_graph_prelu_scalar(self.h, uint32(x), cfloat(slope), addr o0)
+  int(o0)
+
 proc exp*(self: Graph; x: int): int =
   var o0: uint32
   check c_rlx_graph_exp(self.h, uint32(x), addr o0)
@@ -2551,6 +2567,13 @@ proc qMatmul*(self: Graph; x: int; w: int; bias: int; xZp: int; wZp: int; outZp:
   ## INT8-arithmetic matmul: i8 in, i32 bias, i8 out; `mult = x_scale·w_scale/out_scale`.
   var o0: uint32
   check c_rlx_graph_q_matmul(self.h, uint32(x), uint32(w), uint32(bias), int32(xZp), int32(wZp), int32(outZp), cfloat(mult), addr o0)
+  int(o0)
+
+proc dynQuantMatmul*(self: Graph; x: int; w: int; wScale: int; bias: Option[int] = none(int)): int =
+  ## Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+  ## levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+  var o0: uint32
+  check c_rlx_graph_dyn_quant_matmul(self.h, uint32(x), uint32(w), uint32(wScale), uint32(bias.get(NONE)), addr o0)
   int(o0)
 
 proc synthMatmul*(self: Graph; x: int; indices: int; codebook: int; entryDim: int; numEntries: int): int =

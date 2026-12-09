@@ -217,6 +217,8 @@ final _rlx_graph_gelu = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32
 final _rlx_graph_gelu_approx = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, Pointer<Void>)>('rlx_graph_gelu_approx');
 final _rlx_graph_silu = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, Pointer<Void>)>('rlx_graph_silu');
 final _rlx_graph_relu = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, Pointer<Void>)>('rlx_graph_relu');
+final _rlx_graph_prelu = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, int, Pointer<Void>)>('rlx_graph_prelu');
+final _rlx_graph_prelu_scalar = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Float, Pointer<Void>), int Function(Pointer<Void>, int, double, Pointer<Void>)>('rlx_graph_prelu_scalar');
 final _rlx_graph_exp = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, Pointer<Void>)>('rlx_graph_exp');
 final _rlx_graph_sqrt = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, Pointer<Void>)>('rlx_graph_sqrt');
 final _rlx_graph_neg = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, Pointer<Void>)>('rlx_graph_neg');
@@ -318,6 +320,7 @@ final _rlx_graph_dequant_matmul_packed = _lib.lookupFunction<Int32 Function(Poin
 final _rlx_graph_dequant_grouped_matmul_packed = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Uint32, Uint32, Pointer<Void>, Size, Pointer<Void>), int Function(Pointer<Void>, int, int, int, Pointer<Void>, int, Pointer<Void>)>('rlx_graph_dequant_grouped_matmul_packed');
 final _rlx_graph_dequant_matmul_nvfp4 = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Uint32, Uint32, Uint32, Size, Pointer<Void>), int Function(Pointer<Void>, int, int, int, int, int, Pointer<Void>)>('rlx_graph_dequant_matmul_nvfp4');
 final _rlx_graph_q_matmul = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Uint32, Uint32, Int32, Int32, Int32, Float, Pointer<Void>), int Function(Pointer<Void>, int, int, int, int, int, int, double, Pointer<Void>)>('rlx_graph_q_matmul');
+final _rlx_graph_dyn_quant_matmul = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Uint32, Uint32, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, int, int, int, Pointer<Void>)>('rlx_graph_dyn_quant_matmul');
 final _rlx_graph_synth_matmul = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Uint32, Uint32, Uint32, Uint32, Pointer<Void>), int Function(Pointer<Void>, int, int, int, int, int, Pointer<Void>)>('rlx_graph_synth_matmul');
 final _rlx_graph_spline_activation = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Uint32, Uint32, Float, Float, Pointer<Void>), int Function(Pointer<Void>, int, int, int, double, double, Pointer<Void>)>('rlx_graph_spline_activation');
 final _rlx_graph_vector_quantize = _lib.lookupFunction<Int32 Function(Pointer<Void>, Uint32, Uint32, Pointer<Void>, Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, int, int, Pointer<Void>, Pointer<Void>, Pointer<Void>)>('rlx_graph_vector_quantize');
@@ -1038,6 +1041,25 @@ final class Graph extends _Handle {
     return using(($a) {
       final o0 = $a<Uint32>();
       _check(_rlx_graph_relu(_h, x, o0.cast()));
+      return o0.value;
+    });
+  }
+
+  /// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+  /// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+  int prelu(int x, int slope) {
+    return using(($a) {
+      final o0 = $a<Uint32>();
+      _check(_rlx_graph_prelu(_h, x, slope, o0.cast()));
+      return o0.value;
+    });
+  }
+
+  /// [`prelu`] with one constant slope.
+  int preluScalar(int x, double slope) {
+    return using(($a) {
+      final o0 = $a<Uint32>();
+      _check(_rlx_graph_prelu_scalar(_h, x, slope, o0.cast()));
       return o0.value;
     });
   }
@@ -1901,6 +1923,16 @@ final class Graph extends _Handle {
     return using(($a) {
       final o0 = $a<Uint32>();
       _check(_rlx_graph_q_matmul(_h, x, w, bias, xZp, wZp, outZp, mult, o0.cast()));
+      return o0.value;
+    });
+  }
+
+  /// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+  /// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+  int dynQuantMatmul(int x, int w, int wScale, {int? bias}) {
+    return using(($a) {
+      final o0 = $a<Uint32>();
+      _check(_rlx_graph_dyn_quant_matmul(_h, x, w, wScale, bias ?? none, o0.cast()));
       return o0.value;
     });
   }

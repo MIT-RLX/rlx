@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Go (cgo): the C declarations in the preamble (from the IR: the header
 //! itself is not needed), Go structures laid out as the C ones, each
 //! callback type as a Go function type behind an exported trampoline, and

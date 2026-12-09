@@ -470,7 +470,7 @@ fn per_channel_source(g: &Graph, mut id: NodeId, c: usize) -> Option<NodeId> {
 }
 
 /// `Conv3d → Add(bias broadcast from [C_out])` as the **3-input** `Op::Conv3d` whose thunk adds
-/// the bias in its store, as [`fold_conv3d_bias`] does for a fused op.
+/// the bias in its store, as `fold_conv3d_bias` does for a fused op.
 ///
 /// Every 3-D network FreeSurfer runs (SynthSeg, SynthStrip, SynthMorph, the sclimbic and
 /// hypothalamic U-Nets) builds its convolutions this way; `FuseConvBiasAct` only matches 2-D

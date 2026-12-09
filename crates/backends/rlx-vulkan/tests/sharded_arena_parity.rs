@@ -54,14 +54,23 @@ fn sharded_arena_matches_cpu() {
         return;
     }
     let _gpu = common::serialize_gpu();
-    let x: Vec<f32> = (0..N * M).map(|i| ((i * 2654435761) % 2001) as f32 / 4000.0).collect();
+    let x: Vec<f32> = (0..N * M)
+        .map(|i| ((i * 2654435761) % 2001) as f32 / 4000.0)
+        .collect();
     let inputs: Vec<(&str, &[f32])> = vec![("x", &x)];
     let want = {
         use rlx::prelude::*;
-        Session::new(Device::Cpu).compile(build()).run(&inputs).remove(0)
+        Session::new(Device::Cpu)
+            .compile(build())
+            .run(&inputs)
+            .remove(0)
     };
     let got = VulkanExecutable::compile(build()).run(&inputs).remove(0);
     assert_eq!(want.len(), got.len());
-    let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs() / a.abs().max(1.0)).fold(0f32, f32::max);
+    let worst = want
+        .iter()
+        .zip(&got)
+        .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+        .fold(0f32, f32::max);
     assert!(worst < 1e-4, "sharded arena: worst relative error {worst}");
 }

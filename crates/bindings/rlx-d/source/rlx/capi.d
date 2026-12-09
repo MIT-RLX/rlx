@@ -233,6 +233,8 @@ int rlx_graph_gelu(void* a0, uint a1, void* a2);
 int rlx_graph_gelu_approx(void* a0, uint a1, void* a2);
 int rlx_graph_silu(void* a0, uint a1, void* a2);
 int rlx_graph_relu(void* a0, uint a1, void* a2);
+int rlx_graph_prelu(void* a0, uint a1, uint a2, void* a3);
+int rlx_graph_prelu_scalar(void* a0, uint a1, float a2, void* a3);
 int rlx_graph_exp(void* a0, uint a1, void* a2);
 int rlx_graph_sqrt(void* a0, uint a1, void* a2);
 int rlx_graph_neg(void* a0, uint a1, void* a2);
@@ -334,6 +336,7 @@ int rlx_graph_dequant_matmul_packed(void* a0, uint a1, uint a2, const(char)* a3,
 int rlx_graph_dequant_grouped_matmul_packed(void* a0, uint a1, uint a2, uint a3, const(char)* a4, size_t a5, void* a6);
 int rlx_graph_dequant_matmul_nvfp4(void* a0, uint a1, uint a2, uint a3, uint a4, size_t a5, void* a6);
 int rlx_graph_q_matmul(void* a0, uint a1, uint a2, uint a3, int a4, int a5, int a6, float a7, void* a8);
+int rlx_graph_dyn_quant_matmul(void* a0, uint a1, uint a2, uint a3, uint a4, void* a5);
 int rlx_graph_synth_matmul(void* a0, uint a1, uint a2, uint a3, uint a4, uint a5, void* a6);
 int rlx_graph_spline_activation(void* a0, uint a1, uint a2, uint a3, float a4, float a5, void* a6);
 int rlx_graph_vector_quantize(void* a0, uint a1, uint a2, const(char)* a3, void* a4, void* a5);

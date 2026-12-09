@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Swift: the C API through a module map over the generated header
 //! (`CNgSpice`), and `NgSpice`, a wrapper per function marshaling by kind
 //! (`String` in, `String?` and `[String]` out), the callbacks as

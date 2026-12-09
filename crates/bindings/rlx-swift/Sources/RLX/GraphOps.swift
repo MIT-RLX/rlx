@@ -288,6 +288,23 @@ public extension Graph {
         return Node(id: ret)
     }
 
+    /// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+    /// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+    @discardableResult
+    func prelu(_ x: Node, slope: Node) throws -> Node {
+        var ret: UInt32 = 0
+        try check(rlx_graph_prelu(handle, x.id, slope.id, &ret))
+        return Node(id: ret)
+    }
+
+    /// [`prelu`] with one constant slope.
+    @discardableResult
+    func preluScalar(_ x: Node, slope: Float) throws -> Node {
+        var ret: UInt32 = 0
+        try check(rlx_graph_prelu_scalar(handle, x.id, slope, &ret))
+        return Node(id: ret)
+    }
+
     @discardableResult
     func exp(_ x: Node) throws -> Node {
         var ret: UInt32 = 0
@@ -1065,6 +1082,15 @@ public extension Graph {
     func qMatmul(_ x: Node, w: Node, bias: Node, xZp: Int32, wZp: Int32, outZp: Int32, mult: Float) throws -> Node {
         var ret: UInt32 = 0
         try check(rlx_graph_q_matmul(handle, x.id, w.id, bias.id, xZp, wZp, outZp, mult, &ret))
+        return Node(id: ret)
+    }
+
+    /// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+    /// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+    @discardableResult
+    func dynQuantMatmul(_ x: Node, w: Node, wScale: Node, bias: Node? = nil) throws -> Node {
+        var ret: UInt32 = 0
+        try check(rlx_graph_dyn_quant_matmul(handle, x.id, w.id, wScale.id, bias?.id ?? RLX_NONE, &ret))
         return Node(id: ret)
     }
 

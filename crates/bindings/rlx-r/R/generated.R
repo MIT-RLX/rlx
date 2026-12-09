@@ -470,6 +470,19 @@ rlx_save_model <- function(graph, path, weights, model = NULL) {
     .check(r[[1]])
     r[[2]]
   },
+  # PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+  # per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+  `prelu` = function(self, x, slope) {
+    r <- .Call(R_rlx_graph_prelu, self, x, slope)
+    .check(r[[1]])
+    r[[2]]
+  },
+  # [`prelu`] with one constant slope.
+  `prelu_scalar` = function(self, x, slope) {
+    r <- .Call(R_rlx_graph_prelu_scalar, self, x, slope)
+    .check(r[[1]])
+    r[[2]]
+  },
   `exp` = function(self, x) {
     r <- .Call(R_rlx_graph_exp, self, x)
     .check(r[[1]])
@@ -1026,6 +1039,13 @@ rlx_save_model <- function(graph, path, weights, model = NULL) {
   # INT8-arithmetic matmul: i8 in, i32 bias, i8 out; `mult = x_scale·w_scale/out_scale`.
   `q_matmul` = function(self, x, w, bias, x_zp, w_zp, out_zp, mult) {
     r <- .Call(R_rlx_graph_q_matmul, self, x, w, bias, x_zp, w_zp, out_zp, mult)
+    .check(r[[1]])
+    r[[2]]
+  },
+  # Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+  # levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+  `dyn_quant_matmul` = function(self, x, w, w_scale, bias = NULL) {
+    r <- .Call(R_rlx_graph_dyn_quant_matmul, self, x, w, w_scale, if (is.null(bias)) NONE else bias)
     .check(r[[1]])
     r[[2]]
   },

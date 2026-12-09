@@ -38,6 +38,10 @@ fn arg(device: Device, dims: &[usize], axis: usize, max: bool, x: &[f32]) -> Vec
 
 #[test]
 fn argreduce_matches_cpu() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        eprintln!("[rlx-cuda argreduce_matches_cpu] no CUDA device — skipping");
+        return;
+    }
     for (dims, axis) in [
         (&[1usize, 33, 16, 16, 16][..], 1),
         (&[2, 7, 300][..], 1),

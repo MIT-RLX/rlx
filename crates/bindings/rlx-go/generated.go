@@ -3285,6 +3285,25 @@ func (self *Graph) Relu(x Node) (res Node, err error) {
 	return Node(o0), nil
 }
 
+// Prelu: PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+func (self *Graph) Prelu(x Node, slope Node) (res Node, err error) {
+	var o0 C.uint32_t
+	if err = check(C.rlx_graph_prelu(self.h, C.uint32_t(x), C.uint32_t(slope), &o0)); err != nil {
+		return
+	}
+	return Node(o0), nil
+}
+
+// PreluScalar: [`prelu`] with one constant slope.
+func (self *Graph) PreluScalar(x Node, slope float32) (res Node, err error) {
+	var o0 C.uint32_t
+	if err = check(C.rlx_graph_prelu_scalar(self.h, C.uint32_t(x), C.float(slope), &o0)); err != nil {
+		return
+	}
+	return Node(o0), nil
+}
+
 // Exp calls rlx_graph_exp.
 func (self *Graph) Exp(x Node) (res Node, err error) {
 	var o0 C.uint32_t
@@ -5078,6 +5097,25 @@ func (self *Graph) DequantMatmulNvfp4(x Node, wQ Node, blockScales Node, globalS
 func (self *Graph) QMatmul(x Node, w Node, bias Node, xZp int32, wZp int32, outZp int32, mult float32) (res Node, err error) {
 	var o0 C.uint32_t
 	if err = check(C.rlx_graph_q_matmul(self.h, C.uint32_t(x), C.uint32_t(w), C.uint32_t(bias), C.int32_t(xZp), C.int32_t(wZp), C.int32_t(outZp), C.float(mult), &o0)); err != nil {
+		return
+	}
+	return Node(o0), nil
+}
+
+// GraphDynQuantMatmulOpts holds the optional parameters of DynQuantMatmul; a nil field keeps its default.
+type GraphDynQuantMatmulOpts struct {
+	Bias *Node
+}
+
+// DynQuantMatmul: Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+func (self *Graph) DynQuantMatmul(x Node, w Node, wScale Node, opts *GraphDynQuantMatmulOpts) (res Node, err error) {
+	var bias *Node
+	if opts != nil {
+		bias = opts.Bias
+	}
+	var o0 C.uint32_t
+	if err = check(C.rlx_graph_dyn_quant_matmul(self.h, C.uint32_t(x), C.uint32_t(w), C.uint32_t(wScale), nodeOrNone(bias), &o0)); err != nil {
 		return
 	}
 	return Node(o0), nil

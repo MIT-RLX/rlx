@@ -89,6 +89,31 @@ impl RocmExecutable {
             if let Some(&id) = self.input_offsets.get(name)
                 && self.arena.has(id)
             {
+                // An I8/U8 slot holds packed codes, as a param's does, so narrow
+                // the f32 values back to bytes; writing them as f32 lanes
+                // overran the slot.
+                if let dt @ (rlx_ir::DType::U8 | rlx_ir::DType::I8) =
+                    self.graph.node(id).shape.dtype()
+                {
+                    let bytes: Vec<u8> = data
+                        .iter()
+                        .map(|&v| {
+                            if dt == rlx_ir::DType::I8 {
+                                v as i8 as u8
+                            } else {
+                                v as u8
+                            }
+                        })
+                        .collect();
+                    let byte_off = self.arena.offset(id);
+                    crate::gguf_host::upload_param_bytes(
+                        &self.ctx,
+                        &mut self.arena.buffer,
+                        byte_off,
+                        &bytes,
+                    );
+                    continue;
+                }
                 let off_f32 = self.arena.offset(id) / 4;
                 let dst = arena_base + (off_f32 as u64) * 4;
                 if let Some(host) = self.input_staging.get_mut(name) {

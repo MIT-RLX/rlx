@@ -6,7 +6,7 @@
 //! model reasoned through once is kept as an [`Entry`] — a template of the
 //! problem class, a JSON Schema of its parameters, and the program that
 //! solves it. A new query of that class is answered without the large model:
-//! a small LM [`extract`]s the parameters, decoding kept to the schema, and
+//! a small LM [`extract`](fn@crate::extract::extract)s the parameters, decoding kept to the schema, and
 //! the extracted value is checked against it before anything runs. A value
 //! that fails the check is a miss (hand the query to the large model), not a
 //! wrong answer.

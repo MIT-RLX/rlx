@@ -98,15 +98,29 @@ pub(super) fn lower_clip(
         Const(f32),
         Tensor(HirNodeId),
     }
-    let bound = |m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, attr: &str, input: usize| -> Result<Option<Bound>> {
+    let bound = |m: &mut HirMut<'_>,
+                 ctx: &mut LowerCtx<'_>,
+                 attr: &str,
+                 input: usize|
+     -> Result<Option<Bound>> {
         if let Some(v) = node.attrs.get(attr).and_then(|v| v.as_f64()) {
             return Ok(Some(Bound::Const(v as f32)));
         }
-        let Some(name) = node.inputs.get(input).filter(|s| !s.is_empty()) else { return Ok(None) };
-        if let Some(v) = ctx.params.get(name.as_str()).and_then(|v| v.first().copied()) {
+        let Some(name) = node.inputs.get(input).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if let Some(v) = ctx
+            .params
+            .get(name.as_str())
+            .and_then(|v| v.first().copied())
+        {
             return Ok(Some(Bound::Const(v)));
         }
-        if let Some(v) = ctx.i64_params.get(name.as_str()).and_then(|v| v.first().copied()) {
+        if let Some(v) = ctx
+            .i64_params
+            .get(name.as_str())
+            .and_then(|v| v.first().copied())
+        {
             return Ok(Some(Bound::Const(v as f32)));
         }
         // Integer folding only for integer bounds: a computed FLOAT bound
@@ -137,7 +151,12 @@ pub(super) fn lower_clip(
         x
     };
     let s = m.shape(x).clone();
-    let operand = |m: &mut HirMut<'_>, ctx: &mut LowerCtx<'_>, b: Option<Bound>, key: &str, default: f32| -> HirNodeId {
+    let operand = |m: &mut HirMut<'_>,
+                   ctx: &mut LowerCtx<'_>,
+                   b: Option<Bound>,
+                   key: &str,
+                   default: f32|
+     -> HirNodeId {
         match b {
             Some(Bound::Tensor(t)) if m.shape(t).dtype() == DType::F32 => t,
             Some(Bound::Tensor(t)) => {

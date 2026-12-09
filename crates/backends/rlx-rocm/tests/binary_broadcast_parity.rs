@@ -82,6 +82,10 @@ fn run(device: Device) -> Vec<f32> {
 
 #[test]
 fn broadcast_binaries_match_cpu() {
+    if rlx_ir::env::skip_unless_device("rocm", true, rlx_rocm::is_available()) {
+        eprintln!("[rlx-rocm broadcast_binaries_match_cpu] no ROCm device — skipping");
+        return;
+    }
     let want = run(Device::Cpu);
     let got = run(Device::Rocm);
     let err = got

@@ -289,15 +289,17 @@ pub(crate) const CAST_TO_BOOL: u32 = 106;
 pub(crate) const CAST_I8_BYTES_TO_F32: u32 = 107;
 pub(crate) const CAST_U8_BYTES_TO_F32: u32 = 108;
 
-/// The unpack selector for a float cast of an I8 / U8 `Param`. Those params are
-/// uploaded as raw bytes, one per element, so [`classify_cast`]'s identity
+/// The unpack selector for a float cast of an I8 / U8 `Param` or `Input`. Both
+/// are uploaded as raw bytes, one per element, so [`classify_cast`]'s identity
 /// relabel would make the consumer read the packed bytes as f32 bits.
 pub(crate) fn packed_param_cast(graph: &Graph, node: &rlx_ir::Node) -> Option<u32> {
     let Op::Cast { to } = &node.op else {
         return None;
     };
     let src = graph.node(node.inputs[0]);
-    if !matches!(src.op, Op::Param { .. }) || !to.is_float() {
+    // Inputs too: an I8/U8 input's slot is byte-sized and its upload packs the
+    // values back to bytes, exactly like a param's.
+    if !matches!(src.op, Op::Param { .. } | Op::Input { .. }) || !to.is_float() {
         return None;
     }
     match src.shape.dtype() {
@@ -541,7 +543,7 @@ pub fn view_alias_closure(graph: &Graph, roots: &HashSet<NodeId>) -> HashMap<Nod
 /// Safe for CUDA specifically: kernels dispatch in schedule order on the default
 /// stream (in-order), and views — Reshape/Cast, and a `Narrow` that is one
 /// contiguous block of a computed tensor (an offset into its slot, see
-/// [`narrow_view_bytes`]; other Narrows are real copies) — have their reads
+/// `narrow_view_bytes`; other Narrows are real copies) — have their reads
 /// attributed to the alias root, so a view's consumer keeps the underlying
 /// buffer alive. Set `RLX_CUDA_ARENA_NO_REUSE=1` to
 /// fall back to the old unique-slot-per-node behaviour.

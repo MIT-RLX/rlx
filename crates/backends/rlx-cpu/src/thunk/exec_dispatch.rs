@@ -321,11 +321,17 @@ mod topk_select_tests {
             // Few distinct values so ties are common.
             let row: Vec<f32> = (0..n)
                 .map(|_| {
-                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
                     ((s >> 33) % 50) as f32 * 0.25 - 3.0
                 })
                 .collect();
-            assert_eq!(topk_desc_indices(&row, k), reference(&row, k), "n={n} k={k}");
+            assert_eq!(
+                topk_desc_indices(&row, k),
+                reference(&row, k),
+                "n={n} k={k}"
+            );
         }
     }
 }
@@ -4251,7 +4257,11 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     }
                     // Repeated argmax with masking. O(k * axis_dim) per row;
                     // fast for small k (MoE typical k=2–8).
-                    let mut row_buf: Vec<f32> = if large_k { Vec::new() } else { vec![0.0; axis_dim] };
+                    let mut row_buf: Vec<f32> = if large_k {
+                        Vec::new()
+                    } else {
+                        vec![0.0; axis_dim]
+                    };
                     if large_k {
                     } else if *indices_i64 != 0 {
                         let out = sl_mut_i64(*dst, base, outer * k);

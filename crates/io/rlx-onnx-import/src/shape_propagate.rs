@@ -525,7 +525,15 @@ fn infer_output(
             if inp0.0.len() != 4 || g.0.len() != 4 {
                 return None;
             }
-            Some((vec![inp0.0[0].clone(), inp0.0[1].clone(), g.0[1].clone(), g.0[2].clone()], dtype))
+            Some((
+                vec![
+                    inp0.0[0].clone(),
+                    inp0.0[1].clone(),
+                    g.0[1].clone(),
+                    g.0[2].clone(),
+                ],
+                dtype,
+            ))
         }
         "MatMul" | "Gemm" | "MatMulInteger" => {
             let a = get(env, &node.inputs[0])?;

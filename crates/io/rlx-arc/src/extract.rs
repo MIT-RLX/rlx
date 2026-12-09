@@ -87,7 +87,7 @@ pub fn extract(
     extract_with(model, entry, query, None, options)
 }
 
-/// `query` extracted for each of `entries` at once, as [`extract`]: for a
+/// `query` extracted for each of `entries` at once, as [`extract`](fn@crate::extract::extract): for a
 /// model that mostly writes the schema unaided (a fine-tuned one). See
 /// [`extract_batch_with`].
 pub fn extract_batch(
@@ -240,7 +240,7 @@ fn shown<'e>(
     }
 }
 
-/// [`extract`] showing `examples` (picked elsewhere, nearest by embedding,
+/// [`extract`](fn@crate::extract::extract) showing `examples` (picked elsewhere, nearest by embedding,
 /// say) instead of choosing them.
 pub fn extract_with(
     model: &mut dyn Model,

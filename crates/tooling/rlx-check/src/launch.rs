@@ -197,7 +197,7 @@ pub struct Launch {
     pub command: String,
     pub local: bool,
     /// A persistent worker's command: started before the other ranks, which
-    /// wait until it says the worker is up ([`WORKER_READY`]).
+    /// wait until it says the worker is up (`WORKER_READY`).
     pub persistent: bool,
     /// For a persistent rank: stops its worker where this run replaces it,
     /// waiting until it is gone. Every rank's runs before any rank starts.

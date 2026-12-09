@@ -58,9 +58,9 @@ impl std::fmt::Display for Precision {
 /// backend's f32 path, with the same results as `Precision::F32`:
 ///
 /// - `F32` everywhere;
-/// - `F16` on [`Device::Ane`] (CoreML lowers floats to f16 when no
+/// - `F16` on `Device::Ane` (CoreML lowers floats to f16 when no
 ///   [`PrecisionPolicy`](crate::PrecisionPolicy) is set);
-/// - `BF16` on [`Device::Xdna`] (MatMuls run through the bf16 microkernel).
+/// - `BF16` on `Device::Xdna` (MatMuls run through the bf16 microkernel).
 ///
 /// For the numerics of a reduced format on any backend (rounded, but still
 /// computed in f32), see `RLX_NUMBER_FORMAT` / `CompileOptions::number_format`.

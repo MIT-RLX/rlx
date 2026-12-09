@@ -2917,6 +2917,26 @@ static ERL_NIF_TERM n_rlx_graph_relu(ErlNifEnv* env, int argc, const ERL_NIF_TER
     return rlx_ex_ok(env, enif_make_uint64(env, (ErlNifUInt64)o2));
 }
 
+static ERL_NIF_TERM n_rlx_graph_prelu(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    void* c0 = NULL;
+    if (!rlx_ex_ptr(env, RES_graph, argv[0], &c0)) return rlx_ex_badarg(env, 0, "an rlx graph or nil");
+    uint32_t o3 = 0;
+    int32_t rc = rlx_graph_prelu((RlxGraph*)c0, (uint32_t)rlx_ex_u64(env, argv[1]), (uint32_t)rlx_ex_u64(env, argv[2]), &o3);
+    if (rc != RLX_OK) return rlx_ex_error(env, rc);
+    return rlx_ex_ok(env, enif_make_uint64(env, (ErlNifUInt64)o3));
+}
+
+static ERL_NIF_TERM n_rlx_graph_prelu_scalar(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    void* c0 = NULL;
+    if (!rlx_ex_ptr(env, RES_graph, argv[0], &c0)) return rlx_ex_badarg(env, 0, "an rlx graph or nil");
+    uint32_t o3 = 0;
+    int32_t rc = rlx_graph_prelu_scalar((RlxGraph*)c0, (uint32_t)rlx_ex_u64(env, argv[1]), (float)rlx_ex_double(env, argv[2]), &o3);
+    if (rc != RLX_OK) return rlx_ex_error(env, rc);
+    return rlx_ex_ok(env, enif_make_uint64(env, (ErlNifUInt64)o3));
+}
+
 static ERL_NIF_TERM n_rlx_graph_exp(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     void* c0 = NULL;
@@ -4187,6 +4207,16 @@ static ERL_NIF_TERM n_rlx_graph_q_matmul(ErlNifEnv* env, int argc, const ERL_NIF
     return rlx_ex_ok(env, enif_make_uint64(env, (ErlNifUInt64)o8));
 }
 
+static ERL_NIF_TERM n_rlx_graph_dyn_quant_matmul(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    void* c0 = NULL;
+    if (!rlx_ex_ptr(env, RES_graph, argv[0], &c0)) return rlx_ex_badarg(env, 0, "an rlx graph or nil");
+    uint32_t o5 = 0;
+    int32_t rc = rlx_graph_dyn_quant_matmul((RlxGraph*)c0, (uint32_t)rlx_ex_u64(env, argv[1]), (uint32_t)rlx_ex_u64(env, argv[2]), (uint32_t)rlx_ex_u64(env, argv[3]), (uint32_t)rlx_ex_u64(env, argv[4]), &o5);
+    if (rc != RLX_OK) return rlx_ex_error(env, rc);
+    return rlx_ex_ok(env, enif_make_uint64(env, (ErlNifUInt64)o5));
+}
+
 static ERL_NIF_TERM n_rlx_graph_synth_matmul(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     void* c0 = NULL;
@@ -5231,6 +5261,8 @@ static ErlNifFunc FUNCS[] = {
     {"rlx_graph_gelu_approx", 2, n_rlx_graph_gelu_approx, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_silu", 2, n_rlx_graph_silu, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_relu", 2, n_rlx_graph_relu, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"rlx_graph_prelu", 3, n_rlx_graph_prelu, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"rlx_graph_prelu_scalar", 3, n_rlx_graph_prelu_scalar, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_exp", 2, n_rlx_graph_exp, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_sqrt", 2, n_rlx_graph_sqrt, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_neg", 2, n_rlx_graph_neg, ERL_NIF_DIRTY_JOB_IO_BOUND},
@@ -5332,6 +5364,7 @@ static ErlNifFunc FUNCS[] = {
     {"rlx_graph_dequant_grouped_matmul_packed", 6, n_rlx_graph_dequant_grouped_matmul_packed, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_dequant_matmul_nvfp4", 6, n_rlx_graph_dequant_matmul_nvfp4, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_q_matmul", 8, n_rlx_graph_q_matmul, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"rlx_graph_dyn_quant_matmul", 5, n_rlx_graph_dyn_quant_matmul, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_synth_matmul", 6, n_rlx_graph_synth_matmul, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_spline_activation", 6, n_rlx_graph_spline_activation, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"rlx_graph_vector_quantize", 4, n_rlx_graph_vector_quantize, ERL_NIF_DIRTY_JOB_IO_BOUND},

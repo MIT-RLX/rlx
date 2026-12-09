@@ -31,6 +31,10 @@ fn softmax(device: Device, dims: &[usize], axis: i32, x: &[f32]) -> Vec<f32> {
 
 #[test]
 fn softmax_short_axes_match_cpu() {
+    if rlx_ir::env::skip_unless_device("rocm", true, rlx_rocm::is_available()) {
+        eprintln!("[rlx-rocm softmax_short_axes_match_cpu] no ROCm device — skipping");
+        return;
+    }
     for (dims, axis) in [
         (&[1000usize, 33][..], -1),
         (&[7, 64][..], 1),

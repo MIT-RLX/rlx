@@ -2112,6 +2112,22 @@ JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1graph_1relu(JNIEnv* env, jcla
     return r;
 }
 
+JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1graph_1prelu(JNIEnv* env, jclass cls, jlong a0, jint a1, jint a2, jintArray a3) {
+    uint32_t o3 = 0;
+    jint r = (jint)rlx_graph_prelu((RlxGraph*)(intptr_t)a0, (uint32_t)a1, (uint32_t)a2, &o3);
+    if (a3) { jint v = (jint)o3; (*env)->SetIntArrayRegion(env, a3, 0, 1, &v); }
+    (void)cls;
+    return r;
+}
+
+JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1graph_1prelu_1scalar(JNIEnv* env, jclass cls, jlong a0, jint a1, jfloat a2, jintArray a3) {
+    uint32_t o3 = 0;
+    jint r = (jint)rlx_graph_prelu_scalar((RlxGraph*)(intptr_t)a0, (uint32_t)a1, a2, &o3);
+    if (a3) { jint v = (jint)o3; (*env)->SetIntArrayRegion(env, a3, 0, 1, &v); }
+    (void)cls;
+    return r;
+}
+
 JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1graph_1exp(JNIEnv* env, jclass cls, jlong a0, jint a1, jintArray a2) {
     uint32_t o2 = 0;
     jint r = (jint)rlx_graph_exp((RlxGraph*)(intptr_t)a0, (uint32_t)a1, &o2);
@@ -3092,6 +3108,14 @@ JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1graph_1q_1matmul(JNIEnv* env,
     uint32_t o8 = 0;
     jint r = (jint)rlx_graph_q_matmul((RlxGraph*)(intptr_t)a0, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3, (int32_t)a4, (int32_t)a5, (int32_t)a6, a7, &o8);
     if (a8) { jint v = (jint)o8; (*env)->SetIntArrayRegion(env, a8, 0, 1, &v); }
+    (void)cls;
+    return r;
+}
+
+JNIEXPORT jint JNICALL Java_org_rlx_kt_Native_rlx_1graph_1dyn_1quant_1matmul(JNIEnv* env, jclass cls, jlong a0, jint a1, jint a2, jint a3, jint a4, jintArray a5) {
+    uint32_t o5 = 0;
+    jint r = (jint)rlx_graph_dyn_quant_matmul((RlxGraph*)(intptr_t)a0, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3, (uint32_t)a4, &o5);
+    if (a5) { jint v = (jint)o5; (*env)->SetIntArrayRegion(env, a5, 0, 1, &v); }
     (void)cls;
     return r;
 }

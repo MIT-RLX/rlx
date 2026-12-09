@@ -127,7 +127,7 @@ block_quantize_iq!(
 /// `qw` (one per column, as an imatrix row, applied to every row) — what
 /// `llama-quantize --imatrix` does, byte for byte. Types whose llama.cpp
 /// encoder takes no weights (Q8_0, MXFP4, NVFP4, Q2_0, TQ*, floats) are
-/// encoded as [`crate::quantize`] does.
+/// encoded as [`quantize`](fn@crate::quantize::quantize) does.
 pub fn quantize_weighted(
     src: &[f32],
     dtype: crate::GgmlType,

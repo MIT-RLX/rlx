@@ -4,7 +4,7 @@
 
 //! Whether a graph keeps its arena in one buffer binding — for a caller that
 //! can split its work (tiles, windows) to stay there. Ungated, unlike
-//! [`arena_budget`](crate::arena_budget), so the browser has it.
+//! `arena_budget`, so the browser has it.
 
 use rlx_driver::Device;
 use rlx_ir::Graph;

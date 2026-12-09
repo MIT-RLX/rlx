@@ -1806,7 +1806,7 @@ pub struct MatmulQkvParams {
     pub _p4: u32,
 }
 
-/// `matmul_coop_f32_strided` uniform: C[z] = A[z]·B[z], where element
+/// `matmul_coop_f32_strided` uniform: `C[z] = A[z]·B[z]`, where element
 /// (z, r, c) of A, B and C each lives at
 /// `off + (z / b2)·s0 + (z % b2)·s1 + r·sr + c·sc`. All offsets / strides are
 /// f32 elements, offsets relative to the bind window. 80 bytes.

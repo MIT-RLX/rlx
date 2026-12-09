@@ -283,7 +283,7 @@ pub fn is_folded(node: &rlx_ir::Node) -> bool {
 
 /// `Op::Custom` name of a rank-5 `FusedConvBiasAct` (same inputs, same
 /// output) whose store applies LeakyReLU, `max(v, α·v)`; see
-/// [`fold_conv_activation`]. Attrs: stride, padding, dilation (3 each),
+/// `fold_conv_activation`. Attrs: stride, padding, dilation (3 each),
 /// groups, α bits.
 pub const CONV3D_LEAKY: &str = "rlx_wgpu.conv3d_leaky";
 
@@ -373,7 +373,7 @@ pub const ARGMAX_ACT: u32 = 0xFFFE;
 /// `Op::Custom` name of a 1×1×1 conv3d (a rank-5 `FusedConvBiasAct`'s or a
 /// `Conv3d`'s inputs) and the `ArgMax` over its channels that was its only
 /// reader; the output is the argmax's. Attrs as [`CONV3D_LEAKY`]'s, without α.
-/// See [`fold_conv_argmax`].
+/// See `fold_conv_argmax`.
 pub const CONV3D_ARGMAX: &str = "rlx_wgpu.conv3d_argmax";
 
 /// `Op::Custom` name of a PReLU with one slope, `x` where `x ≥ 0`, else `α·x`
@@ -393,7 +393,7 @@ pub const PRELU_TENSOR_OP: u32 = 0xFFFE;
 /// Run each PReLU [`rlx_ir::match_prelu`] finds — [`Graph::prelu`]'s
 /// `max(x, 0) + a·min(x, 0)`, the ONNX importer's `relu(x) − a·relu(−x)` —
 /// as one [`PRELU`], when nothing else reads its interior: a constant slope
-/// as the op's attribute (which [`fold_conv_input_prelu`] can take into a
+/// as the op's attribute (which `fold_conv_input_prelu` can take into a
 /// conv's loads), any other slope — a scalar, or one value per channel of a
 /// learned weight — as its second input. Four or five full-size passes
 /// become one, the same values (each output is `x` or `a·x` either way).
@@ -527,7 +527,7 @@ pub const CONV3D_TOPK: &str = "rlx_wgpu.conv3d_topk";
 /// the positions of `x`'s window maxima — maxed with `x` itself, in one pass:
 /// the max-pool backward kernel takes the `max` in its store (the binary
 /// kernel's `max`, so the same values). Inputs `x`, `dy`; attrs: kernel,
-/// stride, padding (3 each). See [`fold_unpool_max`].
+/// stride, padding (3 each). See `fold_unpool_max`.
 pub const UNPOOL_MAX: &str = "rlx_wgpu.unpool_max";
 
 /// `(kernel, stride, padding, max with x)` of a `MaxPool3dBackward` or an
@@ -639,9 +639,9 @@ fn fold_unpool_max(g: Graph) -> Graph {
 /// element-wise op on either side of it folded in:
 ///
 /// * flag bit 0: its input read through a PReLU of one slope, applied as each
-///   value is loaded (`Conv3dParams::in_prelu`; [`fold_conv_input_prelu`]);
+///   value is loaded (`Conv3dParams::in_prelu`; `fold_conv_input_prelu`);
 /// * flag bit 1: its output the elementwise `max` with a fourth input of its
-///   shape, taken in the store (`Conv3dParams::res_max`; [`fold_conv_max`]).
+///   shape, taken in the store (`Conv3dParams::res_max`; `fold_conv_max`).
 ///
 /// The folded tensors are never written or read. Inputs `x` (the PReLU's
 /// input), `w`, `b`, and the `max`'s other operand; attrs: stride, padding,
@@ -1134,7 +1134,7 @@ fn fold_conv_argmax(g: Graph) -> Graph {
 }
 
 /// `Op::Custom` name of an `Op::GroupNorm` (same inputs, same output) that
-/// applies an activation in its write-back; see [`fold_norm_activation`].
+/// applies an activation in its write-back; see `fold_norm_activation`.
 pub const GROUP_NORM_ACT: &str = "rlx_wgpu.group_norm_act";
 
 /// `(num_groups, eps, activation)` of a group norm: an `Op::GroupNorm`, or a
@@ -1395,7 +1395,7 @@ pub fn collapse_reshapes(graph: Graph) -> Graph {
 /// instead of from the full-size copy the `Expand` materialises.
 ///
 /// `binary_main.wgsl` already indexes each operand through `(i / rep) % len`
-/// (see [`WgpuPolicy::binary_broadcast_native`]), but graphs arrive with the
+/// (see `WgpuPolicy::binary_broadcast_native`), but graphs arrive with the
 /// broadcasts spelled out: a batch-norm writes `expand(gamma)` before its
 /// `Mul`, and autodiff emits `expand(expand(g))` for every reduced gradient.
 /// On EEGNet's training step that was 31 of 216 dispatches, each writing a

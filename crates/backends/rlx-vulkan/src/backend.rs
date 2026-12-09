@@ -624,6 +624,10 @@ pub struct VulkanExecutable {
     /// the `matmul_bf16` shader). The runtime wrapper feeds these via
     /// `set_param_bytes` instead of host-widening to f32.
     packed_bf16_params: HashSet<String>,
+    /// I8/U8 params and inputs read only through `Cast`s: stored one f32 lane
+    /// per element like every other dtype, not as packed codes
+    /// (see [`Self::is_lane_int_param`]).
+    lane_int_params: HashSet<String>,
     output_ids: Vec<NodeId>,
     output_dtypes: Vec<DType>,
     desc_pool: vk::DescriptorPool,
@@ -1523,15 +1527,23 @@ impl VulkanExecutable {
         let mut param_ids = HashMap::new();
         let packed_ids = crate::buffer::bf16_packed_matmul_weights(&graph);
         let mut packed_bf16_params = HashSet::new();
+        let lane_ids = crate::buffer::lane_int_params(&graph);
+        let mut lane_int_params = HashSet::new();
         for node in graph.nodes() {
             match &node.op {
                 Op::Input { name } => {
                     input_ids.insert(name.clone(), node.id);
+                    if lane_ids.contains(&node.id) {
+                        lane_int_params.insert(name.clone());
+                    }
                 }
                 Op::Param { name } => {
                     param_ids.insert(name.clone(), node.id);
                     if packed_ids.contains(&node.id) {
                         packed_bf16_params.insert(name.clone());
+                    }
+                    if lane_ids.contains(&node.id) {
+                        lane_int_params.insert(name.clone());
                     }
                 }
                 _ => {}
@@ -1723,6 +1735,7 @@ impl VulkanExecutable {
             input_ids,
             param_ids,
             packed_bf16_params,
+            lane_int_params,
             output_ids,
             output_dtypes,
             desc_pool,
@@ -1776,6 +1789,15 @@ impl VulkanExecutable {
     /// `set_param_bytes` (raw) instead of host-widening to f32.
     pub fn is_packed_bf16_param(&self, name: &str) -> bool {
         self.packed_bf16_params.contains(name)
+    }
+
+    /// Whether `name` is an I8/U8 param or input read only through `Cast`s (e.g.
+    /// `LowerDynQuantMatMul`'s `Cast(w, F32)`). The cast is a lane copy on the
+    /// f32-uniform arena, so such a param must be fed widened to f32 lanes; fed
+    /// as packed codes (what quantized kernels read), the cast would
+    /// reinterpret four code bytes as one float.
+    pub fn is_lane_int_param(&self, name: &str) -> bool {
+        self.lane_int_params.contains(name)
     }
 
     pub fn output_dtypes(&self) -> Vec<DType> {
@@ -6741,8 +6763,11 @@ fn build_schedule(
                 let num_updates = ud[0];
                 let trailing = numel(&ud[1..]);
                 let out_dim = od[0];
-                let (upd_off, idx_off, out_off) =
-                    (binder.off(arena, updates), binder.off(arena, indices), binder.off(arena, out));
+                let (upd_off, idx_off, out_off) = (
+                    binder.off(arena, updates),
+                    binder.off(arena, indices),
+                    binder.off(arena, out),
+                );
                 let push = |mode: Option<u32>| {
                     let p = Push::default()
                         .u(out_dim as u32)

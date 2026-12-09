@@ -649,7 +649,11 @@ fn einsum_as_matmul(m: &mut HirMut<'_>, equation: &str, inputs: &[HirNodeId]) ->
     }
     let (lhs, out) = eq.split_once("->")?;
     let (ta, tb) = lhs.split_once(',')?;
-    let (a, b, o): (Vec<char>, Vec<char>, Vec<char>) = (ta.chars().collect(), tb.chars().collect(), out.chars().collect());
+    let (a, b, o): (Vec<char>, Vec<char>, Vec<char>) = (
+        ta.chars().collect(),
+        tb.chars().collect(),
+        out.chars().collect(),
+    );
     let unique = |t: &[char]| t.iter().collect::<std::collections::HashSet<_>>().len() == t.len();
     if !unique(&a) || !unique(&b) || !unique(&o) {
         return None;
@@ -662,7 +666,8 @@ fn einsum_as_matmul(m: &mut HirMut<'_>, equation: &str, inputs: &[HirNodeId]) ->
         if let Some(i) = a.iter().position(|&x| x == c) {
             sa.dim(i).unwrap_static()
         } else {
-            sb.dim(b.iter().position(|&x| x == c).unwrap()).unwrap_static()
+            sb.dim(b.iter().position(|&x| x == c).unwrap())
+                .unwrap_static()
         }
     };
     let (mut batch, mut mm_, mut nn, mut kk) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -686,7 +691,10 @@ fn einsum_as_matmul(m: &mut HirMut<'_>, equation: &str, inputs: &[HirNodeId]) ->
     }
     // Shared labels must agree in size.
     for &c in batch.iter().chain(&kk) {
-        let (ia, ib) = (a.iter().position(|&x| x == c)?, b.iter().position(|&x| x == c)?);
+        let (ia, ib) = (
+            a.iter().position(|&x| x == c)?,
+            b.iter().position(|&x| x == c)?,
+        );
         if sa.dim(ia).unwrap_static() != sb.dim(ib).unwrap_static() {
             return None;
         }
@@ -694,29 +702,51 @@ fn einsum_as_matmul(m: &mut HirMut<'_>, equation: &str, inputs: &[HirNodeId]) ->
     let prod = |l: &[char]| l.iter().map(|&c| size(c)).product::<usize>();
     let (bs, ms, ns, ks) = (prod(&batch), prod(&mm_), prod(&nn), prod(&kk));
     let perm_of = |term: &[char], order: &[char]| -> Vec<usize> {
-        order.iter().map(|c| term.iter().position(|x| x == c).unwrap()).collect()
+        order
+            .iter()
+            .map(|c| term.iter().position(|x| x == c).unwrap())
+            .collect()
     };
     let identity = |p: &[usize]| p.iter().enumerate().all(|(i, &v)| i == v);
     // A -> [batch, M, K]
     let a_order: Vec<char> = batch.iter().chain(&mm_).chain(&kk).copied().collect();
     let pa = perm_of(&a, &a_order);
-    let at = if identity(&pa) { inputs[0] } else { m.transpose_(inputs[0], pa) };
+    let at = if identity(&pa) {
+        inputs[0]
+    } else {
+        m.transpose_(inputs[0], pa)
+    };
     let a3 = m.reshape_(at, vec![bs as i64, ms as i64, ks as i64]);
     // B -> [batch, K, N]
     let b_order: Vec<char> = batch.iter().chain(&kk).chain(&nn).copied().collect();
     let pb = perm_of(&b, &b_order);
-    let bt = if identity(&pb) { inputs[1] } else { m.transpose_(inputs[1], pb) };
+    let bt = if identity(&pb) {
+        inputs[1]
+    } else {
+        m.transpose_(inputs[1], pb)
+    };
     let b3 = m.reshape_(bt, vec![bs as i64, ks as i64, ns as i64]);
     let prod3 = m.mm(a3, b3); // [batch, M, N]
     // -> [batch dims..., M dims..., N dims...] -> output order.
     let mid: Vec<char> = batch.iter().chain(&mm_).chain(&nn).copied().collect();
     let mid_dims: Vec<i64> = mid.iter().map(|&c| size(c) as i64).collect();
-    let expanded = m.reshape_(prod3, if mid_dims.is_empty() { vec![1] } else { mid_dims });
+    let expanded = m.reshape_(
+        prod3,
+        if mid_dims.is_empty() {
+            vec![1]
+        } else {
+            mid_dims
+        },
+    );
     if mid.is_empty() {
         return Some(expanded);
     }
     let po = perm_of(&mid, &o);
-    Some(if identity(&po) { expanded } else { m.transpose_(expanded, po) })
+    Some(if identity(&po) {
+        expanded
+    } else {
+        m.transpose_(expanded, po)
+    })
 }
 
 /// Static Einsum output shape from the equation + concrete input dims. Mirrors the
@@ -946,8 +976,18 @@ pub(super) fn lower_resize(
     // `align_corners` bilinear; AnyCalib's DINOv2 position embeddings are
     // `half_pixel` bicubic.
     let cubic = mode == "cubic";
-    let antialias = node.attrs.get("antialias").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
-    let exclude_outside = node.attrs.get("exclude_outside").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+    let antialias = node
+        .attrs
+        .get("antialias")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        != 0;
+    let exclude_outside = node
+        .attrs
+        .get("exclude_outside")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        != 0;
     if (mode == "linear" || mode == "bilinear" || (cubic && !exclude_outside))
         && !antialias
         && in_s.rank() == 4
@@ -964,7 +1004,11 @@ pub(super) fn lower_resize(
             .and_then(|v| v.as_str())
             .unwrap_or("half_pixel")
             .to_string();
-        let a = node.attrs.get("cubic_coeff_a").and_then(|v| v.as_f64()).unwrap_or(-0.75);
+        let a = node
+            .attrs
+            .get("cubic_coeff_a")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(-0.75);
         let kernel = |x: f64| -> f64 {
             let x = x.abs();
             if x <= 1.0 {
@@ -985,50 +1029,73 @@ pub(super) fn lower_resize(
             .and_then(|s| eval_f32_const(ctx, s, 0))
             .filter(|v| v.len() == 4 && v.iter().all(|&x| x > 0.0));
         // Per tap: (source index, weight) for every output index.
-        let taps = |len_in: usize, len_out: usize, scale: Option<f32>| -> Vec<(Vec<i64>, Vec<f32>)> {
-            let n_taps = if cubic { 4 } else { 2 };
-            let mut t = vec![(Vec::with_capacity(len_out), Vec::with_capacity(len_out)); n_taps];
-            let clampi = |i: i64| i.clamp(0, len_in as i64 - 1);
-            // Input pixels per output pixel.
-            let ratio = scale.map(|s| 1.0 / s as f64).unwrap_or(len_in as f64 / len_out as f64);
-            for o in 0..len_out {
-                let (fi, fo) = (len_in as f64, len_out as f64);
-                let src = match ctm.as_str() {
-                    "align_corners" => {
-                        if len_out > 1 { o as f64 * (fi - 1.0) / (fo - 1.0) } else { 0.0 }
+        let taps =
+            |len_in: usize, len_out: usize, scale: Option<f32>| -> Vec<(Vec<i64>, Vec<f32>)> {
+                let n_taps = if cubic { 4 } else { 2 };
+                let mut t =
+                    vec![(Vec::with_capacity(len_out), Vec::with_capacity(len_out)); n_taps];
+                let clampi = |i: i64| i.clamp(0, len_in as i64 - 1);
+                // Input pixels per output pixel.
+                let ratio = scale
+                    .map(|s| 1.0 / s as f64)
+                    .unwrap_or(len_in as f64 / len_out as f64);
+                for o in 0..len_out {
+                    let (fi, fo) = (len_in as f64, len_out as f64);
+                    let src = match ctm.as_str() {
+                        "align_corners" => {
+                            if len_out > 1 {
+                                o as f64 * (fi - 1.0) / (fo - 1.0)
+                            } else {
+                                0.0
+                            }
+                        }
+                        "asymmetric" => o as f64 * ratio,
+                        "pytorch_half_pixel" if len_out == 1 => 0.0,
+                        _ => (o as f64 + 0.5) * ratio - 0.5,
+                    };
+                    if cubic {
+                        let x0 = src.floor();
+                        let f = src - x0;
+                        for (k, off) in [-1i64, 0, 1, 2].into_iter().enumerate() {
+                            t[k].0.push(clampi(x0 as i64 + off));
+                            t[k].1.push(kernel(f - off as f64) as f32);
+                        }
+                    } else {
+                        let src = src.clamp(0.0, (len_in - 1) as f64);
+                        let lo = src.floor() as i64;
+                        let f = (src - lo as f64) as f32;
+                        t[0].0.push(lo);
+                        t[0].1.push(1.0 - f);
+                        t[1].0.push((lo + 1).min(len_in as i64 - 1));
+                        t[1].1.push(f);
                     }
-                    "asymmetric" => o as f64 * ratio,
-                    "pytorch_half_pixel" if len_out == 1 => 0.0,
-                    _ => (o as f64 + 0.5) * ratio - 0.5,
-                };
-                if cubic {
-                    let x0 = src.floor();
-                    let f = src - x0;
-                    for (k, off) in [-1i64, 0, 1, 2].into_iter().enumerate() {
-                        t[k].0.push(clampi(x0 as i64 + off));
-                        t[k].1.push(kernel(f - off as f64) as f32);
-                    }
-                } else {
-                    let src = src.clamp(0.0, (len_in - 1) as f64);
-                    let lo = src.floor() as i64;
-                    let f = (src - lo as f64) as f32;
-                    t[0].0.push(lo);
-                    t[0].1.push(1.0 - f);
-                    t[1].0.push((lo + 1).min(len_in as i64 - 1));
-                    t[1].1.push(f);
                 }
-            }
-            t
-        };
+                t
+            };
         let i64c = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let f32c = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         // One separable pass along axis 1 of `src` ([rows, len_in, cols]).
-        let pass = |m: &mut HirMut<'_>, src: HirNodeId, rows: usize, len_in: usize, len_out: usize, cols: usize, scale: Option<f32>| -> HirNodeId {
+        let pass = |m: &mut HirMut<'_>,
+                    src: HirNodeId,
+                    rows: usize,
+                    len_in: usize,
+                    len_out: usize,
+                    cols: usize,
+                    scale: Option<f32>|
+         -> HirNodeId {
             let s = Shape::new(&[rows, len_out, cols], DType::F32);
             let mut acc: Option<HirNodeId> = None;
             for (idx, w) in taps(len_in, len_out, scale) {
-                let idx_id = m.add_node(Op::Constant { data: i64c(&idx) }, vec![], Shape::new(&[len_out], DType::I64));
-                let w_id = m.add_node(Op::Constant { data: f32c(&w) }, vec![], Shape::new(&[1, len_out, 1], DType::F32));
+                let idx_id = m.add_node(
+                    Op::Constant { data: i64c(&idx) },
+                    vec![],
+                    Shape::new(&[len_out], DType::I64),
+                );
+                let w_id = m.add_node(
+                    Op::Constant { data: f32c(&w) },
+                    vec![],
+                    Shape::new(&[1, len_out, 1], DType::F32),
+                );
                 let g = m.add_node(Op::Gather { axis: 1 }, vec![src, idx_id], s.clone());
                 let p = m.add_node(Op::Binary(BinaryOp::Mul), vec![g, w_id], s.clone());
                 acc = Some(match acc {
@@ -1045,7 +1112,15 @@ pub(super) fn lower_resize(
         // Pass 2: along H on [N*C, H_in, W_out].
         let nc = n * c;
         let cube = m.reshape_(wpass, vec![nc as i64, h_in as i64, w_out as i64]);
-        let hpass = pass(m, cube, nc, h_in, h_out, w_out, scales.as_ref().map(|s| s[2]));
+        let hpass = pass(
+            m,
+            cube,
+            nc,
+            h_in,
+            h_out,
+            w_out,
+            scales.as_ref().map(|s| s[2]),
+        );
         let up = m.reshape_(hpass, vec![n as i64, c as i64, h_out as i64, w_out as i64]);
         let id = nchw_to_ncl_if_needed(m, up, &out_s_final);
         ctx.env.insert(node.outputs[0].clone(), id);

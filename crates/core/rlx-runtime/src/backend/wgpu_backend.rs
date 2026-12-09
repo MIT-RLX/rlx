@@ -227,9 +227,9 @@ impl ExecutableGraph for WgpuExecutableWrapper {
                     .iter()
                     .map(|&x| x as f32)
                     .collect(),
-                rlx_ir::DType::U8 | rlx_ir::DType::I8 | rlx_ir::DType::Bool => {
-                    data.iter().map(|&b| b as f32).collect()
-                }
+                rlx_ir::DType::U8 | rlx_ir::DType::Bool => data.iter().map(|&b| b as f32).collect(),
+                // Signed: `0x9c` is -100, not 156.
+                rlx_ir::DType::I8 => data.iter().map(|&b| b as i8 as f32).collect(),
                 other => {
                     panic!("rlx-wgpu run_typed: input '{name}' dtype {other:?} unsupported")
                 }

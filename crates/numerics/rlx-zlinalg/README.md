@@ -27,3 +27,6 @@ assert!(s.s[0] >= s.s[1]);
 Results agree with NumPy to rounding (about 1e-15 relative for well
 conditioned matrices), checked against NumPy references in
 `tests/numpy_reference.rs`; they are not bit-for-bit.
+## License
+
+MIT OR Apache-2.0.

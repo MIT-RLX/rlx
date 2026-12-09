@@ -220,6 +220,8 @@ defmodule Rlx.Native do
   def rlx_graph_gelu_approx(_a0, _a1), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_silu(_a0, _a1), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_relu(_a0, _a1), do: :erlang.nif_error(:not_loaded)
+  def rlx_graph_prelu(_a0, _a1, _a2), do: :erlang.nif_error(:not_loaded)
+  def rlx_graph_prelu_scalar(_a0, _a1, _a2), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_exp(_a0, _a1), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_sqrt(_a0, _a1), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_neg(_a0, _a1), do: :erlang.nif_error(:not_loaded)
@@ -321,6 +323,7 @@ defmodule Rlx.Native do
   def rlx_graph_dequant_grouped_matmul_packed(_a0, _a1, _a2, _a3, _a4, _a5), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_dequant_matmul_nvfp4(_a0, _a1, _a2, _a3, _a4, _a5), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_q_matmul(_a0, _a1, _a2, _a3, _a4, _a5, _a6, _a7), do: :erlang.nif_error(:not_loaded)
+  def rlx_graph_dyn_quant_matmul(_a0, _a1, _a2, _a3, _a4), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_synth_matmul(_a0, _a1, _a2, _a3, _a4, _a5), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_spline_activation(_a0, _a1, _a2, _a3, _a4, _a5), do: :erlang.nif_error(:not_loaded)
   def rlx_graph_vector_quantize(_a0, _a1, _a2, _a3), do: :erlang.nif_error(:not_loaded)
@@ -940,6 +943,21 @@ defmodule Rlx.Graph do
     S.unwrap(Rlx.Native.rlx_graph_relu(this, x))
   end
 
+  @doc """
+  PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+  per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+  """
+  def prelu(this, x, slope) do
+    S.unwrap(Rlx.Native.rlx_graph_prelu(this, x, slope))
+  end
+
+  @doc """
+  [`prelu`] with one constant slope.
+  """
+  def prelu_scalar(this, x, slope) do
+    S.unwrap(Rlx.Native.rlx_graph_prelu_scalar(this, x, slope))
+  end
+
   def exp(this, x) do
     S.unwrap(Rlx.Native.rlx_graph_exp(this, x))
   end
@@ -1551,6 +1569,15 @@ defmodule Rlx.Graph do
   """
   def q_matmul(this, x, w, bias, x_zp, w_zp, out_zp, mult) do
     S.unwrap(Rlx.Native.rlx_graph_q_matmul(this, x, w, bias, x_zp, w_zp, out_zp, mult))
+  end
+
+  @doc """
+  Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+  levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+  """
+  def dyn_quant_matmul(this, x, w, w_scale, opts \\ []) do
+    o = S.opts(opts, [bias: nil])
+    S.unwrap(Rlx.Native.rlx_graph_dyn_quant_matmul(this, x, w, w_scale, (o.bias || S.none())))
   end
 
   @doc """

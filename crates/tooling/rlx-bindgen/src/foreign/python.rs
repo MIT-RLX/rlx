@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Python (ctypes): the structures, the callback types, the functions'
 //! signatures, and a wrapper per function marshaling by kind (`str` in,
 //! `str` and `list[str]` out).

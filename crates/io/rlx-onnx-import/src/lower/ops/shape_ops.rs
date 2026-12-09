@@ -406,7 +406,11 @@ pub(super) fn lower_gather_elements(
     }
     // Output has the index tensor's dims but the DATA's dtype (declaring the
     // i64 index dtype made f32 gathers read back as integer garbage).
-    let gathered = m.add_node(Op::GatherElements { axis }, vec![data, idx], is.clone().with_dtype(ds.dtype()));
+    let gathered = m.add_node(
+        Op::GatherElements { axis },
+        vec![data, idx],
+        is.clone().with_dtype(ds.dtype()),
+    );
     let out = if orig_out_dims.len() != is.rank() {
         m.reshape_(gathered, orig_out_dims)
     } else {
@@ -728,11 +732,22 @@ pub(super) fn lower_slice(
             // Keep the sliced tensor's dtype: a float `Range` slice (ALIKED's
             // `Range(0., W)[-1:]`) folded to an i64 constant fed i64 bits into a
             // float division downstream.
-            let src_dt = ctx.env.get(node.inputs[0].as_str()).map(|&id| m.shape(id).dtype());
+            let src_dt = ctx
+                .env
+                .get(node.inputs[0].as_str())
+                .map(|&id| m.shape(id).dtype());
             let (bytes, dt): (Vec<u8>, DType) = if src_dt == Some(DType::F32) {
-                (data.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect(), DType::F32)
+                (
+                    data.iter()
+                        .flat_map(|&v| (v as f32).to_le_bytes())
+                        .collect(),
+                    DType::F32,
+                )
             } else {
-                (data.iter().flat_map(|v| v.to_le_bytes()).collect(), DType::I64)
+                (
+                    data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    DType::I64,
+                )
             };
             let id = m.add_node(Op::Constant { data: bytes }, vec![], Shape::new(&shp, dt));
             ctx.env.insert(node.outputs[0].clone(), id);

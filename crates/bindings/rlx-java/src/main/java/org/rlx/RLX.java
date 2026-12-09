@@ -1123,6 +1123,29 @@ public final class RLX {
             }
         }
 
+        /**
+         * PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+         * per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+         */
+        public int prelu(int x, int slope) {
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment o0 = a.allocate(4);
+                Support.check((int) Support.call("rlx_graph_prelu", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS), h, x, slope, o0));
+                return o0.get(JAVA_INT, 0);
+            }
+        }
+
+        /**
+         * [`prelu`] with one constant slope.
+         */
+        public int preluScalar(int x, float slope) {
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment o0 = a.allocate(4);
+                Support.check((int) Support.call("rlx_graph_prelu_scalar", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_FLOAT, ADDRESS), h, x, slope, o0));
+                return o0.get(JAVA_INT, 0);
+            }
+        }
+
         public int exp(int x) {
             try (Arena a = Arena.ofConfined()) {
                 MemorySegment o0 = a.allocate(4);
@@ -2776,6 +2799,31 @@ public final class RLX {
             try (Arena a = Arena.ofConfined()) {
                 MemorySegment o0 = a.allocate(4);
                 Support.check((int) Support.call("rlx_graph_q_matmul", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_FLOAT, ADDRESS), h, x, w, bias, xZp, wZp, outZp, mult, o0));
+                return o0.get(JAVA_INT, 0);
+            }
+        }
+
+        /** The optional parameters of dyn_quant_matmul, at their defaults. */
+        public static final class DynQuantMatmulOpts {
+            public Integer bias = null;
+            public DynQuantMatmulOpts bias(Integer v) { this.bias = v; return this; }
+        }
+
+        /**
+         * Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+         * levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+         */
+        public int dynQuantMatmul(int x, int w, int wScale) { return dynQuantMatmul(x, w, wScale, (DynQuantMatmulOpts) null); }
+
+        /**
+         * Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+         * levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+         */
+        public int dynQuantMatmul(int x, int w, int wScale, DynQuantMatmulOpts opts) {
+            if (opts == null) opts = new DynQuantMatmulOpts();
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment o0 = a.allocate(4);
+                Support.check((int) Support.call("rlx_graph_dyn_quant_matmul", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS), h, x, w, wScale, (opts.bias == null ? NONE : opts.bias), o0));
                 return o0.get(JAVA_INT, 0);
             }
         }

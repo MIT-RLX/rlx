@@ -176,3 +176,6 @@ the repository. A small sample: read the shape, not the points.
 
 The digit first shows at layer 22 and levels off; 11 of 45 answers have every
 digit right.
+## License
+
+MIT OR Apache-2.0.

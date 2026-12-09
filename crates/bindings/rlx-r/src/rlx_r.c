@@ -2470,6 +2470,30 @@ SEXP R_rlx_graph_relu(SEXP a0, SEXP a1) {
     return out;
 }
 
+SEXP R_rlx_graph_prelu(SEXP a0, SEXP a1, SEXP a2) {
+    uint32_t o3 = 0;
+    int32_t rc = rlx_graph_prelu((RlxGraph*)rlx_r_ptr(a0), (uint32_t)rlx_r_number(a1), (uint32_t)rlx_r_number(a2), &o3);
+    SEXP out = PROTECT(allocVector(VECSXP, 2));
+    SET_VECTOR_ELT(out, 0, ScalarInteger(rc));
+    if (rc == RLX_OK) {
+        SET_VECTOR_ELT(out, 1, ScalarReal((double)o3));
+    }
+    UNPROTECT(1);
+    return out;
+}
+
+SEXP R_rlx_graph_prelu_scalar(SEXP a0, SEXP a1, SEXP a2) {
+    uint32_t o3 = 0;
+    int32_t rc = rlx_graph_prelu_scalar((RlxGraph*)rlx_r_ptr(a0), (uint32_t)rlx_r_number(a1), (float)asReal(a2), &o3);
+    SEXP out = PROTECT(allocVector(VECSXP, 2));
+    SET_VECTOR_ELT(out, 0, ScalarInteger(rc));
+    if (rc == RLX_OK) {
+        SET_VECTOR_ELT(out, 1, ScalarReal((double)o3));
+    }
+    UNPROTECT(1);
+    return out;
+}
+
 SEXP R_rlx_graph_exp(SEXP a0, SEXP a1) {
     uint32_t o2 = 0;
     int32_t rc = rlx_graph_exp((RlxGraph*)rlx_r_ptr(a0), (uint32_t)rlx_r_number(a1), &o2);
@@ -3686,6 +3710,18 @@ SEXP R_rlx_graph_q_matmul(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, 
     return out;
 }
 
+SEXP R_rlx_graph_dyn_quant_matmul(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4) {
+    uint32_t o5 = 0;
+    int32_t rc = rlx_graph_dyn_quant_matmul((RlxGraph*)rlx_r_ptr(a0), (uint32_t)rlx_r_number(a1), (uint32_t)rlx_r_number(a2), (uint32_t)rlx_r_number(a3), (uint32_t)rlx_r_number(a4), &o5);
+    SEXP out = PROTECT(allocVector(VECSXP, 2));
+    SET_VECTOR_ELT(out, 0, ScalarInteger(rc));
+    if (rc == RLX_OK) {
+        SET_VECTOR_ELT(out, 1, ScalarReal((double)o5));
+    }
+    UNPROTECT(1);
+    return out;
+}
+
 SEXP R_rlx_graph_synth_matmul(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5) {
     uint32_t o6 = 0;
     int32_t rc = rlx_graph_synth_matmul((RlxGraph*)rlx_r_ptr(a0), (uint32_t)rlx_r_number(a1), (uint32_t)rlx_r_number(a2), (uint32_t)rlx_r_number(a3), (uint32_t)rlx_r_number(a4), (uint32_t)rlx_r_number(a5), &o6);
@@ -4806,6 +4842,8 @@ static const R_CallMethodDef CALLS[] = {
     {"R_rlx_graph_gelu_approx", (DL_FUNC)&R_rlx_graph_gelu_approx, 2},
     {"R_rlx_graph_silu", (DL_FUNC)&R_rlx_graph_silu, 2},
     {"R_rlx_graph_relu", (DL_FUNC)&R_rlx_graph_relu, 2},
+    {"R_rlx_graph_prelu", (DL_FUNC)&R_rlx_graph_prelu, 3},
+    {"R_rlx_graph_prelu_scalar", (DL_FUNC)&R_rlx_graph_prelu_scalar, 3},
     {"R_rlx_graph_exp", (DL_FUNC)&R_rlx_graph_exp, 2},
     {"R_rlx_graph_sqrt", (DL_FUNC)&R_rlx_graph_sqrt, 2},
     {"R_rlx_graph_neg", (DL_FUNC)&R_rlx_graph_neg, 2},
@@ -4907,6 +4945,7 @@ static const R_CallMethodDef CALLS[] = {
     {"R_rlx_graph_dequant_grouped_matmul_packed", (DL_FUNC)&R_rlx_graph_dequant_grouped_matmul_packed, 6},
     {"R_rlx_graph_dequant_matmul_nvfp4", (DL_FUNC)&R_rlx_graph_dequant_matmul_nvfp4, 6},
     {"R_rlx_graph_q_matmul", (DL_FUNC)&R_rlx_graph_q_matmul, 8},
+    {"R_rlx_graph_dyn_quant_matmul", (DL_FUNC)&R_rlx_graph_dyn_quant_matmul, 5},
     {"R_rlx_graph_synth_matmul", (DL_FUNC)&R_rlx_graph_synth_matmul, 6},
     {"R_rlx_graph_spline_activation", (DL_FUNC)&R_rlx_graph_spline_activation, 6},
     {"R_rlx_graph_vector_quantize", (DL_FUNC)&R_rlx_graph_vector_quantize, 4},

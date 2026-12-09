@@ -585,6 +585,27 @@ int32_t rlx_graph_silu(RlxGraph* graph, uint32_t x, uint32_t* ret);
 
 int32_t rlx_graph_relu(RlxGraph* graph, uint32_t x, uint32_t* ret);
 
+/*
+ * PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+ * per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+ */
+int32_t rlx_graph_prelu(
+    RlxGraph* graph,
+    uint32_t x,
+    uint32_t slope,
+    uint32_t* ret
+);
+
+/*
+ * [`prelu`] with one constant slope.
+ */
+int32_t rlx_graph_prelu_scalar(
+    RlxGraph* graph,
+    uint32_t x,
+    float slope,
+    uint32_t* ret
+);
+
 int32_t rlx_graph_exp(RlxGraph* graph, uint32_t x, uint32_t* ret);
 
 int32_t rlx_graph_sqrt(RlxGraph* graph, uint32_t x, uint32_t* ret);
@@ -1814,6 +1835,21 @@ int32_t rlx_graph_q_matmul(
     int32_t w_zp,
     int32_t out_zp,
     float mult,
+    uint32_t* ret
+);
+
+/*
+ * Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+ * levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+ *
+ * - `bias`: a node id, or `RLX_NONE` (default None)
+ */
+int32_t rlx_graph_dyn_quant_matmul(
+    RlxGraph* graph,
+    uint32_t x,
+    uint32_t w,
+    uint32_t w_scale,
+    uint32_t bias,
     uint32_t* ret
 );
 

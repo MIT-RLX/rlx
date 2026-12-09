@@ -1864,7 +1864,9 @@ fn extend_onnx_duration_epilogue_liveness(
 /// runtime-carry input (`__onnx_import__/duration_carry`).
 fn graph_has_onnx_duration_loop(graph: &Graph) -> bool {
     graph.nodes().iter().any(|node| match &node.op {
-        Op::Custom { name, .. } => name == "onnx.ConcatFromSequence" || name == "onnx.KittenConcatFromSequence",
+        Op::Custom { name, .. } => {
+            name == "onnx.ConcatFromSequence" || name == "onnx.KittenConcatFromSequence"
+        }
         Op::Param { name } | Op::Input { name } => name.contains("duration_carry"),
         _ => false,
     })
@@ -1981,7 +1983,7 @@ pub struct MemoryPlanOptions {
     pub fold_ffts: bool,
     /// When true, hold a one-row GGUF matmul's activation until the product or
     /// residual add a backend may fuse it into — see
-    /// [`extend_decode_mlp_operand_liveness`]. Off by default.
+    /// `extend_decode_mlp_operand_liveness`. Off by default.
     pub hold_decode_mlp_operands: bool,
     /// When true, do not reserve arena for the weight transposes a backend
     /// reads in place with a transposed GEMM — see
@@ -3607,12 +3609,20 @@ mod tests {
         for _ in 0..32 {
             t = g.binary(BinaryOp::Add, t, x, Shape::new(&[n], f));
         }
-        let idx = g.add_node(Op::Cast { to: DType::I64 }, vec![t], Shape::new(&[n], DType::I64));
+        let idx = g.add_node(
+            Op::Cast { to: DType::I64 },
+            vec![t],
+            Shape::new(&[n], DType::I64),
+        );
         g.set_outputs(vec![idx]);
         let plan = plan_memory_native_in_order(&g, 64);
         // 32 chained f32 activations of 256 KiB: with reuse a handful of slots
         // suffice; without it the arena would hold all 32 (8 MiB).
-        assert!(plan.arena_size < 8 * n * 4, "arena {} bytes: slots are not reused", plan.arena_size);
+        assert!(
+            plan.arena_size < 8 * n * 4,
+            "arena {} bytes: slots are not reused",
+            plan.arena_size
+        );
     }
 
     /// The reader index answers the matmul-fold question exactly as the

@@ -82,6 +82,10 @@ fn run(device: Device) -> Vec<f32> {
 
 #[test]
 fn broadcast_binaries_match_cpu() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        eprintln!("[rlx-cuda broadcast_binaries_match_cpu] no CUDA device — skipping");
+        return;
+    }
     let want = run(Device::Cpu);
     let got = run(Device::Cuda);
     let err = got

@@ -2138,6 +2138,25 @@ function relu(self::Graph, x)
     _out0[]
 end
 
+"""
+PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+"""
+function prelu(self::Graph, x, slope)
+    _out0 = Ref{UInt32}(0)
+    _check(@ccall gc_safe=true librlx.rlx_graph_prelu(self.handle::Ptr{Cvoid}, x::UInt32, slope::UInt32, _out0::Ptr{UInt32})::Int32)
+    _out0[]
+end
+
+"""
+[`prelu`] with one constant slope.
+"""
+function prelu_scalar(self::Graph, x, slope)
+    _out0 = Ref{UInt32}(0)
+    _check(@ccall gc_safe=true librlx.rlx_graph_prelu_scalar(self.handle::Ptr{Cvoid}, x::UInt32, slope::Cfloat, _out0::Ptr{UInt32})::Int32)
+    _out0[]
+end
+
 function exp(self::Graph, x)
     _out0 = Ref{UInt32}(0)
     _check(@ccall gc_safe=true librlx.rlx_graph_exp(self.handle::Ptr{Cvoid}, x::UInt32, _out0::Ptr{UInt32})::Int32)
@@ -2948,6 +2967,16 @@ INT8-arithmetic matmul: i8 in, i32 bias, i8 out; `mult = x_scale·w_scale/out_sc
 function q_matmul(self::Graph, x, w, bias, x_zp, w_zp, out_zp, mult)
     _out0 = Ref{UInt32}(0)
     _check(@ccall gc_safe=true librlx.rlx_graph_q_matmul(self.handle::Ptr{Cvoid}, x::UInt32, w::UInt32, bias::UInt32, x_zp::Int32, w_zp::Int32, out_zp::Int32, mult::Cfloat, _out0::Ptr{UInt32})::Int32)
+    _out0[]
+end
+
+"""
+Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+"""
+function dyn_quant_matmul(self::Graph, x, w, w_scale; bias=nothing)
+    _out0 = Ref{UInt32}(0)
+    _check(@ccall gc_safe=true librlx.rlx_graph_dyn_quant_matmul(self.handle::Ptr{Cvoid}, x::UInt32, w::UInt32, w_scale::UInt32, (bias === nothing ? NONE : bias)::UInt32, _out0::Ptr{UInt32})::Int32)
     _out0[]
 end
 

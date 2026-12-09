@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! C# (P/Invoke): the structures (sequential), the callback types as
 //! delegates, the functions under their C names in `Native`, and a wrapper
 //! per function in `Shared` marshaling by kind (`string` in, `string` and

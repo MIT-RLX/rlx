@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Julia (`ccall`): the structures, the functions under their C names, and
 //! a wrapper per function marshaling by kind (`String` in, `String` and
 //! `Vector{String}` out), the callbacks as `@cfunction` pointers.

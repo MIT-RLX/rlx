@@ -75,6 +75,10 @@ fn conv3d_cudnn_matches_cpu() {
         return;
     }
     rlx_ir::env::unset("RLX_CUDA_NO_CUDNN");
+    // f32 Conv3d times cuDNN against `conv3d_cot` on a shape's first run and
+    // keeps the faster for the process; on this tiny shape that is a coin
+    // toss, so pin the path this test exists to cover.
+    rlx_ir::env::set("RLX_CUDA_CONV3D", "cudnn");
     // Fail (don't silently skip) when CUDA is present but cuDNN is not —
     // that is the path this test exists to cover.
     assert!(
@@ -94,6 +98,7 @@ fn conv3d_cudnn_matches_cpu() {
         .into_iter()
         .next()
         .unwrap();
+    rlx_ir::env::unset("RLX_CUDA_CONV3D");
     assert_eq!(
         last_conv3d_path(),
         Some("cudnn"),

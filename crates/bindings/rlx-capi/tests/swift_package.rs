@@ -119,8 +119,11 @@ fn the_swift_test_suite_passes() {
         .expect("running swift test");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // XCTest's summary is "with 0 failures (0 unexpected)", or with a skip
+    // "with 1 test skipped and 0 failures (0 unexpected)"; the leading space
+    // keeps "10 failures" from matching.
     assert!(
-        out.status.success() && stdout.contains("with 0 failures"),
+        out.status.success() && stdout.contains(" 0 failures (0 unexpected)"),
         "swift test failed:\n{stdout}\n{stderr}"
     );
 }

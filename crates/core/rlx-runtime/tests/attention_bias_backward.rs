@@ -99,5 +99,8 @@ fn bias_mask_gradients_match_finite_differences() {
             worst = worst.max((got - fd).abs() / (fd.abs() + 1e-2));
         }
     }
-    assert!(worst < 2e-2, "bias-mask gradient off finite differences by {worst:.3e}");
+    assert!(
+        worst < 2e-2,
+        "bias-mask gradient off finite differences by {worst:.3e}"
+    );
 }

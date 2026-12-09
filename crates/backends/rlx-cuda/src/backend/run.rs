@@ -268,6 +268,31 @@ impl CudaExecutable {
             if let Some(&id) = self.input_offsets.get(name)
                 && self.arena.has(id)
             {
+                // An I8/U8 slot holds packed codes (`arena_slot_bytes`), as a
+                // param's does, so narrow the f32 values back to bytes; writing
+                // them as f32 lanes overran the slot.
+                if let dt @ (rlx_ir::DType::U8 | rlx_ir::DType::I8) =
+                    self.graph.node(id).shape.dtype()
+                {
+                    let bytes: Vec<u8> = data
+                        .iter()
+                        .map(|&v| {
+                            if dt == rlx_ir::DType::I8 {
+                                v as i8 as u8
+                            } else {
+                                v as u8
+                            }
+                        })
+                        .collect();
+                    let byte_off = self.arena.offset(id);
+                    crate::gguf_host::upload_param_bytes(
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        byte_off,
+                        &bytes,
+                    );
+                    continue;
+                }
                 let off_f32 = self.arena.offset(id) / 4;
                 let mut slot = self
                     .arena

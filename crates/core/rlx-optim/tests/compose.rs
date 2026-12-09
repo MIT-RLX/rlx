@@ -1,12 +1,24 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `Groups` and `Chain` against the hand-written optimizers they compose.
 
 use rlx_optim::{AdamW, Chain, Groups, Lion, Muon, MuonAdamW, OptItem, Optimizer, Piece};
 
 const MAT: [usize; 2] = [3, 4];
 
+/// Pseudo-random values in [-1, 1): an integer hash scaled by a power of two,
+/// so every call site computes the same bits. (`sin` here was 1 ulp off at
+/// call sites LLVM constant-folded — it folds to the correctly rounded value,
+/// Apple's runtime `sinf` is not always — so a "resume" compared against a
+/// "straight run" saw different gradients depending on inlining.)
 fn grad(step: usize, n: usize) -> Vec<f32> {
     (0..n)
-        .map(|i| ((i * 7 + step * 13 + 3) as f32 * 0.37).sin())
+        .map(|i| {
+            let h = ((i * 7 + step * 13 + 3) as u32).wrapping_mul(2_654_435_761) >> 8;
+            h as f32 / (1u32 << 23) as f32 - 1.0
+        })
         .collect()
 }
 

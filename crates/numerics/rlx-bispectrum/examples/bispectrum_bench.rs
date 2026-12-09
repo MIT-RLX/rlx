@@ -7,7 +7,7 @@
 //! one-matmul graph as the per-call runtime floor. The minimum is the
 //! figure least disturbed by other load on the machine.
 //!
-//! `just throttle && cargo run --release -p rlx-bispectrum --features metal,mlx,gpu --example bench [filter]`
+//! `just throttle && cargo run --release -p rlx-bispectrum --features metal,mlx,gpu --example bispectrum_bench [filter]`
 //!
 //! An optional argument restricts the modules to names containing it; each
 //! result is also printed as `csv,<module>,<device>,<min_ms>,<median_ms>`.

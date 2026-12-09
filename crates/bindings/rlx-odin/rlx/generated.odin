@@ -287,6 +287,8 @@ foreign lib {
 	rlx_graph_gelu_approx :: proc(a0: rawptr, a1: u32, a2: rawptr) -> i32 ---
 	rlx_graph_silu :: proc(a0: rawptr, a1: u32, a2: rawptr) -> i32 ---
 	rlx_graph_relu :: proc(a0: rawptr, a1: u32, a2: rawptr) -> i32 ---
+	rlx_graph_prelu :: proc(a0: rawptr, a1: u32, a2: u32, a3: rawptr) -> i32 ---
+	rlx_graph_prelu_scalar :: proc(a0: rawptr, a1: u32, a2: f32, a3: rawptr) -> i32 ---
 	rlx_graph_exp :: proc(a0: rawptr, a1: u32, a2: rawptr) -> i32 ---
 	rlx_graph_sqrt :: proc(a0: rawptr, a1: u32, a2: rawptr) -> i32 ---
 	rlx_graph_neg :: proc(a0: rawptr, a1: u32, a2: rawptr) -> i32 ---
@@ -388,6 +390,7 @@ foreign lib {
 	rlx_graph_dequant_grouped_matmul_packed :: proc(a0: rawptr, a1: u32, a2: u32, a3: u32, a4: cstring, a5: uint, a6: rawptr) -> i32 ---
 	rlx_graph_dequant_matmul_nvfp4 :: proc(a0: rawptr, a1: u32, a2: u32, a3: u32, a4: u32, a5: uint, a6: rawptr) -> i32 ---
 	rlx_graph_q_matmul :: proc(a0: rawptr, a1: u32, a2: u32, a3: u32, a4: i32, a5: i32, a6: i32, a7: f32, a8: rawptr) -> i32 ---
+	rlx_graph_dyn_quant_matmul :: proc(a0: rawptr, a1: u32, a2: u32, a3: u32, a4: u32, a5: rawptr) -> i32 ---
 	rlx_graph_synth_matmul :: proc(a0: rawptr, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: rawptr) -> i32 ---
 	rlx_graph_spline_activation :: proc(a0: rawptr, a1: u32, a2: u32, a3: u32, a4: f32, a5: f32, a6: rawptr) -> i32 ---
 	rlx_graph_vector_quantize :: proc(a0: rawptr, a1: u32, a2: u32, a3: cstring, a4: rawptr, a5: rawptr) -> i32 ---
@@ -2791,6 +2794,25 @@ relu :: proc(self: Graph, x: Node) -> (Node, Error) {
 	return Node(o0), .None
 }
 
+// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+prelu :: proc(self: Graph, x: Node, slope: Node) -> (Node, Error) {
+	o0: u32
+	if rc := rlx_graph_prelu(rawptr(self), u32(x), u32(slope), &o0); rc != 0 {
+		return {}, Error(rc)
+	}
+	return Node(o0), .None
+}
+
+// [`prelu`] with one constant slope.
+prelu_scalar :: proc(self: Graph, x: Node, slope: f32) -> (Node, Error) {
+	o0: u32
+	if rc := rlx_graph_prelu_scalar(rawptr(self), u32(x), slope, &o0); rc != 0 {
+		return {}, Error(rc)
+	}
+	return Node(o0), .None
+}
+
 exp :: proc(self: Graph, x: Node) -> (Node, Error) {
 	o0: u32
 	if rc := rlx_graph_exp(rawptr(self), u32(x), &o0); rc != 0 {
@@ -3823,6 +3845,16 @@ dequant_matmul_nvfp4 :: proc(self: Graph, x: Node, w_q: Node, block_scales: Node
 q_matmul :: proc(self: Graph, x: Node, w: Node, bias: Node, x_zp: int, w_zp: int, out_zp: int, mult: f32) -> (Node, Error) {
 	o0: u32
 	if rc := rlx_graph_q_matmul(rawptr(self), u32(x), u32(w), u32(bias), i32(x_zp), i32(w_zp), i32(out_zp), mult, &o0); rc != 0 {
+		return {}, Error(rc)
+	}
+	return Node(o0), .None
+}
+
+// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+dyn_quant_matmul :: proc(self: Graph, x: Node, w: Node, w_scale: Node, bias: Node = NONE) -> (Node, Error) {
+	o0: u32
+	if rc := rlx_graph_dyn_quant_matmul(rawptr(self), u32(x), u32(w), u32(w_scale), u32(bias), &o0); rc != 0 {
 		return {}, Error(rc)
 	}
 	return Node(o0), .None

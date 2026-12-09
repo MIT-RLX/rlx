@@ -232,6 +232,8 @@ fn C.rlx_graph_gelu(a0 voidptr, a1 u32, a2 voidptr) i32
 fn C.rlx_graph_gelu_approx(a0 voidptr, a1 u32, a2 voidptr) i32
 fn C.rlx_graph_silu(a0 voidptr, a1 u32, a2 voidptr) i32
 fn C.rlx_graph_relu(a0 voidptr, a1 u32, a2 voidptr) i32
+fn C.rlx_graph_prelu(a0 voidptr, a1 u32, a2 u32, a3 voidptr) i32
+fn C.rlx_graph_prelu_scalar(a0 voidptr, a1 u32, a2 f32, a3 voidptr) i32
 fn C.rlx_graph_exp(a0 voidptr, a1 u32, a2 voidptr) i32
 fn C.rlx_graph_sqrt(a0 voidptr, a1 u32, a2 voidptr) i32
 fn C.rlx_graph_neg(a0 voidptr, a1 u32, a2 voidptr) i32
@@ -333,6 +335,7 @@ fn C.rlx_graph_dequant_matmul_packed(a0 voidptr, a1 u32, a2 u32, a3 &char, a4 us
 fn C.rlx_graph_dequant_grouped_matmul_packed(a0 voidptr, a1 u32, a2 u32, a3 u32, a4 &char, a5 usize, a6 voidptr) i32
 fn C.rlx_graph_dequant_matmul_nvfp4(a0 voidptr, a1 u32, a2 u32, a3 u32, a4 u32, a5 usize, a6 voidptr) i32
 fn C.rlx_graph_q_matmul(a0 voidptr, a1 u32, a2 u32, a3 u32, a4 i32, a5 i32, a6 i32, a7 f32, a8 voidptr) i32
+fn C.rlx_graph_dyn_quant_matmul(a0 voidptr, a1 u32, a2 u32, a3 u32, a4 u32, a5 voidptr) i32
 fn C.rlx_graph_synth_matmul(a0 voidptr, a1 u32, a2 u32, a3 u32, a4 u32, a5 u32, a6 voidptr) i32
 fn C.rlx_graph_spline_activation(a0 voidptr, a1 u32, a2 u32, a3 u32, a4 f32, a5 f32, a6 voidptr) i32
 fn C.rlx_graph_vector_quantize(a0 voidptr, a1 u32, a2 u32, a3 &char, a4 voidptr, a5 voidptr) i32
@@ -2819,6 +2822,21 @@ pub fn (self &Graph) relu(x int) !int {
 	return int(o0)
 }
 
+// PReLU: `max(x, 0) + slope·min(x, 0)`; `slope` a scalar or one value
+// per channel shaped to broadcast against `x` (`[1, C, 1, …]`).
+pub fn (self &Graph) prelu(x int, slope int) !int {
+	mut o0 := u32(0)
+	check_rc(C.rlx_graph_prelu(self.h, u32(x), u32(slope), voidptr(&o0)))!
+	return int(o0)
+}
+
+// [`prelu`] with one constant slope.
+pub fn (self &Graph) prelu_scalar(x int, slope f64) !int {
+	mut o0 := u32(0)
+	check_rc(C.rlx_graph_prelu_scalar(self.h, u32(x), f32(slope), voidptr(&o0)))!
+	return int(o0)
+}
+
 pub fn (self &Graph) exp(x int) !int {
 	mut o0 := u32(0)
 	check_rc(C.rlx_graph_exp(self.h, u32(x), voidptr(&o0)))!
@@ -3929,6 +3947,20 @@ pub fn (self &Graph) dequant_matmul_nvfp4(x int, w_q int, block_scales int, glob
 pub fn (self &Graph) q_matmul(x int, w int, bias int, x_zp int, w_zp int, out_zp int, mult f64) !int {
 	mut o0 := u32(0)
 	check_rc(C.rlx_graph_q_matmul(self.h, u32(x), u32(w), u32(bias), i32(x_zp), i32(w_zp), i32(out_zp), f32(mult), voidptr(&o0)))!
+	return int(o0)
+}
+
+@[params]
+pub struct GraphDynQuantMatmulOpts {
+pub:
+	bias ?int
+}
+
+// Dynamically quantized INT8 matmul: `x [.., k]` f32, `w [n, k]` i8
+// levels, `w_scale [n]` f32 → `[.., n]` f32, plus an optional f32 `bias [n]`.
+pub fn (self &Graph) dyn_quant_matmul(x int, w int, w_scale int, o GraphDynQuantMatmulOpts) !int {
+	mut o0 := u32(0)
+	check_rc(C.rlx_graph_dyn_quant_matmul(self.h, u32(x), u32(w), u32(w_scale), u32(o.bias or { int(none_node) }), voidptr(&o0)))!
 	return int(o0)
 }
 

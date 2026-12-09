@@ -462,3 +462,6 @@ noise.
 - Agents can still copy weights by hand in their own reasoning; only
   mechanised copying into `script` is blocked, as the post's harness
   relied on reviewing logs for the same gap.
+## License
+
+MIT OR Apache-2.0.

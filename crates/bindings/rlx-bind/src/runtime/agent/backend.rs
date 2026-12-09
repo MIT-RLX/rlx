@@ -467,17 +467,12 @@ impl Backend for CliAgent {
     }
 }
 
-/// `rlx-agent workspace-mcp`: the binary next to this executable (or one
-/// folder up, where cargo puts test executables), else on `PATH`.
+/// `rlx-agent workspace-mcp`: the binary near this executable or on `PATH`
+/// ([`super::program::find_tool`]), else the bare name.
 fn default_mcp_command() -> Vec<String> {
-    let name = format!("rlx-agent{}", std::env::consts::EXE_SUFFIX);
-    let near = std::env::current_exe().ok().and_then(|exe| {
-        let dir = exe.parent()?.to_path_buf();
-        [dir.join(&name), dir.parent()?.join(&name)]
-            .into_iter()
-            .find(|p| p.is_file())
-    });
-    let program = near.map(|p| p.display().to_string()).unwrap_or(name);
+    let program = super::program::find_tool("rlx-agent")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| format!("rlx-agent{}", std::env::consts::EXE_SUFFIX));
     vec![program, "workspace-mcp".into()]
 }
 

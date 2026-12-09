@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Zig: the C API through `@cImport` of the generated header (`c`), and a
 //! wrapper per function marshaling by kind (`[:0]const u8` in, `?[:0]const
 //! u8` out, a `char**` list from a slice of strings with an allocator).
