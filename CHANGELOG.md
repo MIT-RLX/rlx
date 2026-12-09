@@ -25,6 +25,11 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-rocm`: hipBLASLt FP16 weight & top-32 heuristic cache (`LtGemmCache`).**
+  Adds per-executable FP16 converted-weight caching (`Q8_0 -> FP16` /
+  `F32 -> FP16`), benchmark-tuned top-32 heuristic plan selection (`LtPlanKey`),
+  and stream-capture / range-invalidation guards on `set_param*`
+  (`crates/backends/rlx-rocm/src/hipblaslt.rs`, `backend/set.rs`).
 - **`rlx-knn`: nearest-neighbour kernels and graphs** (dependency: Rayon only),
   ported from rinnd / PyNNDescent:
   - NEON (aarch64) and AVX2+FMA (x86_64, detected at run time) distance kernels:
@@ -98,6 +103,14 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- **`rlx-rocm`: ROCm 7.2.4 `hipBLAS` / `hipBLASLt` ABI enums, 24-byte algo struct, and `libhipblaslt.so.1` fallback.**
+  Updates `HipblasComputeType` (`2, 4, 5, 6`), `HipblasLtEpilogue`,
+  `hipblasltMatmulDescAttributes_t` / `hipblasltMatmulPreferenceAttributes_t` /
+  `hipblasltMatrixLayoutAttribute_t` IDs, `OP_T_LT` / `OP_N_LT`, and
+  `HipblasLtMatmulHeuristicResult.algo` (`[u8; 24]`) to match
+  `/opt/rocm/include/hipblaslt/hipblaslt.h` and `hipblas-common.h`, adds
+  `libhipblaslt.so.1` SONAME fallback, and serializes `HipKernel`
+  load/unload under `device_lock()`.
 - **rlx-metal: nested weight concats lost the inner weights.** The weight-pack
   pass turns a concat of weight params into one pack param; for
   `Concat(router, Concat(shared_gate, shared_up))` the inner pack's parts kept
