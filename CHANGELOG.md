@@ -25,6 +25,16 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-rocm` / `rlx-runtime`: static concatenated weight packing and resident KV handle APIs.**
+  - Adds `backend/weight_packs.rs` (`pack_weight_concats`, `RLX_ROCM_NO_WEIGHT_PACKS`)
+    and `hipMemcpy2D` DMA uploads so `Concat`s of static weights are packed
+    directly into one parameter slot without runtime concat copies.
+  - Adds `SharedHipModule`, `HipRuntime::hip_include_dirs()`, and
+    `hiprtc_compile_to_hsaco_opts` (`kernels::compile_opts`) for multi-entry
+    hipRTC modules and explicit compiler flags.
+  - Adds `update_gpu_handle_slice`, `read_gpu_handle_row`,
+    `prepare_resident_gpu_handle`, `copy_resident_kv_rows_from`, and
+    `seed_resident_kv_prefix_from` on `RocmExecutable` and `rlx-runtime`.
 - **`rlx-knn`: nearest-neighbour kernels and graphs** (dependency: Rayon only),
   ported from rinnd / PyNNDescent:
   - NEON (aarch64) and AVX2+FMA (x86_64, detected at run time) distance kernels:

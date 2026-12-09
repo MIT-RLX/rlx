@@ -44,7 +44,10 @@ impl RocmExecutable {
     /// exactly that state with green re-bind guards, so this is asserted rather
     /// than assumed.
     pub fn static_once_report(&self) -> (usize, bool) {
-        (self.static_once_steps.len(), self.static_once_done)
+        (
+            self.static_once_steps.len() + self.pack_parts.len(),
+            self.static_once_done,
+        )
     }
 
     pub fn run(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
@@ -6284,7 +6287,7 @@ impl RocmExecutable {
                         // K tiles are whole channels of at most 32 padded taps.
                         && *kd * *kh * *kw <= 32
                         && wmma_conv3d_available()
-                        && !rlx_ir::env::var("RLX_ROCM_CONV3D_F16").is_some_and(|v| v == "cot")
+                        && rlx_ir::env::var("RLX_ROCM_CONV3D_F16").is_none_or(|v| v != "cot")
                     {
                         // Stride 1, dilation 1, filters up to 3^3: the input patch
                         // a 4 x 16 output box reads is staged once a channel
@@ -6294,8 +6297,7 @@ impl RocmExecutable {
                             && *kd <= 3
                             && *kh <= 3
                             && *kw <= 3
-                            && !rlx_ir::env::var("RLX_ROCM_CONV3D_F16")
-                                .is_some_and(|v| v == "gather")
+                            && rlx_ir::env::var("RLX_ROCM_CONV3D_F16").is_none_or(|v| v != "gather")
                         {
                             let (kernel, bn) = if *c_out >= 64 {
                                 (conv3d_wmma_patch_n64_kernel(&self.ctx), 64)
@@ -6440,7 +6442,7 @@ impl RocmExecutable {
                     // `RLX_ROCM_CONV3D=naive` keeps the one-output kernel.
                     if *groups <= 1
                         && *kh * *kw <= 27
-                        && !rlx_ir::env::var("RLX_ROCM_CONV3D").is_some_and(|v| v == "naive")
+                        && rlx_ir::env::var("RLX_ROCM_CONV3D").is_none_or(|v| v != "naive")
                     {
                         let kernel = conv3d_cot_kernel(&self.ctx);
                         let m = *n * *d_out * *h_out * *w_out;
@@ -6526,7 +6528,10 @@ impl RocmExecutable {
         // Only on a non-capture run: `hipStreamBeginCapture` records without
         // executing, so arming after a capture run would make the next run skip
         // a pack that was never materialised and read an unwritten slot.
-        if !do_capture && !self.static_once_done && !self.static_once_steps.is_empty() {
+        if !do_capture
+            && !self.static_once_done
+            && (!self.static_once_steps.is_empty() || !self.pack_parts.is_empty())
+        {
             self.static_once_done = true;
         }
 

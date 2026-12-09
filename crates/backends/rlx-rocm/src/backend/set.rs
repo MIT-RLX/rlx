@@ -45,9 +45,29 @@ impl RocmExecutable {
         self.static_once_done = false;
     }
 
+    /// Write a weight that lives as a slice of a pack param (`weight_packs`).
+    /// False when `name` is not part of a pack.
+    fn write_pack_part(&mut self, name: &str, data: &[f32]) -> bool {
+        let Some(part) = self.pack_parts.get(name).cloned() else {
+            return false;
+        };
+        let Some(&id) = self.param_offsets.get(&part.pack) else {
+            return true;
+        };
+        if !self.arena.has(id) {
+            return true;
+        }
+        let pack_base = self.arena.buffer.ptr + self.arena.offset(id) as u64;
+        super::weight_packs::upload_pack_part(&self.ctx.runtime, &part, data, pack_base);
+        true
+    }
+
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
         let _device = crate::device::device_lock();
         self.invalidate_static_weight_packs();
+        if self.write_pack_part(name, data) {
+            return;
+        }
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
         {
@@ -63,6 +83,11 @@ impl RocmExecutable {
     pub fn set_param_bytes(&mut self, name: &str, data: &[u8]) {
         let _device = crate::device::device_lock();
         self.invalidate_static_weight_packs();
+        if self.pack_parts.contains_key(name) {
+            let values = rlx_ir::bytes::decode_le::<f32>(data);
+            self.write_pack_part(name, values.as_ref());
+            return;
+        }
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
         {

@@ -636,6 +636,16 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Update a slice of a GPU input handle in-place on device and keep it resident.
+    fn update_gpu_handle_slice(
+        &mut self,
+        _name: &str,
+        _offset_elems: usize,
+        _data: &[f32],
+    ) -> bool {
+        false
+    }
+
     /// Read one row from a resident GPU input handle without full-tensor D2H.
     fn read_gpu_handle_row(&self, _name: &str, _row: usize, _row_inner: usize) -> Option<Vec<f32>> {
         None

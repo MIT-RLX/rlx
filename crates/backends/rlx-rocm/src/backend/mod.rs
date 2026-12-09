@@ -29,6 +29,7 @@ const HIPBLASLT_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 
 mod helpers;
 mod step;
+mod weight_packs;
 
 pub(crate) use helpers::*;
 pub(crate) use step::*;
@@ -104,6 +105,8 @@ pub struct RocmExecutable {
     /// Cleared by any `set_param*`, or a re-bound weight would never reach the
     /// pack and the GEMM would silently use stale weights.
     pub(crate) static_once_done: bool,
+    /// Weights stored as slices of a pack param (`weight_packs`), by name.
+    pub(crate) pack_parts: HashMap<String, weight_packs::PackPart>,
     pub(crate) input_offsets: HashMap<String, NodeId>,
     pub(crate) param_offsets: HashMap<String, NodeId>,
     pub(crate) meta_buffers: Vec<HipBuffer<u32>>,
@@ -333,6 +336,62 @@ impl RocmExecutable {
         true
     }
 
+    /// Update a slice of a GPU input handle in-place on device and mark it
+    /// resident so subsequent runs do not overwrite it from a host mirror.
+    pub fn update_gpu_handle_slice(
+        &mut self,
+        name: &str,
+        offset_elems: usize,
+        data: &[f32],
+    ) -> bool {
+        let _device = crate::device::device_lock();
+        let Some(&id) = self.input_offsets.get(name) else {
+            return false;
+        };
+        if !self.arena.has(id) {
+            return false;
+        }
+        let cap = self.arena.len_of(id) / 4;
+        if offset_elems + data.len() > cap {
+            return false;
+        }
+        let dst_base = self.arena.buffer.ptr + self.arena.offset(id) as u64;
+        if !self.gpu_handle_resident.contains(name) {
+            if let Some(pending) = self.gpu_handles.get(name)
+                && !pending.is_empty()
+                && pending.len() <= cap
+            {
+                let ok = unsafe {
+                    (self.ctx.runtime.hip_memcpy_htod)(
+                        dst_base,
+                        pending.as_ptr() as *const _,
+                        std::mem::size_of_val(pending.as_slice()),
+                    )
+                    .ok()
+                    .is_ok()
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let dst = dst_base + (offset_elems * 4) as u64;
+        unsafe {
+            (self.ctx.runtime.hip_memcpy_htod)(
+                dst,
+                data.as_ptr() as *const _,
+                std::mem::size_of_val(data),
+            )
+            .ok()
+            .is_ok()
+        }
+    }
+
     /// Register a resident-KV row feed (see [`Self::feed_kv_row`]).
     pub fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) {
         self.kv_row_feeds
@@ -392,9 +451,6 @@ impl RocmExecutable {
             self.gpu_handle_resident.insert(name.clone());
             self.gpu_handles.insert(name.clone(), Vec::new());
         }
-        unsafe {
-            let _ = (self.ctx.runtime.hip_stream_sync)(stream);
-        }
     }
 
     /// Read one `row_inner`-wide row from output `out_idx` of the last run (a D2H of
@@ -447,11 +503,214 @@ impl RocmExecutable {
             let src = self.arena.buffer.ptr + self.arena.offset(id) as u64;
             let bytes = std::mem::size_of_val(host.as_slice());
             let read = unsafe {
+                let _ = (self.ctx.runtime.hip_stream_sync)(self.ctx.default_stream);
                 (self.ctx.runtime.hip_memcpy_dtoh)(host.as_mut_ptr() as *mut _, src, bytes).ok()
             };
             return read.is_ok().then_some(host);
         }
         self.gpu_handles.get(name).cloned()
+    }
+
+    /// Mark a graph input as device-resident without a host mirror or H2D upload.
+    pub fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
+        let _device = crate::device::device_lock();
+        if !self.input_offsets.contains_key(name) {
+            return false;
+        }
+        self.gpu_handle_resident.insert(name.to_string());
+        self.gpu_handles.remove(name);
+        true
+    }
+
+    /// Read one row from a resident GPU input handle without full-tensor D2H.
+    pub fn read_gpu_handle_row(
+        &self,
+        name: &str,
+        row: usize,
+        row_inner: usize,
+    ) -> Option<Vec<f32>> {
+        let _device = crate::device::device_lock();
+        if row_inner == 0 {
+            return None;
+        }
+        let &id = self.input_offsets.get(name)?;
+        if !self.arena.has(id) {
+            return None;
+        }
+        let cap_f32 = self.arena.len_of(id) / 4;
+        let rel = row.checked_mul(row_inner)?;
+        if rel + row_inner > cap_f32 {
+            return None;
+        }
+        let base_off = self.arena.offset(id);
+        let src = self.arena.buffer.ptr + (base_off + rel * 4) as u64;
+        let mut host = vec![0f32; row_inner];
+        let ok = unsafe {
+            let _ = (self.ctx.runtime.hip_stream_sync)(self.ctx.default_stream);
+            (self.ctx.runtime.hip_memcpy_dtoh)(host.as_mut_ptr() as *mut _, src, row_inner * 4)
+                .ok()
+                .is_ok()
+        };
+        ok.then_some(host)
+    }
+
+    /// Copy a resident K/V prefix from another executable (bucket rollover).
+    pub fn copy_resident_kv_rows_from(
+        &mut self,
+        src: &Self,
+        from_row: usize,
+        to_row: usize,
+        outgoing_upper: usize,
+        kv_dim: usize,
+        n_layers: usize,
+    ) -> bool {
+        let _device = crate::device::device_lock();
+        if from_row >= to_row || n_layers == 0 || kv_dim == 0 {
+            return true;
+        }
+        let stream = self.ctx.default_stream;
+        let need_top = to_row > outgoing_upper;
+        let top_global = outgoing_upper;
+        if need_top {
+            unsafe {
+                let _ = (src.ctx.runtime.hip_stream_sync)(src.ctx.default_stream);
+            }
+        }
+
+        for i in 0..n_layers {
+            let k_name = format!("past_k_{i}");
+            let v_name = format!("past_v_{i}");
+            let Some(&dst_k) = self.input_offsets.get(k_name.as_str()) else {
+                return false;
+            };
+            let Some(&dst_v) = self.input_offsets.get(v_name.as_str()) else {
+                return false;
+            };
+            let Some(&src_k) = src.input_offsets.get(k_name.as_str()) else {
+                return false;
+            };
+            let Some(&src_v) = src.input_offsets.get(v_name.as_str()) else {
+                return false;
+            };
+            if !self.arena.has(dst_k)
+                || !self.arena.has(dst_v)
+                || !src.arena.has(src_k)
+                || !src.arena.has(src_v)
+            {
+                return false;
+            }
+
+            self.gpu_handle_resident.insert(k_name.clone());
+            self.gpu_handle_resident.insert(v_name.clone());
+            self.gpu_handles.remove(&k_name);
+            self.gpu_handles.remove(&v_name);
+
+            let dst_k_base = self.arena.buffer.ptr + self.arena.offset(dst_k) as u64;
+            let dst_v_base = self.arena.buffer.ptr + self.arena.offset(dst_v) as u64;
+            let src_k_base = src.arena.buffer.ptr + src.arena.offset(src_k) as u64;
+            let src_v_base = src.arena.buffer.ptr + src.arena.offset(src_v) as u64;
+            let k_out = 1 + 2 * i;
+            let v_out = 2 + 2 * i;
+            if k_out >= src.graph.outputs.len() || v_out >= src.graph.outputs.len() {
+                return false;
+            }
+            let cap_rows = self.arena.len_of(dst_k) / 4 / kv_dim.max(1);
+            if to_row > cap_rows || to_row * kv_dim > self.arena.len_of(dst_v) / 4 {
+                return false;
+            }
+
+            let copy_end = if need_top {
+                top_global.min(to_row)
+            } else {
+                to_row
+            };
+            if copy_end > from_row {
+                let bytes = (copy_end - from_row) * kv_dim * 4;
+                let rel_bytes = (from_row * kv_dim * 4) as u64;
+                unsafe {
+                    if (self.ctx.runtime.hip_memcpy_dtod)(
+                        dst_k_base + rel_bytes,
+                        src_k_base + rel_bytes,
+                        bytes,
+                    )
+                    .ok()
+                    .is_err()
+                        || (self.ctx.runtime.hip_memcpy_dtod)(
+                            dst_v_base + rel_bytes,
+                            src_v_base + rel_bytes,
+                            bytes,
+                        )
+                        .ok()
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            if need_top && top_global < to_row {
+                let Some(host_k) = src.read_output_row(k_out, top_global, kv_dim) else {
+                    return false;
+                };
+                let Some(host_v) = src.read_output_row(v_out, top_global, kv_dim) else {
+                    return false;
+                };
+                let rel_bytes = (top_global * kv_dim * 4) as u64;
+                unsafe {
+                    if (self.ctx.runtime.hip_memcpy_htod)(
+                        dst_k_base + rel_bytes,
+                        host_k.as_ptr() as *const _,
+                        kv_dim * 4,
+                    )
+                    .ok()
+                    .is_err()
+                        || (self.ctx.runtime.hip_memcpy_htod)(
+                            dst_v_base + rel_bytes,
+                            host_v.as_ptr() as *const _,
+                            kv_dim * 4,
+                        )
+                        .ok()
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            if to_row < cap_rows {
+                let tail_bytes = (cap_rows - to_row) * kv_dim * 4;
+                let tail_off = (to_row * kv_dim * 4) as u64;
+                if self
+                    .ctx
+                    .runtime
+                    .memset_zero(dst_k_base + tail_off, tail_bytes)
+                    .is_err()
+                    || self
+                        .ctx
+                        .runtime
+                        .memset_zero(dst_v_base + tail_off, tail_bytes)
+                        .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        unsafe {
+            let _ = (self.ctx.runtime.hip_stream_sync)(stream);
+        }
+        true
+    }
+
+    /// D2D copy of a resident KV prefix from another executable (bucket rollover).
+    pub fn seed_resident_kv_prefix_from(
+        &mut self,
+        src: &Self,
+        prefix_tokens: usize,
+        outgoing_upper: usize,
+        kv_dim: usize,
+        n_layers: usize,
+    ) -> bool {
+        self.copy_resident_kv_rows_from(src, 0, prefix_tokens, outgoing_upper, kv_dim, n_layers)
     }
 
     /// Clone into an independent executable (recompiles from the stored graph).

@@ -146,6 +146,67 @@ impl ExecutableGraph for RocmExecutableWrapper {
     fn read_output_row(&self, out_idx: usize, row: usize, row_inner: usize) -> Option<Vec<f32>> {
         self.inner.read_output_row(out_idx, row, row_inner)
     }
+    fn read_gpu_handle_row(&self, name: &str, row: usize, row_inner: usize) -> Option<Vec<f32>> {
+        self.inner.read_gpu_handle_row(name, row, row_inner)
+    }
+    fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
+        self.inner.prepare_resident_gpu_handle(name)
+    }
+    fn update_gpu_handle_slice(&mut self, name: &str, offset_elems: usize, data: &[f32]) -> bool {
+        self.inner.update_gpu_handle_slice(name, offset_elems, data)
+    }
+    fn seed_resident_kv_prefix_from(
+        &mut self,
+        src: &dyn ExecutableGraph,
+        prefix_tokens: usize,
+        outgoing_upper: usize,
+        kv_dim: usize,
+        n_layers: usize,
+    ) -> bool {
+        let Some(src_wrap) = src
+            .executable_as_any()
+            .and_then(|a| a.downcast_ref::<RocmExecutableWrapper>())
+        else {
+            return false;
+        };
+        self.inner.seed_resident_kv_prefix_from(
+            &src_wrap.inner,
+            prefix_tokens,
+            outgoing_upper,
+            kv_dim,
+            n_layers,
+        )
+    }
+    fn copy_resident_kv_rows_from(
+        &mut self,
+        src: &dyn ExecutableGraph,
+        from_row: usize,
+        to_row: usize,
+        outgoing_upper: usize,
+        kv_dim: usize,
+        n_layers: usize,
+    ) -> bool {
+        let Some(src_wrap) = src
+            .executable_as_any()
+            .and_then(|a| a.downcast_ref::<RocmExecutableWrapper>())
+        else {
+            return false;
+        };
+        self.inner.copy_resident_kv_rows_from(
+            &src_wrap.inner,
+            from_row,
+            to_row,
+            outgoing_upper,
+            kv_dim,
+            n_layers,
+        )
+    }
+    fn executable_as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn executable_as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
     fn run_slots(&mut self, inputs: &[&[f32]]) -> &[(usize, usize)] {
         self.inner.run_slots(inputs)
     }

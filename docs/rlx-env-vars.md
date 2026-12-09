@@ -13,8 +13,8 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 868  
-**Unregistered mentions (migration leftovers):** 147
+**Registered names:** 869  
+**Unregistered mentions (migration leftovers):** 111
 
 ## Groups
 
@@ -35,7 +35,7 @@ semantics. Curated Public list: `just env-catalog`.
 - [onnx](#onnx) — 6
 - [qnn](#qnn) — 1
 - [quant](#quant) — 1
-- [rocm](#rocm) — 40
+- [rocm](#rocm) — 41
 - [runtime](#runtime) — 29
 - [tpu](#tpu) — 4
 - [vulkan](#vulkan) — 29
@@ -787,6 +787,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_ROCM_NO_PACKED_BSHD_ATTN` | Bisect | Bool | Backend(rocm) | Disable the packed BSHD attention kernel on ROCm |
 | `RLX_ROCM_NO_TF32` | Internal | Bool | Backend(rocm) | Disable XF32/TF32 on ROCm and compute in true f32 |
 | `RLX_ROCM_NO_VENDOR_GEMM` | Internal | Bool | Backend(rocm) | Use rlx's own GEMM instead of rocBLAS |
+| `RLX_ROCM_NO_WEIGHT_PACKS` | Internal | Bool | Backend(rocm) | Disable static concatenated weight packing on ROCm |
 | `RLX_ROCM_NUMA_GUARD` | Internal | String | Backend(rocm) | ROCm on an APU of a multi-node host: opt the process out of NUMA balancing (MPOL_LOCAL) so amdgpu never evicts its queues (gfx11 MES hang, HipError 719); 0 off, 1 force |
 | `RLX_ROCM_PARAM_DIAG` | Internal | Bool | Backend(rocm) | Diagnose parameter uploads on ROCm |
 | `RLX_ROCM_PARITY` | Internal | Bool | Backend(rocm) | Tighten ROCm numerics for cross-backend parity |
@@ -1054,8 +1055,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_CORE` | `crates/tooling/rlx-bindgen/src/lua.rs` |
 | `RLX_CT3_K2S2_ARGS` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_DEBUG_TRIP` | `scripts/gen-rlx-env-vars.py` |
-| `RLX_DECOMPOSE_BENCH_RUNS` | `rig.sh` |
-| `RLX_DECOMPOSE_BENCH_WARMUP` | `rig.sh` |
 | `RLX_DENY_DEVICES` | `docs/backend-selection.md` |
 | `RLX_DEXT_BUNDLE_ID` | `crates/backends/rlx-egpu/dext/build.sh` |
 | `RLX_DEXT_OUT` | `crates/backends/rlx-egpu/dext/build.sh` |
@@ -1072,25 +1071,10 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_ERR_TYPE` | `crates/bindings/rlx-capi/src/ffi.rs` |
 | `RLX_EX_SUPPORT_FUNCS` | `crates/tooling/rlx-bindgen/src/elixir.rs` |
 | `RLX_FEATURE_FPGA` | `crates/bindings/rlx-haskell/README.md` |
-| `RLX_FFT_E2E_APPLE_FEATURES` | `rig.sh` |
-| `RLX_FFT_E2E_APPLE_JSON` | `rig.sh` |
-| `RLX_FFT_E2E_CUDA_JSON` | `rig.sh` |
-| `RLX_FFT_E2E_DISTILL_STEPS` | `rig.sh` |
-| `RLX_FFT_E2E_FEATURES` | `rig.sh` |
-| `RLX_FFT_E2E_HTML` | `rig.sh` |
-| `RLX_FFT_E2E_ITERS` | `rig.sh` |
-| `RLX_FFT_E2E_STEPS` | `rig.sh` |
-| `RLX_FFT_MODELS_ROOT` | `rig.sh` |
-| `RLX_FFT_PICKER_TRACE` | `rig.sh` |
-| `RLX_FFT_RIG_RUNTIME` | `rig.sh` |
-| `RLX_FFT_WELCH_DEBUG` | `rig.sh` |
-| `RLX_FFT_WELCH_ITERS` | `rig.sh` |
-| `RLX_FFT_WELCH_TRAIN_STEPS` | `rig.sh` |
 | `RLX_FORMAT_VERSION` | `crates/io/rlx-bake/src/format.rs` |
 | `RLX_FPGA` | `crates/tooling/rlx-bindgen/src/odin.rs` |
 | `RLX_FW_MANIFEST` | `scripts/pull_gpu_firmware.sh` |
 | `RLX_GELU_INPLACE_F32` | `crates/backends/rlx-metal/src/kernels.rs` |
-| `RLX_GEMMA3_GGUF` | `rig.sh` |
 | `RLX_GEM_PLATFORM` | `scripts/bindings_release.py` |
 | `RLX_GN_APPLY_ARGS` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_GN_STATS_ARGS` | `crates/backends/rlx-metal/src/kernels.rs` |
@@ -1102,7 +1086,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_KERNELS_MSL_FFT_GPU` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_KERNELS_MSL_SPLAT` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_KERNELS_MSL_SPLAT_CONIC` | `crates/backends/rlx-metal/src/kernels.rs` |
-| `RLX_LOCATEANYTHING_DIR` | `rig.sh` |
 | `RLX_LR` | `docs/benchmarks/coreml-training.md` |
 | `RLX_MAGIC` | `crates/io/rlx-bake/src/format.rs` |
 | `RLX_METAL_GDN_NATIVE` | `crates/core/rlx-runtime/tests/cpu_gated_delta_net_parity.rs` |
@@ -1116,9 +1099,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_MICRO_MNIST_INPUT_LEN` | `crates/bindings/rlx-micro/src/lib.rs` |
 | `RLX_MICRO_MNIST_SCRATCH_LEN` | `crates/bindings/rlx-micro/src/lib.rs` |
 | `RLX_MICRO_OK` | `crates/bindings/rlx-micro/src/lib.rs` |
-| `RLX_MINICPM5_GGUF_DIR` | `rig.sh` |
-| `RLX_MINICPM5_GGUF_Q4_K_M` | `rig.sh` |
-| `RLX_MLX_BENCH_PROFILE` | `rig.sh` |
 | `RLX_MLX_OK` | `crates/backends/rlx-mlx/src/lib.rs` |
 | `RLX_MPSGRAPH_ATTENTION` | `crates/backends/rlx-metal/src/mps_graph.rs` |
 | `RLX_NIF` | `crates/bindings/rlx-capi/tests/ffi_languages.rs` |
@@ -1129,33 +1109,20 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_NODE_ERR_SPAWN` | `crates/bindings/rlx-ffi/src/lib.rs` |
 | `RLX_NODE_OK` | `crates/bindings/rlx-ffi/src/lib.rs` |
 | `RLX_NONE` | `crates/bindings/rlx-capi/src/ffi.rs` |
-| `RLX_NTH_ORDER_RUNS` | `rig.sh` |
-| `RLX_NTH_ORDER_SIZES` | `rig.sh` |
-| `RLX_NTH_ORDER_WARMUP` | `rig.sh` |
 | `RLX_OK` | `crates/bindings/rlx-capi/src/ffi.rs` |
 | `RLX_PIPELINE_ALPN` | `crates/core/rlx-driver/src/lib.rs` |
 | `RLX_POW_SCALAR_FN` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_PREFER_DEVICES` | `docs/backend-selection.md` |
 | `RLX_PROGRAM` | `crates/io/rlx-program/src/lib.rs` |
 | `RLX_QNN_HTP_LIB` | `Justfile` |
-| `RLX_QWEN25_GGUF` | `rig.sh` |
 | `RLX_QWEN3_F16_LM_HEAD` | `CHANGELOG.md` |
 | `RLX_QWEN3_NO_INPLACE_KV` | `CHANGELOG.md` |
 | `RLX_QWEN3_PARITY` | `CHANGELOG.md` |
 | `RLX_QWEN3_RETENTION` | `docs/README.md` |
 | `RLX_QWEN3_RETENTION_DEBUG` | `docs/kv-retention.md` |
-| `RLX_QWEN3_TTS_DIR` | `rig.sh` |
 | `RLX_RESIDENT` | `docs/benchmarks/frameworks-and-backends.md` |
-| `RLX_RIG_BUILD` | `rig.sh` |
-| `RLX_RIG_CUDA_BENCH` | `rig.sh` |
 | `RLX_RIG_DEST` | `scripts/sync-to-rig.sh` |
-| `RLX_RIG_ENV` | `rig.sh` |
 | `RLX_RIG_HOST` | `scripts/sync-to-rig.sh` |
-| `RLX_RIG_MODELS_FEATURES` | `rig.sh` |
-| `RLX_RIG_ROOT` | `rig.sh` |
-| `RLX_RIG_SKIP_SYNC` | `rig.sh` |
-| `RLX_RIG_SYNC_NO_PRUNE` | `rig.sh` |
-| `RLX_RIG_WORKSPACE` | `rig.sh` |
 | `RLX_ROCM_PATH` | `scripts/gen-rlx-env-vars.py` |
 | `RLX_R_SUPPORT_CALLS` | `crates/tooling/rlx-bindgen/src/r.rs` |
 | `RLX_SCALAR_ACT_FNS` | `crates/backends/rlx-metal/src/icb.rs` |
@@ -1165,7 +1132,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_SIM_DEVICE` | `Justfile` |
 | `RLX_SIM_PLATFORM` | `scripts/apple-sim-runner.sh` |
 | `RLX_SKIP_WRITEBACK` | `docs/benchmarks/frameworks-and-backends.md` |
-| `RLX_SMOLLM2_GGUF` | `rig.sh` |
 | `RLX_SOFTMAX_ADD_ARGS` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_STAGES` | `crates/backends/rlx-metal/src/apple_params.rs` |
 | `RLX_STAGE_T` | `crates/backends/rlx-metal/src/apple_params.rs` |
@@ -1181,7 +1147,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_USE_MPS_GRAPH` | `crates/backends/rlx-metal/src/mps_graph.rs` |
 | `RLX_VERBSE` | `crates/core/rlx-ir/src/env_registry.rs` |
 | `RLX_VERSION` | `crates/core/rlx-ir/src/rlxmodel/mod.rs` |
-| `RLX_WHISPER_DIR` | `rig.sh` |
 | `RLX_XCFRAMEWORK` | `Justfile` |
 | `RLX_ZZZZZZZZZZZZZZZZZZZZ` | `crates/core/rlx-ir/src/env_registry.rs` |
 

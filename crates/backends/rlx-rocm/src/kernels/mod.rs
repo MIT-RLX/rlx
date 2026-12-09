@@ -48,12 +48,34 @@ fn fnv1a64(s: &str) -> u64 {
 }
 
 pub(crate) fn compile(ctx: &Arc<RocmContext>, src: &str, entry: &str) -> HipKernel {
-    // Include the target arch in the cache key: a `.hsaco` compiled for one
-    // gfx arch must never be reused for another (it would fail to load, or
-    // load a wrong-arch binary). `default` when no arch is resolved.
-    let arch = crate::hip::rocm_target_arch().unwrap_or_else(|| "default".to_string());
-    let cache_path = hsaco_cache_dir()
-        .map(|d| d.join(format!("{}-{}-{:016x}.hsaco", entry, arch, fnv1a64(src))));
+    compile_opts(ctx, src, entry, &[])
+}
+
+fn compile_hsaco_bytes(
+    ctx: &Arc<RocmContext>,
+    src: &str,
+    tag: &str,
+    extra_opts: &[&str],
+) -> (String, Option<std::path::PathBuf>, Vec<u8>) {
+    // Include the target arch and extra compiler flags in the cache key: a
+    // `.hsaco` compiled for one gfx arch or FP contraction mode must never be
+    // reused for another. `default` when no arch is resolved.
+    let arch_opt = crate::hip::rocm_target_arch();
+    let arch = arch_opt.clone().unwrap_or_else(|| "default".to_string());
+    let key_hash = if extra_opts.is_empty() {
+        fnv1a64(src)
+    } else {
+        let mut combined = String::with_capacity(src.len() + 64);
+        combined.push_str(src);
+        combined.push_str("\n//opts:");
+        for opt in extra_opts {
+            combined.push(' ');
+            combined.push_str(opt);
+        }
+        fnv1a64(&combined)
+    };
+    let cache_path =
+        hsaco_cache_dir().map(|d| d.join(format!("{}-{}-{:016x}.hsaco", tag, arch, key_hash)));
 
     let hsaco: Vec<u8> = if let Some(ref p) = cache_path {
         if let Ok(bytes) = std::fs::read(p) {
@@ -61,8 +83,8 @@ pub(crate) fn compile(ctx: &Arc<RocmContext>, src: &str, entry: &str) -> HipKern
         } else {
             let fresh = ctx
                 .runtime
-                .hiprtc_compile_to_hsaco(src, entry)
-                .unwrap_or_else(|e| panic!("rlx-rocm: hipRTC compile failed for {entry}: {e}"));
+                .hiprtc_compile_to_hsaco_opts(src, tag, arch_opt.as_deref(), extra_opts)
+                .unwrap_or_else(|e| panic!("rlx-rocm: hipRTC compile failed for {tag}: {e}"));
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -74,8 +96,8 @@ pub(crate) fn compile(ctx: &Arc<RocmContext>, src: &str, entry: &str) -> HipKern
         }
     } else {
         ctx.runtime
-            .hiprtc_compile_to_hsaco(src, entry)
-            .unwrap_or_else(|e| panic!("rlx-rocm: hipRTC compile failed for {entry}: {e}"))
+            .hiprtc_compile_to_hsaco_opts(src, tag, arch_opt.as_deref(), extra_opts)
+            .unwrap_or_else(|e| panic!("rlx-rocm: hipRTC compile failed for {tag}: {e}"))
     };
 
     // Kernel-inspection hook: with `RLX_DUMP_KERNELS=<dir>` set, snapshot the
@@ -84,16 +106,25 @@ pub(crate) fn compile(ctx: &Arc<RocmContext>, src: &str, entry: &str) -> HipKern
     // VGPR-SGPR-LDS / occupancy reports on the AMD rig. Off by default; the
     // twin of the rlx-cuda hook (NVRTC PTX there, hipRTC code object here).
     if let Some(dir) = rlx_ir::env::var("RLX_DUMP_KERNELS") {
-        dump_kernel(&dir, entry, &arch, src, &hsaco);
+        dump_kernel(&dir, tag, &arch, src, &hsaco);
     }
+    (arch, cache_path, hsaco)
+}
 
-    match HipKernel::from_hsaco(&ctx.runtime, &hsaco, entry) {
-        Ok(k) => {
-            crate::hip::note_proven_arch(&arch);
-            // Record the signature's arity here, where the source is still in
-            // hand, so `launch_checked` can catch an argument-count mismatch
-            // that the HIP driver cannot see.
-            k.with_expected_params(rlx_gpu_kernels::declared_param_count(src, entry))
+fn load_with_arch_retry<T>(
+    ctx: &Arc<RocmContext>,
+    src: &str,
+    tag: &str,
+    extra_opts: &[&str],
+    arch: &str,
+    cache_path: &Option<std::path::PathBuf>,
+    hsaco: &[u8],
+    mut load_fn: impl FnMut(&[u8]) -> Result<T, crate::hip::HipError>,
+) -> T {
+    match load_fn(hsaco) {
+        Ok(v) => {
+            crate::hip::note_proven_arch(arch);
+            v
         }
         // `hipErrorNoBinaryForGpu` (209) means this device rejects a code
         // object built for `arch`. Arch resolution reads
@@ -104,43 +135,66 @@ pub(crate) fn compile(ctx: &Arc<RocmContext>, src: &str, entry: &str) -> HipKern
         // one the device accepts: a load that succeeds is proof of the arch,
         // which no amount of enumeration ordering can give us.
         Err(e) if e.to_string().contains("209") => {
-            let mut tried = vec![arch.clone()];
+            let mut tried = vec![arch.to_string()];
             for cand in crate::hip::candidate_archs() {
                 if tried.contains(&cand) {
                     continue;
                 }
                 tried.push(cand.clone());
-                let Ok(blob) = ctx
-                    .runtime
-                    .hiprtc_compile_to_hsaco_for(src, entry, Some(&cand))
+                let Ok(blob) =
+                    ctx.runtime
+                        .hiprtc_compile_to_hsaco_opts(src, tag, Some(&cand), extra_opts)
                 else {
                     continue;
                 };
-                if let Ok(k) = HipKernel::from_hsaco(&ctx.runtime, &blob, entry) {
+                if let Ok(v) = load_fn(&blob) {
                     // Remember it so the remaining kernels compile correctly
                     // the first time — only this one pays the retry.
                     crate::hip::note_proven_arch(&cand);
                     eprintln!(
                         "rlx-rocm: code object for `{arch}` was rejected by this device \
-                         (hipErrorNoBinaryForGpu); recompiled `{entry}` for `{cand}` and \
+                         (hipErrorNoBinaryForGpu); recompiled `{tag}` for `{cand}` and \
                          will use it for subsequent kernels. Set RLX_ROCM_ARCH={cand} to \
                          skip this probe."
                     );
-                    if let Some(ref p) = cache_path {
+                    if let Some(p) = cache_path {
                         // The cached blob is keyed by the wrong arch; drop it
                         // so the next process does not reload it.
                         let _ = std::fs::remove_file(p);
                     }
-                    return k;
+                    return v;
                 }
             }
-            panic!("{}", load_failure_message(entry, &arch, &e, &tried))
+            panic!("{}", load_failure_message(tag, arch, &e, &tried))
         }
         Err(e) => panic!(
             "{}",
-            load_failure_message(entry, &arch, &e, std::slice::from_ref(&arch))
+            load_failure_message(tag, arch, &e, &[arch.to_string()])
         ),
     }
+}
+
+pub(crate) fn compile_opts(
+    ctx: &Arc<RocmContext>,
+    src: &str,
+    entry: &str,
+    extra_opts: &[&str],
+) -> HipKernel {
+    let (arch, cache_path, hsaco) = compile_hsaco_bytes(ctx, src, entry, extra_opts);
+    let k = load_with_arch_retry(
+        ctx,
+        src,
+        entry,
+        extra_opts,
+        &arch,
+        &cache_path,
+        &hsaco,
+        |b| HipKernel::from_hsaco(&ctx.runtime, b, entry),
+    );
+    // Record the signature's arity here, where the source is still in
+    // hand, so `launch_checked` can catch an argument-count mismatch
+    // that the HIP driver cannot see.
+    k.with_expected_params(rlx_gpu_kernels::declared_param_count(src, entry))
 }
 
 /// `matmul` compiled for an explicit tile schedule, cached per tile — the ROCm
