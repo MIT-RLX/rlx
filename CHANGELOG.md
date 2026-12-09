@@ -196,6 +196,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- **`rlx-text` parallel long-prompt tokenization** (`encode_raw_parallel` /
+  `TokenizerHandle::encode` vs `encode_serial`, AMD Ryzen AI MAX+ 395 CPU,
+  `--release`, 1+3 warm floor, 100% bit-exact token IDs): splits prompts
+  `>= 6,000` chars at safe structural boundaries (`\n\n`, `\n`, whitespace)
+  with Rayon; `8.653 ms` → `1.959 ms` (`4.42×`) at 8K tokens,
+  `38.989 ms` → `4.250 ms` (`9.17×`) at 32K tokens, and
+  `154.637 ms` → `14.873 ms` (`10.40×`) at 131K tokens.
 - **MLX keeps F16 / BF16 matmul weights at half width.** The f32 execution
   rewrite (`prepare_f32_exec_graph`) widened every half param for MLX, though
   MLX's matmul promotes a half weight against f32 activations itself (same
