@@ -65,6 +65,43 @@ pub type HipDeviceptr = u64; // `hipDeviceptr_t = void*`; we keep it as u64 for 
 pub type HiprtcProgram = *mut c_void;
 pub type HipGraph = *mut c_void;
 pub type HipGraphExec = *mut c_void;
+pub type HipMemGenericAllocationHandle = *mut c_void;
+
+/// `hipMemLocation` (ROCm HIP VMM API).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HipMemLocation {
+    pub type_: c_int,
+    pub id: c_int,
+}
+
+/// `allocFlags` sub-struct of `hipMemAllocationProp`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HipMemAllocFlags {
+    pub compression_type: u8,
+    pub gpu_direct_rdma_capable: u8,
+    pub usage: u16,
+}
+
+/// `hipMemAllocationProp` (ROCm HIP VMM API).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HipMemAllocationProp {
+    pub type_: c_int,
+    pub requested_handle_types: c_int,
+    pub location: HipMemLocation,
+    pub win32_handle_metadata: *mut c_void,
+    pub alloc_flags: HipMemAllocFlags,
+}
+
+/// `hipMemAccessDesc` (ROCm HIP VMM API).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HipMemAccessDesc {
+    pub location: HipMemLocation,
+    pub flags: c_int,
+}
 
 /// Error code. 0 = `hipSuccess`; anything else is a failure. We don't
 /// decode the variants — the integer value is enough to surface in
@@ -141,6 +178,28 @@ type FnHipGraphDestroy = unsafe extern "C" fn(HipGraph) -> HipError;
 type FnHipGraphExecDestroy = unsafe extern "C" fn(HipGraphExec) -> HipError;
 type FnHipGetDevice = unsafe extern "C" fn(*mut c_int) -> HipError;
 type FnHipGetDevicePropertiesR0600 = unsafe extern "C" fn(*mut c_void, c_int) -> HipError;
+pub type FnHipMemGetAllocGranularity =
+    unsafe extern "C" fn(*mut c_size_t, *const HipMemAllocationProp, c_int) -> HipError;
+pub type FnHipMemCreate = unsafe extern "C" fn(
+    *mut HipMemGenericAllocationHandle,
+    c_size_t,
+    *const HipMemAllocationProp,
+    u64,
+) -> HipError;
+pub type FnHipMemRelease = unsafe extern "C" fn(HipMemGenericAllocationHandle) -> HipError;
+pub type FnHipMemAddressReserve =
+    unsafe extern "C" fn(*mut HipDeviceptr, c_size_t, c_size_t, HipDeviceptr, u64) -> HipError;
+pub type FnHipMemAddressFree = unsafe extern "C" fn(HipDeviceptr, c_size_t) -> HipError;
+pub type FnHipMemMap = unsafe extern "C" fn(
+    HipDeviceptr,
+    c_size_t,
+    c_size_t,
+    HipMemGenericAllocationHandle,
+    u64,
+) -> HipError;
+pub type FnHipMemUnmap = unsafe extern "C" fn(HipDeviceptr, c_size_t) -> HipError;
+pub type FnHipMemSetAccess =
+    unsafe extern "C" fn(HipDeviceptr, c_size_t, *const HipMemAccessDesc, c_size_t) -> HipError;
 
 type FnHiprtcCreate = unsafe extern "C" fn(
     *mut HiprtcProgram,
@@ -203,6 +262,14 @@ pub struct HipRuntime {
     pub hip_graph_exec_destroy: FnHipGraphExecDestroy,
     pub hip_get_device: Option<FnHipGetDevice>,
     pub hip_get_device_properties_r0600: Option<FnHipGetDevicePropertiesR0600>,
+    pub hip_mem_get_allocation_granularity: Option<FnHipMemGetAllocGranularity>,
+    pub hip_mem_create: Option<FnHipMemCreate>,
+    pub hip_mem_release: Option<FnHipMemRelease>,
+    pub hip_mem_address_reserve: Option<FnHipMemAddressReserve>,
+    pub hip_mem_address_free: Option<FnHipMemAddressFree>,
+    pub hip_mem_map: Option<FnHipMemMap>,
+    pub hip_mem_unmap: Option<FnHipMemUnmap>,
+    pub hip_mem_set_access: Option<FnHipMemSetAccess>,
 
     // hipRTC
     pub hiprtc_create: FnHiprtcCreate,
@@ -290,6 +357,22 @@ impl HipRuntime {
                     b"hipGetDevicePropertiesR0600",
                     FnHipGetDevicePropertiesR0600
                 ),
+                hip_mem_get_allocation_granularity: sym_opt!(
+                    hip,
+                    b"hipMemGetAllocationGranularity",
+                    FnHipMemGetAllocGranularity
+                ),
+                hip_mem_create: sym_opt!(hip, b"hipMemCreate", FnHipMemCreate),
+                hip_mem_release: sym_opt!(hip, b"hipMemRelease", FnHipMemRelease),
+                hip_mem_address_reserve: sym_opt!(
+                    hip,
+                    b"hipMemAddressReserve",
+                    FnHipMemAddressReserve
+                ),
+                hip_mem_address_free: sym_opt!(hip, b"hipMemAddressFree", FnHipMemAddressFree),
+                hip_mem_map: sym_opt!(hip, b"hipMemMap", FnHipMemMap),
+                hip_mem_unmap: sym_opt!(hip, b"hipMemUnmap", FnHipMemUnmap),
+                hip_mem_set_access: sym_opt!(hip, b"hipMemSetAccess", FnHipMemSetAccess),
 
                 hiprtc_create: sym!(hiprtc, b"hiprtcCreateProgram", FnHiprtcCreate),
                 hiprtc_compile: sym!(hiprtc, b"hiprtcCompileProgram", FnHiprtcCompile),
@@ -617,11 +700,13 @@ fn visible_device_index() -> usize {
 
 // ── Convenience wrappers ─────────────────────────────────────────────
 
-/// Owned device buffer. `Drop` releases via `hipFree`.
+/// Owned (or non-owning VMM-backed view) device buffer. `Drop` releases owned
+/// buffers via `hipFree`.
 pub struct HipBuffer<T> {
     rt: Arc<HipRuntime>,
     pub ptr: HipDeviceptr,
     pub len: usize,
+    owned: bool,
     _marker: std::marker::PhantomData<T>,
 }
 
@@ -635,8 +720,22 @@ impl<T> HipBuffer<T> {
                 rt: rt.clone(),
                 ptr,
                 len,
+                owned: true,
                 _marker: std::marker::PhantomData,
             })
+        }
+    }
+
+    /// Wrap an existing device VA range (e.g., mapped via HIP VMM) without
+    /// taking `hipFree` ownership. Caller guarantees the backing mapping
+    /// outlives this buffer.
+    pub(crate) unsafe fn from_unowned(rt: &Arc<HipRuntime>, ptr: HipDeviceptr, len: usize) -> Self {
+        Self {
+            rt: rt.clone(),
+            ptr,
+            len,
+            owned: false,
+            _marker: std::marker::PhantomData,
         }
     }
 
@@ -660,7 +759,7 @@ impl<T> HipBuffer<T> {
 
 impl<T> Drop for HipBuffer<T> {
     fn drop(&mut self) {
-        if self.ptr != 0 {
+        if self.owned && self.ptr != 0 {
             // A free is device work like any other (see `device_lock`).
             let _device = crate::device::device_lock();
             unsafe {

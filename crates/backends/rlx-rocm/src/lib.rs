@@ -53,6 +53,7 @@ pub mod kernels;
 pub mod launch;
 pub mod rocm_gpu_kernels;
 pub mod vmath;
+pub mod vmem;
 pub mod llada2_gate_host {
     pub use super::host_ops::run_llada2_group_limited_gate;
 }

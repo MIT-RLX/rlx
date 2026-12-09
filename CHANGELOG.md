@@ -25,6 +25,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-rocm`: 3-band HIP VMM shared-parameter arena (`vmem.rs`).**
+  Adds HIP virtual memory bindings (`hipMemCreate`, `hipMemAddressReserve`,
+  `hipMemMap`, `hipMemSetAccess`, etc.), `HipBuffer::from_unowned`,
+  `SharedParamRegion` / `VirtualArena` (`[ shared_lo | private_act | shared_hi ]`),
+  and `RLX_ROCM_SHARED_PARAMS` (`with_param_sharing_scope`) so sibling
+  executables share one physical copy of weights without re-uploading, falling
+  back cleanly to private arenas when VMM is unsupported.
 - **`rlx-knn`: nearest-neighbour kernels and graphs** (dependency: Rayon only),
   ported from rinnd / PyNNDescent:
   - NEON (aarch64) and AVX2+FMA (x86_64, detected at run time) distance kernels:

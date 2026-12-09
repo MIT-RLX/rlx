@@ -34,6 +34,9 @@ pub struct Arena {
     pub half_offsets: HashMap<NodeId, (usize, HalfDtype)>,
     pub half_by_f32_off: HashMap<u32, (usize, HalfDtype)>,
     pub half_size: usize,
+
+    pub vmem: Option<crate::vmem::VirtualArena>,
+    pub shared_skip_upload: HashSet<NodeId>,
 }
 
 /// Cast op ids for the shared unary kernel (`unary.cu` cases 100–106). Same
@@ -192,14 +195,100 @@ fn pinned(graph: &Graph) -> HashSet<NodeId> {
     keep
 }
 
+/// Packed GGUF weight params that every reader addresses through a **64-bit**
+/// byte offset, so their slot may sit in the high VMM band past 16 GiB.
+pub fn gguf_weight_params(graph: &Graph, min_bytes: usize) -> HashSet<NodeId> {
+    let outputs: HashSet<NodeId> = graph.outputs.iter().copied().collect();
+    let mut out = HashSet::new();
+    for node in graph.nodes() {
+        if !matches!(node.op, Op::Param { .. }) || outputs.contains(&node.id) {
+            continue;
+        }
+        let bytes = node
+            .shape
+            .size_bytes()
+            .unwrap_or_else(|| node.shape.num_elements().unwrap_or(0) * 4);
+        if bytes < min_bytes {
+            continue;
+        }
+        out.insert(node.id);
+    }
+    if out.is_empty() {
+        return out;
+    }
+    for node in graph.nodes() {
+        let gguf_reader = matches!(
+            &node.op,
+            Op::DequantMatMul { scheme } | Op::DequantGroupedMatMul { scheme }
+                if scheme.is_gguf()
+        );
+        let aliases = matches!(
+            node.op,
+            Op::Reshape { .. } | Op::StopGradient | Op::Cast { .. }
+        );
+        for &inp in &node.inputs {
+            if out.contains(&inp) && (!gguf_reader || aliases) {
+                out.remove(&inp);
+            }
+        }
+    }
+    out
+}
+
+/// First byte offset a 32-bit f32 element index cannot reach: 2^32 elements * 4 bytes.
+pub fn elem_ceiling_bytes() -> usize {
+    (u32::MAX as usize + 1) * 4
+}
+
+/// Nodes that reach one of `roots` through a pure view chain (Reshape /
+/// StopGradient / identity Cast), mapped to the root they alias.
+pub fn view_alias_closure(graph: &Graph, roots: &HashSet<NodeId>) -> HashMap<NodeId, NodeId> {
+    let mut root_of: HashMap<NodeId, NodeId> = HashMap::new();
+    let mut out = HashMap::new();
+    for node in graph.nodes() {
+        let is_view = matches!(&node.op, Op::Reshape { .. } | Op::StopGradient)
+            || matches!(&node.op, Op::Cast { .. } if !cast_is_kernel(graph, node));
+        let r = if is_view {
+            match node.inputs.first() {
+                Some(in_id) => *root_of.get(in_id).unwrap_or(in_id),
+                None => node.id,
+            }
+        } else {
+            node.id
+        };
+        root_of.insert(node.id, r);
+        if r != node.id && roots.contains(&r) {
+            out.insert(node.id, r);
+        }
+    }
+    out
+}
+
 pub fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
     plan_f32_uniform_with(graph, align, arena_reuse_enabled())
+}
+
+pub fn plan_f32_uniform_excluding(
+    graph: &Graph,
+    align: usize,
+    exclude: &HashSet<NodeId>,
+) -> MemoryPlan {
+    plan_f32_uniform_excluding_with(graph, align, arena_reuse_enabled(), exclude)
 }
 
 /// [`plan_f32_uniform`] with the reuse decision passed in rather than read from
 /// the environment — so a test can exercise both plans without mutating global
 /// state that every other test in the process shares.
 pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> MemoryPlan {
+    plan_f32_uniform_excluding_with(graph, align, reuse, &HashSet::new())
+}
+
+pub fn plan_f32_uniform_excluding_with(
+    graph: &Graph,
+    align: usize,
+    reuse: bool,
+    exclude: &HashSet<NodeId>,
+) -> MemoryPlan {
     let mut assignments: HashMap<NodeId, BufferSlot> = HashMap::new();
     let mut schedule = Vec::with_capacity(graph.nodes().len());
     let mut cursor = 0usize;
@@ -211,6 +300,10 @@ pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> Memory
     let mut owns: HashSet<NodeId> = HashSet::new();
     let mut alias_of: HashMap<NodeId, NodeId> = HashMap::new();
     for node in graph.nodes() {
+        if exclude.contains(&node.id) {
+            schedule.push(node.id);
+            continue;
+        }
         // Reshape / StopGradient, and identity Casts, alias the input slot.
         // float→int / →Bool casts get their own slot + a conversion kernel.
         //
@@ -495,7 +588,59 @@ impl Arena {
             half_offsets: HashMap::new(),
             half_by_f32_off: HashMap::new(),
             half_size: 0,
+            vmem: None,
+            shared_skip_upload: HashSet::new(),
         }
+    }
+
+    /// Arena backed by a shared-parameter VMM range (`[ lo | act | hi ]`).
+    pub fn from_plan_vmem(
+        ctx: &Arc<RocmContext>,
+        plan: &MemoryPlan,
+        snap: &crate::vmem::RegionSnapshot,
+        lo_param_offsets: &HashMap<NodeId, (usize, usize)>,
+        hi_param_offsets: &HashMap<NodeId, (usize, usize)>,
+    ) -> Result<Self, crate::hip::HipError> {
+        let va = crate::vmem::VirtualArena::new(ctx, snap, plan.arena_size)?;
+        let act_base = va.act_base;
+        let hi_base = va.hi_base;
+        let total = va.total_bytes();
+        let buffer =
+            unsafe { HipBuffer::<f32>::from_unowned(&ctx.runtime, va.device_ptr(), total / 4) };
+        if va.act_bytes > 0 {
+            ctx.runtime
+                .memset_zero(va.device_ptr() + act_base as u64, va.act_bytes)?;
+        }
+        let mut offsets = HashMap::new();
+        let mut lens = HashMap::new();
+        for (id, slot) in &plan.assignments {
+            offsets.insert(*id, act_base + slot.offset);
+            lens.insert(*id, slot.size);
+        }
+        for (id, &(off, len)) in lo_param_offsets {
+            offsets.insert(*id, off);
+            lens.insert(*id, len);
+        }
+        for (id, &(off, len)) in hi_param_offsets {
+            offsets.insert(*id, hi_base + off);
+            lens.insert(*id, len);
+        }
+        Ok(Self {
+            buffer,
+            offsets,
+            lens,
+            size: total,
+            half_buffer: None,
+            half_offsets: HashMap::new(),
+            half_by_f32_off: HashMap::new(),
+            half_size: 0,
+            vmem: Some(va),
+            shared_skip_upload: HashSet::new(),
+        })
+    }
+
+    pub fn act_base(&self) -> usize {
+        self.vmem.as_ref().map_or(0, |v| v.act_base)
     }
 
     pub fn has(&self, id: NodeId) -> bool {
