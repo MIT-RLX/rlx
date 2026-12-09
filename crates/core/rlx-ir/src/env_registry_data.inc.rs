@@ -6329,6 +6329,15 @@
         layer: EnvLayer::Backend("rocm"),
     },
     EnvVarEntry {
+        name: "RLX_ROCM_HOIST_MIN_BYTES",
+        group: "rocm",
+        summary: "Minimum byte size for hoisting GGUF weight params above the 16 GiB u32 reach",
+        kind: EnvKind::U64,
+        stability: EnvStability::Internal,
+        aliases: &[],
+        layer: EnvLayer::Backend("rocm"),
+    },
+    EnvVarEntry {
         name: "RLX_ROCM_LEGACY_ATTENTION_ROW",
         group: "rocm",
         summary: "Use the legacy thread-per-row attention kernel instead of warp-per-row",

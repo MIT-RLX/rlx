@@ -192,14 +192,165 @@ fn pinned(graph: &Graph) -> HashSet<NodeId> {
     keep
 }
 
+/// Byte offset of a `Narrow` that is one contiguous block of its input (every
+/// dim before `axis` is 1), when it can be an offset view of the input's slot:
+/// real dtype, block start a multiple of `align`, not a graph output, and not
+/// fed to a `KvAppend` (which writes its input in place).
+fn narrow_view_bytes(graph: &Graph, node: &rlx_ir::Node, align: usize) -> Option<usize> {
+    let Op::Narrow { axis, start, .. } = &node.op else {
+        return None;
+    };
+    if node.shape.dtype().is_complex() || graph.outputs.contains(&node.id) {
+        return None;
+    }
+    let dims = graph.node(*node.inputs.first()?).shape.dims();
+    let static_dim = |d: &rlx_ir::Dim| d.is_static().then(|| d.unwrap_static());
+    if !dims[..*axis].iter().all(|d| static_dim(d) == Some(1)) {
+        return None;
+    }
+    let inner = dims[*axis + 1..]
+        .iter()
+        .map(static_dim)
+        .product::<Option<usize>>()?;
+    let bytes = start * inner * 4;
+    let writes_input = graph
+        .nodes()
+        .iter()
+        .any(|u| matches!(u.op, Op::KvAppend { .. }) && u.inputs.first() == Some(&node.id));
+    (bytes.is_multiple_of(align) && !writes_input).then_some(bytes)
+}
+
+fn arena_slot_bytes(node: &rlx_ir::Node, align: usize) -> usize {
+    let elems = node.shape.num_elements().unwrap_or(0);
+    let bytes = match node.shape.dtype() {
+        rlx_ir::DType::U8 | rlx_ir::DType::I8 => elems,
+        rlx_ir::DType::C64 => elems * 8,
+        rlx_ir::DType::C128 => elems * 16,
+        _ => elems * 4,
+    };
+    bytes.div_ceil(align.max(1)) * align.max(1)
+}
+
+/// Default `RLX_ROCM_HOIST_MIN_BYTES` (64 MiB): big enough that only tensors that
+/// push an arena past 16 GiB move above the 32-bit element ceiling.
+pub fn gguf_hoist_min_bytes() -> usize {
+    rlx_ir::env::var("RLX_ROCM_HOIST_MIN_BYTES")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(64 << 20)
+}
+
+/// Packed GGUF weight params that every reader addresses through a **64-bit**
+/// byte offset, so their slot may sit anywhere in the arena — including past
+/// the 16 GiB (2^32 f32-element) ceiling that `u32` element offsets cannot reach.
+pub fn gguf_weight_params(graph: &Graph, min_bytes: usize) -> HashSet<NodeId> {
+    let outputs: HashSet<NodeId> = graph.outputs.iter().copied().collect();
+    let mut out = HashSet::new();
+    for node in graph.nodes() {
+        if !matches!(node.op, Op::Param { .. }) || outputs.contains(&node.id) {
+            continue;
+        }
+        let bytes = node
+            .shape
+            .size_bytes()
+            .unwrap_or_else(|| node.shape.num_elements().unwrap_or(0) * 4);
+        if bytes < min_bytes {
+            continue;
+        }
+        out.insert(node.id);
+    }
+    if out.is_empty() {
+        return out;
+    }
+    for node in graph.nodes() {
+        let gguf_reader = matches!(
+            &node.op,
+            Op::DequantMatMul { scheme } | Op::DequantGroupedMatMul { scheme }
+                if scheme.is_gguf()
+        );
+        let aliases = matches!(
+            node.op,
+            Op::Reshape { .. } | Op::StopGradient | Op::Cast { .. }
+        );
+        for &inp in &node.inputs {
+            if out.contains(&inp) && (!gguf_reader || aliases) {
+                out.remove(&inp);
+            }
+        }
+    }
+    out
+}
+
+/// Place each hoisted `hi` param after the rest of the plan (and scratch regions).
+pub fn place_gguf_params_high(
+    plan: &mut MemoryPlan,
+    graph: &Graph,
+    hi: &HashSet<NodeId>,
+    align: usize,
+) {
+    let align = align.max(1);
+    let mut off = plan.arena_size.div_ceil(align) * align;
+    let mut ids: Vec<NodeId> = hi.iter().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let size = arena_slot_bytes(graph.node(id), align).max(align);
+        off = off.div_ceil(align) * align;
+        plan.assignments
+            .insert(id, BufferSlot { offset: off, size });
+        off += size;
+    }
+    if !hi.is_empty() {
+        plan.arena_size = off;
+    }
+}
+
+/// First byte offset a 32-bit f32 element index cannot reach: 2^32 elements * 4 bytes.
+pub fn elem_ceiling_bytes() -> usize {
+    (u32::MAX as usize + 1) * 4
+}
+
+/// Verify every remaining `u32`-addressed slot fits below [`elem_ceiling_bytes`].
+pub fn u32_reach_ok(
+    plan: &MemoryPlan,
+    graph: &Graph,
+    hi: &HashSet<NodeId>,
+) -> Result<(), (NodeId, usize, usize, usize)> {
+    for (id, slot) in &plan.assignments {
+        if hi.contains(id) {
+            continue;
+        }
+        if slot.offset + slot.size > elem_ceiling_bytes() {
+            return Err((*id, slot.offset, slot.offset + slot.size, slot.size));
+        }
+        let _ = graph;
+    }
+    Ok(())
+}
+
 pub fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
     plan_f32_uniform_with(graph, align, arena_reuse_enabled())
+}
+
+pub fn plan_f32_uniform_excluding(
+    graph: &Graph,
+    align: usize,
+    exclude: &HashSet<NodeId>,
+) -> MemoryPlan {
+    plan_f32_uniform_excluding_with(graph, align, arena_reuse_enabled(), exclude)
 }
 
 /// [`plan_f32_uniform`] with the reuse decision passed in rather than read from
 /// the environment — so a test can exercise both plans without mutating global
 /// state that every other test in the process shares.
 pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> MemoryPlan {
+    plan_f32_uniform_excluding_with(graph, align, reuse, &HashSet::new())
+}
+
+pub fn plan_f32_uniform_excluding_with(
+    graph: &Graph,
+    align: usize,
+    reuse: bool,
+    exclude: &HashSet<NodeId>,
+) -> MemoryPlan {
     let mut assignments: HashMap<NodeId, BufferSlot> = HashMap::new();
     let mut schedule = Vec::with_capacity(graph.nodes().len());
     let mut cursor = 0usize;
@@ -207,10 +358,34 @@ pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> Memory
     // a dead tensor's slot be handed to a later one without touching any of the
     // sizing or view rules below, which are the parts that are easy to get
     // subtly wrong and are shared with the executor's Nop predicate.
+    let align = align.max(1);
     let mut sized: Vec<(NodeId, usize)> = Vec::with_capacity(graph.nodes().len());
     let mut owns: HashSet<NodeId> = HashSet::new();
     let mut alias_of: HashMap<NodeId, NodeId> = HashMap::new();
+    let mut view_off: HashMap<NodeId, usize> = HashMap::new();
     for node in graph.nodes() {
+        if exclude.contains(&node.id) {
+            schedule.push(node.id);
+            continue;
+        }
+        let parent = node.inputs.first().map(|i| *alias_of.get(i).unwrap_or(i));
+        let narrow = narrow_view_bytes(graph, node, align).filter(|_| {
+            parent.is_some_and(|r| {
+                !exclude.contains(&r)
+                    && (alias_of.contains_key(&node.inputs[0]) || owns.contains(&r))
+                    && !matches!(
+                        graph.node(r).op,
+                        Op::Param { .. } | Op::Input { .. } | Op::Constant { .. }
+                    )
+            })
+        });
+        if let (Some(root), Some(bytes)) = (parent, narrow) {
+            let base = view_off.get(&node.inputs[0]).copied().unwrap_or(0);
+            view_off.insert(node.id, base + bytes);
+            alias_of.insert(node.id, root);
+            schedule.push(node.id);
+            continue;
+        }
         // Reshape / StopGradient, and identity Casts, alias the input slot.
         // float→int / →Bool casts get their own slot + a conversion kernel.
         //
@@ -232,6 +407,9 @@ pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> Memory
             // Follow the chain to the tensor that actually owns the storage, so
             // a Reshape of a Reshape resolves in one hop later on.
             let root = *alias_of.get(in_id).unwrap_or(in_id);
+            if let Some(&o) = view_off.get(in_id) {
+                view_off.insert(node.id, o);
+            }
             alias_of.insert(node.id, root);
             schedule.push(node.id);
             continue;
@@ -463,7 +641,11 @@ pub fn plan_f32_uniform_with(graph: &Graph, align: usize, reuse: bool) -> Memory
 
     // Aliases resolve to their root's slot once every owner has one.
     for (id, root) in &alias_of {
-        if let Some(slot) = assignments.get(root).cloned() {
+        if let Some(mut slot) = assignments.get(root).cloned() {
+            if let Some(&rel) = view_off.get(id) {
+                slot.offset += rel;
+                slot.size = arena_slot_bytes(graph.node(*id), 1);
+            }
             assignments.insert(*id, slot);
         }
     }
@@ -783,5 +965,46 @@ mod plan_tests {
         // A reshape chain must land on the storage it aliases, not a copy.
         assert_eq!(plan.assignments[&r].offset, plan.assignments[&a].offset);
         assert_eq!(plan.assignments[&r2].offset, plan.assignments[&a].offset);
+    }
+
+    #[test]
+    fn gguf_weight_params_filters_u64_readers_and_views() {
+        let mut g = Graph::new("hoist");
+        let x = g.input("x", Shape::new(&[1, 64], DType::F32));
+        let w_gguf = g.param("w_gguf", Shape::new(&[128, 64], DType::U8));
+        let w_view = g.param("w_view", Shape::new(&[128, 64], DType::U8));
+        let mm1 = g.add_node(
+            Op::DequantMatMul {
+                scheme: rlx_ir::quant::QuantScheme::GgufQ4_0,
+            },
+            vec![x, w_gguf],
+            Shape::new(&[1, 128], DType::F32),
+        );
+        let vr = g.add_node(
+            Op::Reshape {
+                new_shape: vec![64, 128],
+            },
+            vec![w_view],
+            Shape::new(&[64, 128], DType::U8),
+        );
+        g.set_outputs(vec![mm1, vr]);
+
+        let hoisted = gguf_weight_params(&g, 1024);
+        assert!(hoisted.contains(&w_gguf));
+        assert!(!hoisted.contains(&w_view));
+    }
+
+    #[test]
+    fn u32_reach_ok_allows_hoisted_past_16gib_and_rejects_unhoisted() {
+        let mut g = Graph::new("reach");
+        let x = g.input("x", Shape::new(&[4], DType::F32));
+        let w = g.param("w", Shape::new(&[4], DType::U8));
+        g.set_outputs(vec![x, w]);
+
+        let mut plan = plan_f32_uniform(&g, 16);
+        let hi = HashSet::from([w]);
+        plan.assignments.get_mut(&w).unwrap().offset = elem_ceiling_bytes() + 4096;
+        assert!(u32_reach_ok(&plan, &g, &hi).is_ok());
+        assert!(u32_reach_ok(&plan, &g, &HashSet::new()).is_err());
     }
 }

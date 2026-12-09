@@ -3404,7 +3404,10 @@ impl Step {
                 | Step::Binary { .. }
                 // binary_broadcast.cu: f32 element offsets, `size_t` indices.
                 | Step::BinaryBroadcast { .. }
+                | Step::Compare { .. }
                 | Step::Concat { .. }
+                | Step::DequantGroupedMatmulGguf { .. }
+                | Step::DequantMatmulGguf { .. }
                 // conv2d*.cu / conv_bias_act_epilogue.cu index f32 elements
                 // with products bounded by their own tensors; the backward
                 // steps keep u64 byte offsets and pass `bytes / 4`; MIOpen
@@ -3527,6 +3530,10 @@ impl Step {
                 ..
             } => gdn_on_device(*use_carry, *state_size),
             Step::Llada2GroupLimitedGate { .. }
+            // `gguf_gpu::run_dequant_grouped_matmul_gguf_gpu` syncs the stream
+            // and reads `x`/`idx` D2H for host expert sorting; `MlxHost` runs on CPU.
+            | Step::DequantGroupedMatmulGguf { .. }
+            | Step::DequantGroupedMatmulMlxHost { .. }
             | Step::MsDeformAttnHost { .. }
             | Step::CollectiveHost { .. }
             | Step::UmapKnn { .. }
@@ -3612,5 +3619,21 @@ mod graph_capture_tests {
         let sched = vec![rng_normal_step(), rng_uniform_step()];
         assert!(schedule_graph_capture_safe(&sched, true));
         assert!(!schedule_graph_capture_safe(&sched, false));
+    }
+
+    #[test]
+    fn grouped_gguf_is_not_capture_safe() {
+        let step = Step::DequantGroupedMatmulGguf {
+            m: 1,
+            k: 16,
+            n: 16,
+            num_experts: 2,
+            scheme_id: 20,
+            x_byte_off: 0,
+            w_byte_off: 0,
+            idx_byte_off: 0,
+            out_byte_off: 0,
+        };
+        assert!(!step.graph_capture_safe(true));
     }
 }
