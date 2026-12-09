@@ -25,6 +25,11 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-ir` / `rlx-runtime`: zero-dependency Linux sysfs VRAM reader
+  (`vram_sysfs`).** Reads `mem_info_vram_total` and `mem_info_vram_used`
+  from `/sys/bus/pci/devices/<bdf>/` and computes physical free bytes,
+  cap fractions, and budgets via `PciBdf`, `read_vram_for_pci`,
+  `physical_free_bytes`, `compute_vram_cap_fraction`, and `compute_vram_budget_bytes`.
 - **`rlx-knn`: nearest-neighbour kernels and graphs** (dependency: Rayon only),
   ported from rinnd / PyNNDescent:
   - NEON (aarch64) and AVX2+FMA (x86_64, detected at run time) distance kernels:

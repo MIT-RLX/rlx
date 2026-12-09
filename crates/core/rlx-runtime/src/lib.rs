@@ -494,6 +494,7 @@ pub use rlx_opt::{PipelineInspect, inspect_pipeline};
 // Re-export IR types for convenience
 pub use rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPolicy};
 pub use rlx_ir::op;
+pub use rlx_ir::vram_sysfs;
 pub use rlx_ir::{
     BindingManifest, CompilationMode, DType, Graph, HirExtensionFn, HirReflection, IoBindingEntry,
     ManifestDiff, ModelComponent, ModelPhase, ModelVariant, Node, NodeId, Op, RngBackend,
