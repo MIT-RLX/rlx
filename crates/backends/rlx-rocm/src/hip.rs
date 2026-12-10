@@ -125,8 +125,11 @@ type FnHipStreamDestroy = unsafe extern "C" fn(HipStream) -> HipError;
 type FnHipEventCreate = unsafe extern "C" fn(*mut HipEvent, c_uint) -> HipError;
 type FnHipEventRecord = unsafe extern "C" fn(HipEvent, HipStream) -> HipError;
 type FnHipEventDestroy = unsafe extern "C" fn(HipEvent) -> HipError;
+type FnHipEventSync = unsafe extern "C" fn(HipEvent) -> HipError;
+type FnHipEventElapsed = unsafe extern "C" fn(*mut f32, HipEvent, HipEvent) -> HipError;
 type FnHipStreamWaitEvent = unsafe extern "C" fn(HipStream, HipEvent, c_uint) -> HipError;
 type FnHipDeviceSync = unsafe extern "C" fn() -> HipError;
+type FnHipStreamIsCapturing = unsafe extern "C" fn(HipStream, *mut c_int) -> HipError;
 type FnHipStreamBeginCapture = unsafe extern "C" fn(HipStream, c_uint) -> HipError;
 type FnHipStreamEndCapture = unsafe extern "C" fn(HipStream, *mut HipGraph) -> HipError;
 type FnHipGraphInstantiate = unsafe extern "C" fn(
@@ -193,8 +196,11 @@ pub struct HipRuntime {
     pub hip_event_create: FnHipEventCreate,
     pub hip_event_record: FnHipEventRecord,
     pub hip_event_destroy: FnHipEventDestroy,
+    pub hip_event_sync: Option<FnHipEventSync>,
+    pub hip_event_elapsed: Option<FnHipEventElapsed>,
     pub hip_stream_wait_event: FnHipStreamWaitEvent,
     pub hip_device_sync: FnHipDeviceSync,
+    pub hip_stream_is_capturing: Option<FnHipStreamIsCapturing>,
     pub hip_stream_begin_capture: FnHipStreamBeginCapture,
     pub hip_stream_end_capture: FnHipStreamEndCapture,
     pub hip_graph_instantiate: FnHipGraphInstantiate,
@@ -272,8 +278,15 @@ impl HipRuntime {
                 hip_event_create: sym!(hip, b"hipEventCreateWithFlags", FnHipEventCreate),
                 hip_event_record: sym!(hip, b"hipEventRecord", FnHipEventRecord),
                 hip_event_destroy: sym!(hip, b"hipEventDestroy", FnHipEventDestroy),
+                hip_event_sync: sym_opt!(hip, b"hipEventSynchronize", FnHipEventSync),
+                hip_event_elapsed: sym_opt!(hip, b"hipEventElapsedTime", FnHipEventElapsed),
                 hip_stream_wait_event: sym!(hip, b"hipStreamWaitEvent", FnHipStreamWaitEvent),
                 hip_device_sync: sym!(hip, b"hipDeviceSynchronize", FnHipDeviceSync),
+                hip_stream_is_capturing: sym_opt!(
+                    hip,
+                    b"hipStreamIsCapturing",
+                    FnHipStreamIsCapturing
+                ),
                 hip_stream_begin_capture: sym!(
                     hip,
                     b"hipStreamBeginCapture",
@@ -691,6 +704,7 @@ unsafe impl<T> Sync for HipBuffer<T> {}
 impl Drop for HipKernel {
     fn drop(&mut self) {
         if !self.module.is_null() {
+            let _device = crate::device::device_lock();
             unsafe {
                 let _ = (self.rt.hip_module_unload)(self.module);
             }
@@ -700,6 +714,7 @@ impl Drop for HipKernel {
 
 impl HipKernel {
     pub fn from_hsaco(rt: &Arc<HipRuntime>, hsaco: &[u8], entry: &str) -> Result<Self, HipError> {
+        let _device = crate::device::device_lock();
         unsafe {
             let mut module: HipModule = ptr::null_mut();
             (rt.hip_module_load_data)(&mut module, hsaco.as_ptr() as *const c_void).ok()?;

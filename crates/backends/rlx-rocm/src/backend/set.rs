@@ -54,6 +54,7 @@ impl RocmExecutable {
             let off_f32 = self.arena.offset(id) / 4;
             let bytes = data.len() * 4;
             let dst = self.arena.buffer.ptr + (off_f32 as u64) * 4;
+            self.lt_cache.invalidate_range(dst, bytes as u64);
             unsafe {
                 let _ = (self.ctx.runtime.hip_memcpy_htod)(dst, data.as_ptr() as *const _, bytes);
             }
@@ -67,6 +68,8 @@ impl RocmExecutable {
             && self.arena.has(id)
         {
             let byte_off = self.arena.offset(id);
+            let dst = self.arena.buffer.ptr + byte_off as u64;
+            self.lt_cache.invalidate_range(dst, data.len() as u64);
             crate::gguf_host::upload_param_bytes(&self.ctx, &mut self.arena.buffer, byte_off, data);
             return;
         }

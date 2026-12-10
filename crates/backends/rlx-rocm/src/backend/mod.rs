@@ -153,6 +153,8 @@ pub struct RocmExecutable {
     moe_resident_layers: Option<Vec<std::sync::Arc<[bool]>>>,
     /// Merged (union) residency mask, used when no per-layer table is set.
     moe_resident_merged: Option<std::sync::Arc<[bool]>>,
+    /// Per-executable hipBLASLt FP16 weight & tuned heuristic cache.
+    pub(crate) lt_cache: crate::hipblaslt::LtGemmCache,
 }
 
 impl RocmExecutable {
