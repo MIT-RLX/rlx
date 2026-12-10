@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use crate::hip::{HipCtx, HipRuntime, HipStream};
+use crate::hip::{HipCtx, HipDevice, HipRuntime, HipStream};
 use crate::hipblas::{HipblasContext, HipblasRuntime};
 use crate::hipblaslt::{HipblasLtContext, HipblasLtRuntime};
 use crate::miopen::{MiopenContext, MiopenRuntime};
@@ -25,6 +25,7 @@ use crate::miopen::{MiopenContext, MiopenRuntime};
 /// on (matches cudarc's `ctx.default_stream()` shape).
 pub struct RocmContext {
     pub runtime: Arc<HipRuntime>,
+    pub device: HipDevice,
     pub ctx: HipCtx,
     pub default_stream: HipStream,
 }
@@ -196,6 +197,7 @@ fn build_context() -> Option<Arc<RocmContext>> {
 
         Some(Arc::new(RocmContext {
             runtime,
+            device,
             ctx,
             default_stream: stream,
         }))

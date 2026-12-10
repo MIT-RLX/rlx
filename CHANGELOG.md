@@ -25,6 +25,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-rocm`: 3-band HIP VMM shared-parameter arena (`vmem.rs`).**
+  Adds HIP virtual memory bindings (`hipMemCreate`, `hipMemAddressReserve`,
+  `hipMemMap`, `hipMemSetAccess`, etc.), `HipBuffer::from_unowned`,
+  `SharedParamRegion` / `VirtualArena` (`[ shared_lo | private_act | shared_hi ]`),
+  and `RLX_ROCM_SHARED_PARAMS` (`with_param_sharing_scope`) so sibling
+  executables share one physical copy of weights without re-uploading, falling
+  back cleanly to private arenas when VMM is unsupported.
 - **`rlx-rocm`: `>16 GiB` GGUF parameter hoisting and zero-copy contiguous `Narrow` views.**
   Adds `gguf_weight_params`, `place_gguf_params_high`, `u32_reach_ok`, and
   `RLX_ROCM_HOIST_MIN_BYTES` (`64 MiB` default) in `arena.rs` /

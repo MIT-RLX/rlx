@@ -106,39 +106,148 @@ impl RocmExecutable {
         let graph =
             rlx_opt::rlx_fusion::expand_partial_broadcast::ExpandPartialBatchBroadcast.run(graph);
 
-        let hoisted = gguf_weight_params(&graph, gguf_hoist_min_bytes());
         let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);
-        let mut plan = plan_f32_uniform_excluding(&graph, 16, &hoisted);
-        let dequant_scratch_off = if dequant_scratch > 0 {
-            let aligned = plan.arena_size.div_ceil(16) * 16;
-            plan.arena_size = aligned + dequant_scratch;
-            aligned
-        } else {
-            0
-        };
         let gn_stats_scratch = group_norm_stats_bytes(&graph);
-        let gn_stats_scratch_off = if gn_stats_scratch > 0 {
-            let aligned = plan.arena_size.div_ceil(16) * 16;
-            plan.arena_size = aligned + gn_stats_scratch;
-            aligned
-        } else {
-            0
-        };
-        // Low-region end before hoisted GGUF weights are placed past 16 GiB.
-        let arena_low_end = plan.arena_size;
-        place_gguf_params_high(&mut plan, &graph, &hoisted, 16);
-        if let Err((id, off, end, size)) = u32_reach_ok(&plan, &graph, &hoisted) {
-            panic!(
-                "rlx-rocm: node {id:?} occupies bytes {off}..{end} ({size} bytes) of a {:.3} GiB arena, \
-                 past the 16 GiB a 32-bit f32 element index reaches. Split the graph.",
-                plan.arena_size as f64 / (1u64 << 30) as f64,
-            );
+        let mut dequant_scratch_off = 0usize;
+        let mut gn_stats_scratch_off = 0usize;
+        let mut arena_low_end = 0usize;
+        let mut vmem_built: Option<(rlx_opt::memory::MemoryPlan, Arena)> = None;
+
+        if crate::vmem::enabled() {
+            let hoisted = gguf_weight_params(&graph, 1 << 20);
+            let mut lo_params: Vec<(NodeId, String, usize)> = Vec::new();
+            let mut hi_params: Vec<(NodeId, String, usize)> = Vec::new();
+            for node in graph.nodes() {
+                if let Op::Param { name } = &node.op {
+                    let bytes = node
+                        .shape
+                        .size_bytes()
+                        .unwrap_or_else(|| node.shape.num_elements().unwrap_or(0) * 4);
+                    if bytes > 0 {
+                        if hoisted.contains(&node.id) {
+                            hi_params.push((node.id, name.clone(), bytes));
+                        } else {
+                            lo_params.push((node.id, name.clone(), bytes));
+                        }
+                    }
+                }
+            }
+            if !lo_params.is_empty() || !hi_params.is_empty() {
+                let mut lo_offsets: HashMap<NodeId, (usize, usize)> = HashMap::new();
+                let mut hi_offsets: HashMap<NodeId, (usize, usize)> = HashMap::new();
+                let snap_res = crate::vmem::with_region(&ctx, crate::vmem::scope(), |region| {
+                    for (id, name, bytes) in &lo_params {
+                        let off = region.lo_slot(name, *bytes)?;
+                        lo_offsets.insert(*id, (off, *bytes));
+                    }
+                    for (id, name, bytes) in &hi_params {
+                        let off = region.hi_slot(name, *bytes)?;
+                        hi_offsets.insert(*id, (off, *bytes));
+                    }
+                    Ok::<_, crate::hip::HipError>(region.snapshot())
+                });
+                if let Ok(Ok(snap)) = snap_res {
+                    let lo_roots: std::collections::HashSet<NodeId> =
+                        lo_offsets.keys().copied().collect();
+                    for (view, root) in crate::arena::view_alias_closure(&graph, &lo_roots) {
+                        if let Some(&slot) = lo_offsets.get(&root) {
+                            lo_offsets.insert(view, slot);
+                        }
+                    }
+                    let mut exclude: std::collections::HashSet<NodeId> =
+                        lo_offsets.keys().copied().collect();
+                    exclude.extend(hi_offsets.keys().copied());
+                    let mut plan = plan_f32_uniform_excluding(&graph, 16, &exclude);
+                    let dq_off = if dequant_scratch > 0 {
+                        let aligned = plan.arena_size.div_ceil(16) * 16;
+                        plan.arena_size = aligned + dequant_scratch;
+                        aligned
+                    } else {
+                        0
+                    };
+                    let gn_off = if gn_stats_scratch > 0 {
+                        let aligned = plan.arena_size.div_ceil(16) * 16;
+                        plan.arena_size = aligned + gn_stats_scratch;
+                        aligned
+                    } else {
+                        0
+                    };
+                    if let Ok(mut vmem_arena) =
+                        Arena::from_plan_vmem(&ctx, &plan, &snap, &lo_offsets, &hi_offsets)
+                    {
+                        let act_base = vmem_arena.act_base();
+                        let low_end = act_base + plan.arena_size;
+                        assert!(
+                            low_end <= crate::arena::elem_ceiling_bytes(),
+                            "rlx-rocm: shared-lo + activations occupies {:.3} GiB, past 16 GiB u32 reach",
+                            low_end as f64 / (1u64 << 30) as f64
+                        );
+                        if let Ok(skip) =
+                            crate::vmem::with_region(&ctx, crate::vmem::scope(), |region| {
+                                let mut skip = std::collections::HashSet::new();
+                                for (id, name, bytes) in lo_params.iter().chain(hi_params.iter()) {
+                                    if !region.claim_upload(name, *bytes) {
+                                        skip.insert(*id);
+                                    }
+                                }
+                                skip
+                            })
+                        {
+                            vmem_arena.shared_skip_upload = skip;
+                        }
+                        dequant_scratch_off = if dequant_scratch > 0 {
+                            act_base + dq_off
+                        } else {
+                            0
+                        };
+                        gn_stats_scratch_off = if gn_stats_scratch > 0 {
+                            act_base + gn_off
+                        } else {
+                            0
+                        };
+                        arena_low_end = low_end;
+                        plan.arena_size = vmem_arena.size;
+                        vmem_built = Some((plan, vmem_arena));
+                    }
+                }
+            }
         }
-        // Every `*_byte_off` in `Step` is `u64`, while shared kernels using 32-bit
-        // element offsets require non-hoisted slots within `u32::MAX * 4` bytes and
-        // arenas past 4 GiB to pass `Step::offsets_reach_16_gib`.
+
+        let (plan, mut arena) = if let Some((plan, vmem_arena)) = vmem_built {
+            (plan, vmem_arena)
+        } else {
+            let hoisted = gguf_weight_params(&graph, gguf_hoist_min_bytes());
+            let mut plan = plan_f32_uniform_excluding(&graph, 16, &hoisted);
+            dequant_scratch_off = if dequant_scratch > 0 {
+                let aligned = plan.arena_size.div_ceil(16) * 16;
+                plan.arena_size = aligned + dequant_scratch;
+                aligned
+            } else {
+                0
+            };
+            gn_stats_scratch_off = if gn_stats_scratch > 0 {
+                let aligned = plan.arena_size.div_ceil(16) * 16;
+                plan.arena_size = aligned + gn_stats_scratch;
+                aligned
+            } else {
+                0
+            };
+            // Low-region end before hoisted GGUF weights are placed past 16 GiB.
+            arena_low_end = plan.arena_size;
+            place_gguf_params_high(&mut plan, &graph, &hoisted, 16);
+            if let Err((id, off, end, size)) = u32_reach_ok(&plan, &graph, &hoisted) {
+                panic!(
+                    "rlx-rocm: node {id:?} occupies bytes {off}..{end} ({size} bytes) of a {:.3} GiB arena, \
+                     past the 16 GiB a 32-bit f32 element index reaches. Split the graph.",
+                    plan.arena_size as f64 / (1u64 << 30) as f64,
+                );
+            }
+            let arena = Arena::from_plan(&ctx, &plan);
+            (plan, arena)
+        };
+        // Shared kernels require non-hoisted slots within `u32::MAX * 4` bytes,
+        // and arenas past 4 GiB must pass `Step::offsets_reach_16_gib`.
         let arena_past_4gib = arena_low_end > u32::MAX as usize;
-        let mut arena = Arena::from_plan(&ctx, &plan);
         for node in graph.nodes() {
             let slot_bytes = node
                 .shape

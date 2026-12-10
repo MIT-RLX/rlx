@@ -134,6 +134,14 @@ pub fn with_param_sharing_scope<R>(label: &str, f: impl FnOnce() -> R) -> R {
             rlx_metal::shared_weights::set_scope(Some(label.to_string()));
             before
         });
+    #[cfg(feature = "rocm")]
+    let rocm_before = rlx_ir::env::var_result("RLX_ROCM_SHARED_PARAMS")
+        .map_or(true, |v| v != "0")
+        .then(|| {
+            let before = rlx_rocm::vmem::scope();
+            rlx_rocm::vmem::set_scope_from_label(label);
+            before
+        });
     #[cfg(feature = "cuda")]
     let out = {
         let before = rlx_cuda::vmem::scope();
@@ -147,6 +155,10 @@ pub fn with_param_sharing_scope<R>(label: &str, f: impl FnOnce() -> R) -> R {
         let _ = label;
         f()
     };
+    #[cfg(feature = "rocm")]
+    if let Some(before) = rocm_before {
+        rlx_rocm::vmem::set_scope(before);
+    }
     #[cfg(all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")))]
     if let Some(before) = metal_before {
         rlx_metal::shared_weights::set_scope(before);

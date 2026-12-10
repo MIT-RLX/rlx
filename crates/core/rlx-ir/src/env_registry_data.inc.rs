@@ -6428,6 +6428,15 @@
         layer: EnvLayer::Backend("rocm"),
     },
     EnvVarEntry {
+        name: "RLX_ROCM_SHARED_PARAMS",
+        group: "rocm",
+        summary: "Back shared parameters with one HIP VMM region across sibling executables (default 1; 0 disables)",
+        kind: EnvKind::BoolOr { default: true },
+        stability: EnvStability::Internal,
+        aliases: &[],
+        layer: EnvLayer::Backend("rocm"),
+    },
+    EnvVarEntry {
         name: "RLX_ROCM_SSM_HOST_FALLBACK",
         group: "rocm",
         summary: "Force SSM ops onto the host on ROCm",

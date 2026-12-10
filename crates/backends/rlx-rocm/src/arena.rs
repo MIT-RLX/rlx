@@ -34,6 +34,9 @@ pub struct Arena {
     pub half_offsets: HashMap<NodeId, (usize, HalfDtype)>,
     pub half_by_f32_off: HashMap<u32, (usize, HalfDtype)>,
     pub half_size: usize,
+
+    pub vmem: Option<crate::vmem::VirtualArena>,
+    pub shared_skip_upload: HashSet<NodeId>,
 }
 
 /// Cast op ids for the shared unary kernel (`unary.cu` cases 100–106). Same
@@ -324,6 +327,30 @@ pub fn u32_reach_ok(
         let _ = graph;
     }
     Ok(())
+}
+
+/// Nodes that reach one of `roots` through a pure view chain (Reshape /
+/// StopGradient / identity Cast), mapped to the root they alias.
+pub fn view_alias_closure(graph: &Graph, roots: &HashSet<NodeId>) -> HashMap<NodeId, NodeId> {
+    let mut root_of: HashMap<NodeId, NodeId> = HashMap::new();
+    let mut out = HashMap::new();
+    for node in graph.nodes() {
+        let is_view = matches!(&node.op, Op::Reshape { .. } | Op::StopGradient)
+            || matches!(&node.op, Op::Cast { .. } if !cast_is_kernel(graph, node));
+        let r = if is_view {
+            match node.inputs.first() {
+                Some(in_id) => *root_of.get(in_id).unwrap_or(in_id),
+                None => node.id,
+            }
+        } else {
+            node.id
+        };
+        root_of.insert(node.id, r);
+        if r != node.id && roots.contains(&r) {
+            out.insert(node.id, r);
+        }
+    }
+    out
 }
 
 pub fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
@@ -677,7 +704,59 @@ impl Arena {
             half_offsets: HashMap::new(),
             half_by_f32_off: HashMap::new(),
             half_size: 0,
+            vmem: None,
+            shared_skip_upload: HashSet::new(),
         }
+    }
+
+    /// Arena backed by a shared-parameter VMM range (`[ lo | act | hi ]`).
+    pub fn from_plan_vmem(
+        ctx: &Arc<RocmContext>,
+        plan: &MemoryPlan,
+        snap: &crate::vmem::RegionSnapshot,
+        lo_param_offsets: &HashMap<NodeId, (usize, usize)>,
+        hi_param_offsets: &HashMap<NodeId, (usize, usize)>,
+    ) -> Result<Self, crate::hip::HipError> {
+        let va = crate::vmem::VirtualArena::new(ctx, snap, plan.arena_size)?;
+        let act_base = va.act_base;
+        let hi_base = va.hi_base;
+        let total = va.total_bytes();
+        let buffer =
+            unsafe { HipBuffer::<f32>::from_unowned(&ctx.runtime, va.device_ptr(), total / 4) };
+        if va.act_bytes > 0 {
+            ctx.runtime
+                .memset_zero(va.device_ptr() + act_base as u64, va.act_bytes)?;
+        }
+        let mut offsets = HashMap::new();
+        let mut lens = HashMap::new();
+        for (id, slot) in &plan.assignments {
+            offsets.insert(*id, act_base + slot.offset);
+            lens.insert(*id, slot.size);
+        }
+        for (id, &(off, len)) in lo_param_offsets {
+            offsets.insert(*id, off);
+            lens.insert(*id, len);
+        }
+        for (id, &(off, len)) in hi_param_offsets {
+            offsets.insert(*id, hi_base + off);
+            lens.insert(*id, len);
+        }
+        Ok(Self {
+            buffer,
+            offsets,
+            lens,
+            size: total,
+            half_buffer: None,
+            half_offsets: HashMap::new(),
+            half_by_f32_off: HashMap::new(),
+            half_size: 0,
+            vmem: Some(va),
+            shared_skip_upload: HashSet::new(),
+        })
+    }
+
+    pub fn act_base(&self) -> usize {
+        self.vmem.as_ref().map_or(0, |v| v.act_base)
     }
 
     pub fn has(&self, id: NodeId) -> bool {

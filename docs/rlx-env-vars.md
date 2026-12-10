@@ -795,6 +795,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_ROCM_PROFILE_STEPS` | Internal | Bool | Backend(rocm) | Attribute wall time to each op kind by syncing between steps |
 | `RLX_ROCM_RNN_HOST_FALLBACK` | Internal | Bool | Backend(rocm) | Force RNN ops onto the host on ROCm |
 | `RLX_ROCM_SCHEDULE_MATMUL` | Internal | String | Backend(rocm) | Source for the HIP matmul kernel: schedule-IR emitted vs handwritten |
+| `RLX_ROCM_SHARED_PARAMS` | Internal | BoolOr | Backend(rocm) | Back shared parameters with one HIP VMM region across sibling executables (default 1; 0 disables) |
 | `RLX_ROCM_SMI_INDEX` | Internal | U64 | Backend(rocm) | rocm-smi card index for contention gating (follows HIP_VISIBLE_DEVICES) |
 | `RLX_ROCM_SSM_HOST_FALLBACK` | Internal | Bool | Backend(rocm) | Force SSM ops onto the host on ROCm |
 | `RLX_ROCM_TRACE_STEPS` | Internal | Bool | Backend(rocm) | Print each step synchronously so a crashing kernel is identifiable |

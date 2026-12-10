@@ -51,6 +51,9 @@ impl RocmExecutable {
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
         {
+            if self.arena.shared_skip_upload.contains(&id) {
+                return;
+            }
             let off_f32 = self.arena.offset(id) / 4;
             let bytes = data.len() * 4;
             let dst = self.arena.buffer.ptr + (off_f32 as u64) * 4;
@@ -67,6 +70,9 @@ impl RocmExecutable {
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
         {
+            if self.arena.shared_skip_upload.contains(&id) {
+                return;
+            }
             let byte_off = self.arena.offset(id);
             let dst = self.arena.buffer.ptr + byte_off as u64;
             self.lt_cache.invalidate_range(dst, data.len() as u64);
