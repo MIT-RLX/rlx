@@ -25,6 +25,11 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-text`: tail-seeded incremental streaming detokenizer.**
+  `DetokenizerState` (`crates/io/rlx-text/src/detokenize.rs`) primes a bounded
+  tail window (`INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET = 5` non-empty tokens
+  plus up to 3 UTF-8 boundary extension tokens) instead of re-decoding the full
+  prompt prefix on every token.
 - **`rlx-ir` / `rlx-cpu` / `rlx-cuda`: exact operator probe suite (`exact_probe`).**
   Adds deterministic 0-ULP reference probes, derived-bound norm/softmax/RoPE
   oracles, failing-shape shrinker, and JSON replay bundles (`--features std`).
@@ -204,6 +209,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- **`rlx-text` tail-seeded streaming detokenizer** (`DetokenizerState` vs
+  full-prefix `incremental_emit`, AMD Ryzen AI MAX+ 395 CPU, `--release`, 1+3
+  warm floor, 100% character-for-character delta parity): first-delta latency
+  drops from `0.330 ms` → `0.003 ms` (`115.2×`) at 2K tokens up to
+  `24.346 ms` → `0.003 ms` (`7,853.5×`) at 131K tokens; 128-token stream
+  drops from `21.871 ms` → `0.396 ms` (`55.3×`) at 2K up to
+  `1,782.897 ms` → `0.389 ms` (`4,582.7×`) at 131K.
 - **`rlx-text` parallel long-prompt tokenization** (`encode_raw_parallel` /
   `TokenizerHandle::encode` vs `encode_serial`, AMD Ryzen AI MAX+ 395 CPU,
   `--release`, 1+3 warm floor, 100% bit-exact token IDs): splits prompts

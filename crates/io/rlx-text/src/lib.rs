@@ -22,7 +22,10 @@ pub use chat::{
     ChatMessage, ChatRenderOptions, ChatTemplate, ChatTemplateSource, auto_chat_template,
     builtin_chat_template, builtin_chat_template_for_dir,
 };
-pub use detokenize::{StreamingDetokenizer, incremental_emit};
+pub use detokenize::{
+    DetokenizerState, INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET, StreamingDetokenizer,
+    incremental_emit, tail_seed_slice,
+};
 pub use model_codec::{ModelTokenizer, install_model_tokenizer, model_tokenizer};
 pub use rlx_runtime::SampleOpts;
 pub use sampling::{argmax, sample_next};
