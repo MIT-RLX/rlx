@@ -25,6 +25,9 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-ir` / `rlx-cpu` / `rlx-cuda`: exact operator probe suite (`exact_probe`).**
+  Adds deterministic 0-ULP reference probes, derived-bound norm/softmax/RoPE
+  oracles, failing-shape shrinker, and JSON replay bundles (`--features std`).
 - **`rlx-ir` / `rlx-runtime`: zero-dependency Linux sysfs VRAM reader
   (`vram_sysfs`).** Reads `mem_info_vram_total` and `mem_info_vram_used`
   from `/sys/bus/pci/devices/<bdf>/` and computes physical free bytes,
