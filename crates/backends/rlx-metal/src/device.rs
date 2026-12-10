@@ -76,6 +76,34 @@ impl MetalDevice {
         buf
     }
 
+    /// Allocate a shared (CPU+GPU accessible) buffer without eager CPU zero-fill.
+    ///
+    /// Safe only for buffers completely initialized by the caller before GPU
+    /// reads (e.g. packed weight buffers written via `set_param`), where an
+    /// eager `write_bytes(..., 0, bytes)` would fault 17+ GiB upfront while
+    /// macOS VM already zero-fills fresh anonymous pages on demand.
+    pub fn alloc_shared_no_zero(&self, bytes: usize) -> crate::mtl::Buffer {
+        let buf = self
+            .device
+            .new_buffer(bytes as u64, MTLResourceOptions::StorageModeShared);
+        if bytes > 0 && buf.contents().is_null() {
+            panic!(
+                "rlx-metal: failed to allocate a {:.2} GB shared buffer                  (maxBufferLength {:.2} GB, likely out of free RAM).                  Lower the stage size or shard the arena.",
+                bytes as f64 / 1e9,
+                self.device.max_buffer_length() as f64 / 1e9,
+            );
+        }
+        if rlx_ir::env::var_os("RLX_METAL_DEBUG").is_some() && bytes > 1 << 30 {
+            eprintln!(
+                "[rlx-metal] alloc_shared_no_zero {:.2} GB (maxBufferLength {:.2} GB) → length {:.2} GB",
+                bytes as f64 / 1e9,
+                self.device.max_buffer_length() as f64 / 1e9,
+                buf.length() as f64 / 1e9,
+            );
+        }
+        buf
+    }
+
     /// Allocate a private (GPU-only) buffer. Lower latency for GPU access.
     pub fn alloc_private(&self, bytes: usize) -> crate::mtl::Buffer {
         self.device

@@ -672,6 +672,41 @@ impl DeviceRef {
         }
     }
 
+    /// `newLibraryWithData:error:` — +1 (AOT-embedded `.metallib` bytes).
+    #[cfg_attr(not(has_aot_dequant_metallib), allow(dead_code))]
+    pub fn new_library_with_data(&self, bytes: &[u8]) -> Result<Library, String> {
+        unsafe extern "C" {
+            fn dispatch_data_create(
+                buffer: *const c_void,
+                size: usize,
+                queue: *const c_void,
+                destructor: *const c_void,
+            ) -> *mut Object;
+            fn dispatch_release(object: *mut Object);
+        }
+        unsafe {
+            let data = dispatch_data_create(
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if data.is_null() {
+                return Err("dispatch_data_create returned null".to_string());
+            }
+            let mut err: *mut Object = std::ptr::null_mut();
+            let lib: *mut Object = msg_send![self.as_ptr(),
+                newLibraryWithData: data
+                             error: &mut err];
+            dispatch_release(data);
+            if lib.is_null() {
+                Err(err_string(err))
+            } else {
+                Ok(Library::from_retained(lib))
+            }
+        }
+    }
+
     /// `newComputePipelineStateWithFunction:error:` — +1.
     pub fn new_compute_pipeline_state_with_function(
         &self,
@@ -1630,6 +1665,7 @@ mod tests {
                 "dispatchThreads:threadsPerThreadgroup:",
                 "dispatchThreadgroups:threadsPerThreadgroup:",
                 "useResource:usage:",
+                "memoryBarrierWithScope:",
                 "executeCommandsInBuffer:withRange:",
                 "endEncoding",
             ],
