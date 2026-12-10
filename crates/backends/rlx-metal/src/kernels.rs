@@ -15699,9 +15699,12 @@ pub struct Kernels {
     pub iq4_xs_mv_f32_sg: ComputePipelineState,
     /// BF16 `[n, k]` decode GEMV, weight at buffer 6 (arena or weight buffer).
     pub bf16_mv_f32_sg: ComputePipelineState,
+    /// BF16 `[n, k]` GEMM (`m > 1`), weight at buffer 7 (arena or weight buffer).
+    pub bf16_mm_f32_sg: ComputePipelineState,
     /// `Op::GatherElements` (4-byte elements) on the GPU.
     pub gather_elements_b32: ComputePipelineState,
     pub q5k_mv_routed_f32: ComputePipelineState,
+    pub q5k_mv_routed_f32_sg: ComputePipelineState,
     /// The same for the K-quant / IQ / Q2_0 / MXFP4 banks (`DQ_MV_ROUTED`).
     pub q3k_mv_routed_f32: ComputePipelineState,
     pub iq4_nl_mv_routed_f32: ComputePipelineState,
@@ -16148,9 +16151,21 @@ impl Kernels {
             let _ = std::fs::write(&path, &s);
             eprintln!("[msl-dump] wrote {} bytes of MSL source to {path}", s.len());
         }
+        #[cfg(has_aot_dequant_metallib)]
+        let aot_dequant_lib: Option<crate::mtl::Library> = {
+            static AOT_DEQUANT_METALLIB: &[u8] =
+                include_bytes!(concat!(env!("OUT_DIR"), "/dequant_gguf.metallib"));
+            dev.device.new_library_with_data(AOT_DEQUANT_METALLIB).ok()
+        };
+        #[cfg(not(has_aot_dequant_metallib))]
+        let aot_dequant_lib: Option<crate::mtl::Library> = None;
+
         let library = crate::pipeline_cache::load_or_compile_library(&dev.device, &msl_source());
         let pipeline = |name: &str| -> ComputePipelineState {
-            let f = library.get_function(name, None).expect(name);
+            let f = aot_dequant_lib
+                .as_ref()
+                .and_then(|lib| lib.get_function(name, None).ok())
+                .unwrap_or_else(|| library.get_function(name, None).expect(name));
             dev.device
                 .new_compute_pipeline_state_with_function(&f)
                 .unwrap_or_else(|_| panic!("pipeline {name}"))
@@ -16558,8 +16573,10 @@ impl Kernels {
             nvfp4_mv_routed_f32: pipeline("nvfp4_mv_routed_f32"),
             iq4_xs_mv_f32_sg: pipeline("iq4_xs_mv_f32_sg"),
             bf16_mv_f32_sg: pipeline("bf16_mv_f32_sg"),
+            bf16_mm_f32_sg: pipeline("bf16_mm_f32_sg"),
             gather_elements_b32: pipeline("gather_elements_b32"),
             q5k_mv_routed_f32: pipeline("q5k_mv_routed_f32"),
+            q5k_mv_routed_f32_sg: pipeline("q5k_mv_routed_f32_sg"),
             q3k_mv_routed_f32: pipeline("q3k_mv_routed_f32"),
             iq4_nl_mv_routed_f32: pipeline("iq4_nl_mv_routed_f32"),
             mxfp4_mv_routed_f32: pipeline("mxfp4_mv_routed_f32"),

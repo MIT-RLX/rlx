@@ -2965,6 +2965,95 @@ kernel void q5k_mv_f32_sg(
     }
 }
 
+// Simdgroup-cooperative routed Q5_K GEMV: Q5K_NSG=4, Q5K_NR0=2 (8 cols/TG).
+kernel void q5k_mv_routed_f32_sg(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* wbuf      [[buffer(6)]],
+    constant ulong& idx_off       [[buffer(7)]],
+    constant ulong& slab_bytes    [[buffer(8)]],
+    constant uint& n_experts      [[buffer(9)]],
+    uint3 tgpig                   [[threadgroup_position_in_grid]],
+    ushort tiisg                  [[thread_index_in_simdgroup]],
+    ushort sgitg                  [[simdgroup_index_in_threadgroup]]
+) {
+    const uint row = tgpig.y;
+    const uint first_row = (tgpig.x * Q5K_NSG + sgitg) * Q5K_NR0;
+    if (first_row >= n_dim) return;
+
+    device const float* idx = (device const float*)((device char*)arena + idx_off);
+    device float*       dst = (device float*)((device char*)arena + dst_off) + (ulong)row * n_dim;
+    const uint e = uint(idx[row]);
+    if (e >= n_experts) {
+        #pragma unroll
+        for (ushort r = 0u; r < Q5K_NR0; ++r) {
+            const uint row_idx = first_row + r;
+            if (row_idx < n_dim && tiisg == 0u) dst[row_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const uint BLK_BYTES = 2u + 2u + DQ_K_SCALE_SIZE + DQ_QK_K / 8u + DQ_QK_K / 2u; // 176
+    const uint nb = k_dim / DQ_QK_K;
+    device const float* y_base = (device const float*)((device char*)arena + x_off) + (ulong)row * k_dim;
+    device const uchar* w_base = wbuf + w_off + (ulong)e * slab_bytes;
+
+    const uint g0   = (uint)tiisg * 8u;
+    const uint grp  = g0 / 64u;
+    const uint hlf  = (g0 % 64u) / 32u;
+    const uint l0   = g0 % 32u;
+    const uint sidx = 2u * grp + hlf;
+    const uint hbit = (hlf == 0u ? 1u : 2u) << (2u * grp);
+
+    float sumf[Q5K_NR0] = {0.f};
+    for (uint b = 0u; b < nb; ++b) {
+        float yl[8];
+        device const float* y = y_base + b * DQ_QK_K + g0;
+        #pragma unroll
+        for (uint e_i = 0u; e_i < 8u; ++e_i) yl[e_i] = y[e_i];
+
+        #pragma unroll
+        for (ushort r = 0u; r < Q5K_NR0; ++r) {
+            const uint row_idx = first_row + r;
+            if (row_idx >= n_dim) break;
+            device const uchar* blk = w_base + ((ulong)row_idx * nb + b) * BLK_BYTES;
+            const float d    = dq_read_f16(blk, 0u);
+            const float dmin = dq_read_f16(blk, 2u);
+            device const uchar* scales = blk + 4u;
+            device const uchar* qh     = blk + 4u + DQ_K_SCALE_SIZE;
+            device const uchar* ql     = qh + DQ_QK_K / 8u;
+
+            uint sc, mn;
+            dq_get_scale_min_k4(scales, sidx, sc, mn);
+            const float dl = d * float(sc);
+            const float ml = dmin * float(mn);
+
+            device const uchar* qlg = ql + grp * 32u + l0;
+            device const uchar* qhg = qh + l0;
+
+            float s = 0.f;
+            #pragma unroll
+            for (uint e_i = 0u; e_i < 8u; ++e_i) {
+                const uint lo = (hlf == 0u) ? (uint(qlg[e_i]) & 0x0Fu) : (uint(qlg[e_i]) >> 4);
+                const uint hi = (qhg[e_i] & hbit) ? 16u : 0u;
+                s += yl[e_i] * (float(lo + hi) * dl - ml);
+            }
+            sumf[r] += s;
+        }
+    }
+    #pragma unroll
+    for (ushort r = 0u; r < Q5K_NR0; ++r) {
+        const uint row_idx = first_row + r;
+        if (row_idx >= n_dim) break;
+        const float total = simd_sum(sumf[r]);
+        if (tiisg == 0u) dst[row_idx] = total;
+    }
+}
+
 // ── Fused single-pass Q6_K GEMV (one output row per thread) ────────────
 // The Q6_K LM head (`output.weight`, 5120×248320) otherwise dequantized ~5 GB
 // to an f32 scratch + MPS sgemm every decode step. Reads the packed row
@@ -5981,6 +6070,47 @@ kernel void bf16_mv_f32_sg(
     if (lane == 0u) {
         device float* dst = (device float*)((device char*)arena + dst_off);
         dst[row] = acc;
+    }
+}
+
+constant uint BF16_MM_TM = 8u;
+
+kernel void bf16_mm_f32_sg(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& w_off         [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& m_dim          [[buffer(4)]],
+    constant uint& k_dim          [[buffer(5)]],
+    constant uint& n_dim          [[buffer(6)]],
+    device const uchar* wbuf      [[buffer(7)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint sgid                     [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    const uint col = tgid.x * BF16_MV_NSG + sgid;
+    const uint m0 = tgid.y * BF16_MM_TM;
+    if (col >= n_dim || m0 >= m_dim) return;
+    const uint m_lim = min(BF16_MM_TM, m_dim - m0);
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + ulong(m0) * k_dim;
+    device const uint4* w = (device const uint4*)(wbuf + w_off + ulong(col) * k_dim * 2u);
+    float acc[8];
+    for (uint m = 0u; m < BF16_MM_TM; ++m) acc[m] = 0.0f;
+    for (uint i = lane; i < k_dim / 8u; i += 32u) {
+        uint4 p = w[i];
+        float4 lo = float4(as_type<float>(p.x << 16), as_type<float>(p.x & 0xFFFF0000u),
+                           as_type<float>(p.y << 16), as_type<float>(p.y & 0xFFFF0000u));
+        float4 hi = float4(as_type<float>(p.z << 16), as_type<float>(p.z & 0xFFFF0000u),
+                           as_type<float>(p.w << 16), as_type<float>(p.w & 0xFFFF0000u));
+        for (uint m = 0u; m < m_lim; ++m) {
+            device const float4* xm = (device const float4*)(x_base + ulong(m) * k_dim);
+            acc[m] += dot(lo, xm[2u * i]) + dot(hi, xm[2u * i + 1u]);
+        }
+    }
+    device float* dst_base = (device float*)((device char*)arena + dst_off) + ulong(m0) * n_dim;
+    for (uint m = 0u; m < m_lim; ++m) {
+        float tot = simd_sum(acc[m]);
+        if (lane == 0u) dst_base[ulong(m) * n_dim + col] = tot;
     }
 }
 

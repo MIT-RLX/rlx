@@ -378,7 +378,48 @@ impl MetalExecutable {
             if let Some(cb) = self.encode_commit(false, None, Some(i..i + 1)) {
                 cb.wait_until_completed();
                 let secs = gpu_cmd_buf_seconds(&cb).max(0.0);
-                crate::thunk_profile::record(name, std::time::Duration::from_secs_f64(secs));
+                let dt = std::time::Duration::from_secs_f64(secs);
+                crate::thunk_profile::record(name, dt);
+                if crate::thunk_profile::shapes_enabled() {
+                    let s = match &self.schedule.thunks[i] {
+                        crate::thunk::Thunk::DequantMatMulGguf {
+                            m,
+                            k_dim,
+                            n,
+                            scheme,
+                            ..
+                        } => {
+                            format!("dq_mm({scheme:?}, m={m}, k={k_dim}, n={n})")
+                        }
+                        crate::thunk::Thunk::DequantGroupedMatMulGguf {
+                            m,
+                            k_dim,
+                            n,
+                            num_experts,
+                            scheme,
+                            ..
+                        } => {
+                            format!(
+                                "grouped_mm({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})"
+                            )
+                        }
+                        crate::thunk::Thunk::Sgemm {
+                            m,
+                            k,
+                            n,
+                            b_f16,
+                            b_bf16,
+                            a_f16,
+                            ..
+                        } => {
+                            format!(
+                                "sgemm(m={m}, k={k}, n={n}, f16w={b_f16}, bf16w={b_bf16}, af16={a_f16})"
+                            )
+                        }
+                        _ => name.to_string(),
+                    };
+                    crate::thunk_profile::record_shape(s, dt);
+                }
             }
         }
         crate::thunk_profile::print_summary_auto();

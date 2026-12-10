@@ -25,6 +25,11 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-metal`: AOT `.metallib` build with cryptex fallback, `q5k_mv_routed_f32_sg`
+  and `bf16_mm_f32_sg` kernels, `alloc_shared_no_zero`, and `RLX_METAL_THUNK_SHAPES`.**
+  Compiles `dequant_gguf.msl` at build time with macOS 27.2+ cryptex toolchain
+  fallback, adds simdgroup-cooperative routed `Q5_K` GEMV and `m > 1` BF16 GEMM,
+  and skips eager CPU zero-fill on caller-populated shared weight buffers.
 - **`rlx-ir` / `rlx-runtime`: zero-dependency Linux sysfs VRAM reader
   (`vram_sysfs`).** Reads `mem_info_vram_total` and `mem_info_vram_used`
   from `/sys/bus/pci/devices/<bdf>/` and computes physical free bytes,

@@ -1007,7 +1007,7 @@ impl MetalExecutable {
                     shared_resident = resident;
                     Some(buf)
                 }
-                None => Some(dev.alloc_shared(weight_cursor.max(64))),
+                None => Some(dev.alloc_shared_no_zero(weight_cursor.max(64))),
             }
         } else {
             None
@@ -1834,5 +1834,15 @@ mod unpin_tests {
     #[test]
     fn force_unpin_always_accepts() {
         assert!(accept_unpinned(100 * MB, 100 * MB, HUGE, true));
+    }
+
+    #[test]
+    fn alloc_shared_no_zero_allocates_requested_size() {
+        let Some(dev) = crate::device::metal_device() else {
+            return;
+        };
+        let buf = dev.alloc_shared_no_zero(4096);
+        assert!(buf.length() >= 4096, "length {} < 4096", buf.length());
+        assert!(!buf.contents().is_null());
     }
 }

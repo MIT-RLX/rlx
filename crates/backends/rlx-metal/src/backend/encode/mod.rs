@@ -8445,7 +8445,12 @@ impl MetalExecutable {
                         || decode_gemv
                         || gguf_fused_gemm_taken(*scheme, m_u, k_u));
                     let (w_chain_buf, w_chain) = self.resolve_off(*w_q);
-                    if bf16_gpu && (decode_gemv || self.dequant_scratch_off != 0) {
+                    let bf16_mm = bf16_gpu
+                        && !decode_gemv
+                        && m_u > 1
+                        && k_u.is_multiple_of(8)
+                        && !rlx_ir::env::flag("RLX_METAL_BF16_MV_DISABLE");
+                    if bf16_gpu && (decode_gemv || bf16_mm || self.dequant_scratch_off != 0) {
                         let (w_buf, w_raw) = self.resolve_off(*w_q);
                         if decode_gemv {
                             encode_bf16_mv_f32_sg(
@@ -8456,6 +8461,19 @@ impl MetalExecutable {
                                 *x,
                                 w_raw,
                                 *dst,
+                                k_u,
+                                n_u,
+                            );
+                        } else if bf16_mm && w_raw.is_multiple_of(16) {
+                            encode_bf16_mm_f32_sg(
+                                e!(),
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                m_u,
                                 k_u,
                                 n_u,
                             );

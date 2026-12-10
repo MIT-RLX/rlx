@@ -6575,7 +6575,7 @@ pub(crate) fn encode_grouped_mv_routed(
     let pipeline = match scheme {
         Q::GgufQ8_0 => &k.q8_0_mv_routed_f32,
         Q::GgufNVFP4 => &k.nvfp4_mv_routed_f32,
-        Q::GgufQ5K => &k.q5k_mv_routed_f32,
+        Q::GgufQ5K => &k.q5k_mv_routed_f32_sg,
         Q::GgufQ3K => &k.q3k_mv_routed_f32,
         Q::GgufIQ4NL => &k.iq4_nl_mv_routed_f32,
         Q::GgufMXFP4 => &k.mxfp4_mv_routed_f32,
@@ -6611,7 +6611,7 @@ pub(crate) fn encode_grouped_mv_routed(
     // Q8_0's routed kernel is simdgroup-cooperative: one 128-thread group per
     // (8-column band, row), so it is launched by threadgroup. Every other
     // routed scheme still runs one thread per output element.
-    if matches!(scheme, Q::GgufQ8_0) {
+    if matches!(scheme, Q::GgufQ8_0 | Q::GgufQ5K) {
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
                 width: (n as u64).div_ceil(8),
@@ -7331,6 +7331,49 @@ pub(crate) fn encode_bf16_mv_f32_sg(
     );
 }
 
+/// [`bf16_mm_f32_sg`](crate::kernels::Kernels::bf16_mm_f32_sg): `m > 1` BF16
+/// GEMM (8 rows of M per threadgroup, 4 simdgroups = 4 output columns), reading
+/// weights from `w_buffer` with 64-bit offsets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_bf16_mm_f32_sg(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    const NSG: u64 = 4;
+    const TM: u64 = 8;
+    debug_assert!(k_dim.is_multiple_of(8) && w_q.is_multiple_of(16));
+    enc.set_compute_pipeline_state(&k.bf16_mm_f32_sg);
+    enc.set_buffer(0, Some(buffer), 0);
+    for (i, v) in [x as u64, w_q as u64, dst as u64].iter().enumerate() {
+        enc.set_bytes(1 + i as u64, 8, v as *const u64 as *const _);
+    }
+    let (m_u, k_u, n_u) = (m_dim as u32, k_dim as u32, n_dim as u32);
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n_dim as u64).div_ceil(NSG),
+            height: (m_dim as u64).div_ceil(TM),
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 32 * NSG,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
 /// The `m == 1` GEMV of a GGUF `DequantMatMul` scheme that reads the packed
 /// weight in place: the multiple `k` must be and the setting that turns it
 /// off. Only schemes whose GEMV is taken from every buffer the weight can sit
@@ -7395,6 +7438,9 @@ pub(crate) fn gguf_fused_gemm_taken(scheme: rlx_ir::QuantScheme, m: usize, k: us
         Q::GgufQ4K => capped && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE"),
         Q::GgufQ5K => capped && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE"),
         Q::GgufQ6K => capped && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE"),
+        Q::GgufBF16 => {
+            m > 1 && k.is_multiple_of(8) && !rlx_ir::env::flag("RLX_METAL_BF16_MV_DISABLE")
+        }
         Q::GgufQ8_0 => {
             !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
                 && (capped

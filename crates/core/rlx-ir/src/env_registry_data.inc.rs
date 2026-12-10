@@ -7832,6 +7832,15 @@
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
+        name: "RLX_METAL_THUNK_SHAPES",
+        group: "metal",
+        summary: "Include per-thunk tensor shapes in RLX_METAL_THUNK_PROFILE output",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Internal,
+        aliases: &[],
+        layer: EnvLayer::Backend("metal"),
+    },
+    EnvVarEntry {
         name: "RLX_WSP_EXE",
         group: "misc",
         summary: "Path of the rlx-wsp executable for job workers when this process is not rlx-wsp (tests)",
