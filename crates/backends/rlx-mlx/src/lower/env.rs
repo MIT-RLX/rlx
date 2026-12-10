@@ -2334,7 +2334,14 @@ pub fn lower_with_env_writeback(
                             rlx_ir::Op::Param { name } => Some(name.clone()),
                             _ => None,
                         };
-                        let key = param_name.as_ref().map(|p| format!("{p}#q2_0-affine:{n}x{k}"));
+                        let host_bytes = param_name
+                            .as_deref()
+                            .and_then(|n_| params_typed.get(n_))
+                            .map(|(b, _)| b.as_slice());
+                        let key = param_name.as_ref().and_then(|p| {
+                            let fp = param_fingerprint(p, host_bytes)?;
+                            Some(format!("{p}#q2_0-affine:{n}x{k}:{fp:016x}"))
+                        });
                         let cached = key.as_deref().and_then(|k| {
                             let w = mlx_dequant_cache_get(&format!("{k}:w")).ok().flatten()?;
                             let s = mlx_dequant_cache_get(&format!("{k}:s")).ok().flatten()?;
@@ -2344,12 +2351,8 @@ pub fn lower_with_env_writeback(
                         let (w_u32, sc, bi) = match cached {
                             Some(t) => t,
                             None => {
-                                let host = param_name
-                                    .as_deref()
-                                    .and_then(|n_| params_typed.get(n_))
-                                    .map(|(b, _)| b.clone());
-                                let bytes = match host {
-                                    Some(b) => b,
+                                let bytes = match host_bytes {
+                                    Some(b) => b.to_vec(),
                                     None => wq.to_bytes()?,
                                 };
                                 let t = q2_0_to_mlx_affine(&bytes, n, k)?;
@@ -2378,7 +2381,14 @@ pub fn lower_with_env_writeback(
                             rlx_ir::Op::Param { name } => Some(name.clone()),
                             _ => None,
                         };
-                        let key = param_name.as_ref().map(|p| format!("{p}#q8_0-affine:{n}x{k}"));
+                        let host_bytes = param_name
+                            .as_deref()
+                            .and_then(|n_| params_typed.get(n_))
+                            .map(|(b, _)| b.as_slice());
+                        let key = param_name.as_ref().and_then(|p| {
+                            let fp = param_fingerprint(p, host_bytes)?;
+                            Some(format!("{p}#q8_0-affine:{n}x{k}:{fp:016x}"))
+                        });
                         let cached = key.as_deref().and_then(|k| {
                             let w = mlx_dequant_cache_get(&format!("{k}:w")).ok().flatten()?;
                             let s = mlx_dequant_cache_get(&format!("{k}:s")).ok().flatten()?;
@@ -2388,12 +2398,8 @@ pub fn lower_with_env_writeback(
                         let (w_u32, sc, bi) = match cached {
                             Some(t) => t,
                             None => {
-                                let host = param_name
-                                    .as_deref()
-                                    .and_then(|n_| params_typed.get(n_))
-                                    .map(|(b, _)| b.clone());
-                                let bytes = match host {
-                                    Some(b) => b,
+                                let bytes = match host_bytes {
+                                    Some(b) => b.to_vec(),
                                     None => wq.to_bytes()?,
                                 };
                                 let t = q8_0_to_mlx_affine(&bytes, n, k)?;
@@ -2657,20 +2663,21 @@ pub fn lower_with_env_writeback(
                             rlx_ir::Op::Param { name } => Some(name.clone()),
                             _ => None,
                         };
-                        let cache_key = param_name
-                            .as_ref()
-                            .map(|n_| format!("{n_}#mlxaffine-u32:{n}x{packed_cols}"));
+                        let host_bytes = param_name
+                            .as_deref()
+                            .and_then(|n_| params_typed.get(n_))
+                            .map(|(bytes, _)| bytes.as_slice());
+                        let cache_key = param_name.as_ref().and_then(|n_| {
+                            let fp = param_fingerprint(n_, host_bytes)?;
+                            Some(format!("{n_}#mlxaffine-u32:{n}x{packed_cols}:{fp:016x}"))
+                        });
                         let cached = cache_key
                             .as_deref()
                             .and_then(|k| mlx_dequant_cache_get(k).ok().flatten());
                         wq_u32 = match cached {
                             Some(arr) => arr,
                             None => {
-                                let host = param_name
-                                    .as_deref()
-                                    .and_then(|n_| params_typed.get(n_))
-                                    .map(|(bytes, _)| bytes.as_slice());
-                                let arr = match host {
+                                let arr = match host_bytes {
                                     Some(bytes) => {
                                         Array::from_bytes(bytes, &[n, packed_cols], DType::U32)?
                                     }

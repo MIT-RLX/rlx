@@ -10,14 +10,19 @@
 //! on every host: that build is SSE2 (no FMA, no AVX), glibc `sincos` and x87 `long double`,
 //! all of which `Options { contraction: None, twiddles: Linux }` reproduces in pure Rust.
 
-use rlx_pocketfft::{ducc, Contraction, Norm, Options, Twiddles, C64};
+use rlx_pocketfft::{C64, Contraction, Norm, Options, Twiddles, ducc};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "libm"))]
 const VECTORS: &str = include_str!("vectors/scipy118_ducc.txt");
 const LINUX: &str = include_str!("vectors/linux-x86_64/scipy118_ducc.txt");
 
 fn lcg(n: usize, seed: u64) -> Vec<f64> {
-    (0..n as u64).map(|k| ((k.wrapping_mul(2654435761).wrapping_add(seed)) % (1u64 << 32)) as f64 / 4294967296.0 - 0.5).collect()
+    (0..n as u64)
+        .map(|k| {
+            ((k.wrapping_mul(2654435761).wrapping_add(seed)) % (1u64 << 32)) as f64 / 4294967296.0
+                - 0.5
+        })
+        .collect()
 }
 fn flat(v: &[C64]) -> Vec<f64> {
     v.iter().flat_map(|c| [c[0], c[1]]).collect()
@@ -40,7 +45,13 @@ fn matches_scipy_1_18_bit_for_bit() {
 
 #[test]
 fn matches_scipy_1_18_linux_x86_64_bit_for_bit() {
-    check(LINUX, Options { contraction: Contraction::None, twiddles: Twiddles::Linux });
+    check(
+        LINUX,
+        Options {
+            contraction: Contraction::None,
+            twiddles: Twiddles::Linux,
+        },
+    );
 }
 
 fn check(vectors: &str, opt: Options) {
@@ -54,7 +65,10 @@ fn check(vectors: &str, opt: Options) {
             "ortho" => Norm::Ortho,
             _ => Norm::Forward,
         };
-        let z: Vec<C64> = lcg(2 * n, 7 * n as u64).chunks(2).map(|c| [c[0], c[1]]).collect();
+        let z: Vec<C64> = lcg(2 * n, 7 * n as u64)
+            .chunks(2)
+            .map(|c| [c[0], c[1]])
+            .collect();
         let got = match t[0] {
             "rfft" => {
                 last_rfft = ducc::rfft_with(&lcg(n, n as u64), None, norm, opt);
@@ -65,13 +79,22 @@ fn check(vectors: &str, opt: Options) {
             "ifft" => flat(&ducc::ifft_with(&z, None, norm, opt)),
             o => panic!("op {o}"),
         };
-        let (h, len) = (u64::from_str_radix(t[3], 16).unwrap(), t[4].parse::<usize>().unwrap());
+        let (h, len) = (
+            u64::from_str_radix(t[3], 16).unwrap(),
+            t[4].parse::<usize>().unwrap(),
+        );
         if got.len() == len && fnv(&got) == h {
             n_ok += 1;
         } else {
             fails.push(format!("{} n={n} {}", t[0], t[2]));
         }
     }
-    assert!(fails.is_empty(), "{} of {} differ: {}", fails.len(), fails.len() + n_ok, fails.join(", "));
+    assert!(
+        fails.is_empty(),
+        "{} of {} differ: {}",
+        fails.len(),
+        fails.len() + n_ok,
+        fails.join(", ")
+    );
     assert!(n_ok > 5000, "only {n_ok} cases ran");
 }

@@ -22,7 +22,14 @@ pub fn dot(a: &Affine, b: &Affine) -> Affine {
 pub fn inv(a: &Affine) -> Option<Affine> {
     let flat: Vec<f64> = a.iter().flatten().copied().collect();
     let v = rlx_cpu::numpy_blas::inv_numpy(&flat, 4).ok()?;
-    Some(std::array::from_fn(|i| std::array::from_fn(|j| v[i * 4 + j])))
+    Some(std::array::from_fn(|i| {
+        std::array::from_fn(|j| v[i * 4 + j])
+    }))
+}
+
+/// [`inv`], an error naming `what` when singular.
+pub fn inv_or(a: &Affine, what: &'static str) -> crate::Result<Affine> {
+    inv(a).ok_or(crate::Error::Singular(what))
 }
 
 /// `get_direction_and_spacings(affine, 3)[1]`: the voxel sizes nibabel writes to `pixdim`
@@ -34,4 +41,9 @@ pub fn spacings(a: &Affine) -> [f64; 3] {
     })
 }
 
-pub const EYE: Affine = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+pub const EYE: Affine = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];

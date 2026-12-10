@@ -25,3 +25,23 @@ pub mod vfields;
 
 /// A volume's `(nslices, nrows, ncols)`.
 pub type Shape = [usize; 3];
+
+/// Why a registration could not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A grid-to-world (or derived) affine LAPACK cannot invert; dipy raises
+    /// `LinAlgError` there.
+    Singular(&'static str),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Error::Singular(what) => write!(f, "singular matrix: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;

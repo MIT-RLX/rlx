@@ -6,12 +6,12 @@
 //! initialisation, then translation / rigid / affine fits of Parzen mutual information over
 //! an isotropic Gaussian scale space, each level by SciPy's L-BFGS-B.
 
-use crate::linalg::{dot, inv, spacings};
+use crate::Shape;
+use crate::linalg::{dot, inv_or, spacings};
 use crate::metric::MiMetric;
 use crate::ndimage::gaussian_filter;
 use crate::transforms::Transform;
-use crate::vfields::{transform_affine, Affine};
-use crate::Shape;
+use crate::vfields::{Affine, transform_affine};
 
 /// A float64 volume (`data[(i * shape[1] + j) * shape[2] + k]` holds `[i, j, k]`) and its
 /// grid-to-world affine. `fortran`: the numpy array behind it is Fortran-ordered (as
@@ -25,7 +25,10 @@ pub struct Volume {
 }
 
 fn min_max(v: &[f64]) -> (f64, f64) {
-    v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)))
+    v.iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| {
+            (a.min(x), b.max(x))
+        })
 }
 
 /// `(x - min) / (max - min)` elementwise.
@@ -44,10 +47,21 @@ pub struct ScaleSpace {
 }
 
 impl ScaleSpace {
-    pub fn new(image: &[f64], shape: Shape, factors: &[usize], sigmas: &[f64], g2w: &Affine, spacing: [f64; 3]) -> Self {
+    pub fn new(
+        image: &[f64],
+        shape: Shape,
+        factors: &[usize],
+        sigmas: &[f64],
+        g2w: &Affine,
+        spacing: [f64; 3],
+    ) -> Self {
         let levels = factors.len();
         let to32 = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect::<Vec<f32>>();
-        let mut ss = ScaleSpace { images: vec![to32(normalize(image))], shapes: vec![shape], affines: vec![*g2w] };
+        let mut ss = ScaleSpace {
+            images: vec![to32(normalize(image))],
+            shapes: vec![shape],
+            affines: vec![*g2w],
+        };
         // np.argmin(input_spacing): the first smallest
         let min_index = (0..3).fold(0, |m, k| if spacing[k] < spacing[m] { k } else { m });
         for i in 1..levels {
@@ -72,10 +86,16 @@ impl ScaleSpace {
                     }
                 }
             }
-            let ext: Affine = [[shrink[0], 0.0, 0.0, 0.0], [0.0, shrink[1], 0.0, 0.0], [0.0, 0.0, shrink[2], 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let ext: Affine = [
+                [shrink[0], 0.0, 0.0, 0.0],
+                [0.0, shrink[1], 0.0, 0.0],
+                [0.0, 0.0, shrink[2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
             let affine = dot(g2w, &ext);
             // (input_size / shrink_factors).astype(int32)
-            let out_shape: Shape = std::array::from_fn(|k| (shape[k] as f64 / shrink[k]) as i32 as usize);
+            let out_shape: Shape =
+                std::array::from_fn(|k| (shape[k] as f64 / shrink[k]) as i32 as usize);
             let s = sigmas[levels - i - 1];
             let filtered = gaussian_filter(image, shape, [s; 3]);
             ss.images.push(to32(normalize(&filtered)));
@@ -106,7 +126,10 @@ pub fn center_of_mass(v: &[f64], shape: Shape, fortran: bool) -> [f64; 3] {
     };
     let total = rlx_numpy::pairwise_sum(&order.iter().map(|&i| v[i]).collect::<Vec<f64>>());
     std::array::from_fn(|d| {
-        let w: Vec<f64> = order.iter().map(|&i| v[i] * ((i / strides[d]) % shape[d]) as f64).collect();
+        let w: Vec<f64> = order
+            .iter()
+            .map(|&i| v[i] * ((i / strides[d]) % shape[d]) as f64)
+            .collect();
         rlx_numpy::pairwise_sum(&w) / total
     })
 }
@@ -144,37 +167,96 @@ pub struct Fit {
 /// `AffineRegistration(MutualInformationMetric(nbins), level_iters, sigmas, factors)
 /// .optimize(static, moving, transform, None, static_grid2world, moving_grid2world,
 /// starting_affine)`.
-pub fn optimize(stat: &Volume, moving: &Volume, transform: Transform, starting: Affine, nbins: usize, level_iters: &[usize], sigmas: &[f64], factors: &[usize]) -> Fit {
+pub fn optimize(
+    stat: &Volume,
+    moving: &Volume,
+    transform: Transform,
+    starting: Affine,
+    nbins: usize,
+    level_iters: &[usize],
+    sigmas: &[f64],
+    factors: &[usize],
+) -> crate::Result<Fit> {
     let levels = level_iters.len();
     let (s_lo, s_hi) = min_max(&stat.data);
-    let sn: Vec<f64> = stat.data.iter().map(|x| (x - s_lo) / (s_hi - s_lo)).collect();
+    let sn: Vec<f64> = stat
+        .data
+        .iter()
+        .map(|x| (x - s_lo) / (s_hi - s_lo))
+        .collect();
     let (m_lo, m_hi) = min_max(&moving.data);
-    let mn: Vec<f64> = moving.data.iter().map(|x| (x - m_lo) / (m_hi - m_lo)).collect();
-    let moving_ss = ScaleSpace::new(&mn, moving.shape, factors, sigmas, &moving.affine, spacings(&moving.affine));
-    let static_ss = ScaleSpace::new(&sn, stat.shape, factors, sigmas, &stat.affine, spacings(&stat.affine));
+    let mn: Vec<f64> = moving
+        .data
+        .iter()
+        .map(|x| (x - m_lo) / (m_hi - m_lo))
+        .collect();
+    let moving_ss = ScaleSpace::new(
+        &mn,
+        moving.shape,
+        factors,
+        sigmas,
+        &moving.affine,
+        spacings(&moving.affine),
+    );
+    let static_ss = ScaleSpace::new(
+        &sn,
+        stat.shape,
+        factors,
+        sigmas,
+        &stat.affine,
+        spacings(&stat.affine),
+    );
     let (orig_shape, orig_g2w) = (static_ss.shapes[0], static_ss.affines[0]);
-    let orig_w2g = inv(&orig_g2w).expect("static grid2world is singular");
+    let orig_w2g = inv_or(&orig_g2w, "static grid2world")?;
     let mut starting = starting;
     let mut params0 = transform.identity();
-    let mut last = Fit { affine: starting, xopt: params0.clone(), fopt: f64::NAN };
+    let mut last = Fit {
+        affine: starting,
+        xopt: params0.clone(),
+        fopt: f64::NAN,
+    };
     for level in (0..levels).rev() {
         let max_iter = level_iters[levels - 1 - level];
-        let smooth: Vec<f64> = static_ss.images[level].iter().map(|&x| f64::from(x)).collect();
+        let smooth: Vec<f64> = static_ss.images[level]
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect();
         let cur_shape = static_ss.shapes[level];
         let cur_g2w = static_ss.affines[level];
         // AffineMap(None, cur grid -> original grid).transform(smooth_static)
         let comp = dot(&orig_w2g, &cur_g2w);
         let cur_static = transform_affine(&smooth, orig_shape, cur_shape, &comp);
-        let cur_moving: Vec<f64> = moving_ss.images[level].iter().map(|&x| f64::from(x)).collect();
-        let mut metric = MiMetric::new(nbins, transform, cur_static, cur_shape, cur_moving, moving.shape, cur_g2w, moving_ss.affines[0], Some(starting));
-        let opts = rlx_lbfgsb::Options { gtol: 1e-4, maxfun: max_iter, ..Default::default() };
+        let cur_moving: Vec<f64> = moving_ss.images[level]
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect();
+        let mut metric = MiMetric::new(
+            nbins,
+            transform,
+            cur_static,
+            cur_shape,
+            cur_moving,
+            moving.shape,
+            cur_g2w,
+            moving_ss.affines[0],
+            Some(starting),
+        )?;
+        let opts = rlx_lbfgsb::Options {
+            gtol: 1e-4,
+            maxfun: max_iter,
+            ..Default::default()
+        };
         let res = rlx_lbfgsb::minimize(|p| metric.distance_and_gradient(p), &params0, None, &opts);
         let t = transform.matrix(&res.x);
         starting = dot(&t, &starting);
         params0 = transform.identity();
-        last = Fit { affine: starting, xopt: res.x, fopt: res.fun };
+        last = Fit {
+            affine: starting,
+            xopt: res.x,
+            fopt: res.fun,
+        };
     }
-    last
+    Ok(last)
 }
 
 /// One step of `affine_registration`'s pipeline.
@@ -189,19 +271,67 @@ pub enum Step {
 /// `affine_registration(moving, static, moving_affine, static_affine, nbins, metric="MI",
 /// pipeline, level_iters, sigmas, factors, starting_affine)`: the final affine and the
 /// moving image resampled onto the static grid.
-pub fn affine_registration(moving: &Volume, stat: &Volume, pipeline: &[Step], starting: Option<Affine>, nbins: usize, level_iters: &[usize], sigmas: &[f64], factors: &[usize]) -> (Affine, Vec<f64>) {
+pub fn affine_registration(
+    moving: &Volume,
+    stat: &Volume,
+    pipeline: &[Step],
+    starting: Option<Affine>,
+    nbins: usize,
+    level_iters: &[usize],
+    sigmas: &[f64],
+    factors: &[usize],
+) -> crate::Result<(Affine, Vec<f64>)> {
     let mut start = starting;
     for step in pipeline {
         start = Some(match step {
             Step::CenterOfMass => centers_of_mass(stat, moving),
-            Step::Translation => optimize(stat, moving, Transform::Translation, start.unwrap_or(crate::linalg::EYE), nbins, level_iters, sigmas, factors).affine,
-            Step::Rigid => optimize(stat, moving, Transform::Rigid, start.unwrap_or(crate::linalg::EYE), nbins, level_iters, sigmas, factors).affine,
-            Step::Affine => optimize(stat, moving, Transform::Affine, start.unwrap_or(crate::linalg::EYE), nbins, level_iters, sigmas, factors).affine,
+            Step::Translation => {
+                optimize(
+                    stat,
+                    moving,
+                    Transform::Translation,
+                    start.unwrap_or(crate::linalg::EYE),
+                    nbins,
+                    level_iters,
+                    sigmas,
+                    factors,
+                )?
+                .affine
+            }
+            Step::Rigid => {
+                optimize(
+                    stat,
+                    moving,
+                    Transform::Rigid,
+                    start.unwrap_or(crate::linalg::EYE),
+                    nbins,
+                    level_iters,
+                    sigmas,
+                    factors,
+                )?
+                .affine
+            }
+            Step::Affine => {
+                optimize(
+                    stat,
+                    moving,
+                    Transform::Affine,
+                    start.unwrap_or(crate::linalg::EYE),
+                    nbins,
+                    level_iters,
+                    sigmas,
+                    factors,
+                )?
+                .affine
+            }
         });
     }
     let fin = start.unwrap_or(crate::linalg::EYE);
     // AffineMap(final, static grid, moving grid).transform(moving)
-    let comp = dot(&inv(&moving.affine).expect("moving grid2world is singular"), &dot(&fin, &stat.affine));
+    let comp = dot(
+        &inv_or(&moving.affine, "moving grid2world")?,
+        &dot(&fin, &stat.affine),
+    );
     let resampled = transform_affine(&moving.data, moving.shape, stat.shape, &comp);
-    (fin, resampled)
+    Ok((fin, resampled))
 }

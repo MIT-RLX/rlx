@@ -8,6 +8,7 @@ authors.workspace      = true
 license.workspace      = true
 keywords = ["scipy", "lbfgsb", "optimization", "parity"]
 categories = ["science", "mathematics"]
+readme                 = "README.md"
 repository.workspace   = true
 documentation.workspace = true
 

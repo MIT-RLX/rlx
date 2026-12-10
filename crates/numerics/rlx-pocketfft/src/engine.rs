@@ -639,7 +639,14 @@ impl<T: Real> Cfftp<T> {
     }
 }
 
-pub(crate) fn pass2<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass2<T: Real>(
+    fwd: bool,
+    ido: usize,
+    l1: usize,
+    cc: &[Cx<T>],
+    ch: &mut [Cx<T>],
+    wa: &[Cx<T>],
+) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 2 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
     let w = |x: usize, i: usize| wa[i - 1 + x * (ido - 1)];
@@ -653,7 +660,14 @@ pub(crate) fn pass2<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch:
     }
 }
 
-pub(crate) fn pass3<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass3<T: Real>(
+    fwd: bool,
+    ido: usize,
+    l1: usize,
+    cc: &[Cx<T>],
+    ch: &mut [Cx<T>],
+    wa: &[Cx<T>],
+) {
     let tw1r: T = lit(-0.5);
     let tw1i: T =
         lit::<T>(0.8660254037844386467637231707529362) * if fwd { -T::ONE } else { T::ONE };
@@ -679,7 +693,14 @@ pub(crate) fn pass3<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch:
     }
 }
 
-pub(crate) fn pass4<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass4<T: Real>(
+    fwd: bool,
+    ido: usize,
+    l1: usize,
+    cc: &[Cx<T>],
+    ch: &mut [Cx<T>],
+    wa: &[Cx<T>],
+) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 4 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
     let w = |x: usize, i: usize| wa[i - 1 + x * (ido - 1)];
@@ -722,7 +743,14 @@ fn signed_chain<T: Real>(terms: &[(T, T)]) -> T {
     acc
 }
 
-pub(crate) fn pass5<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass5<T: Real>(
+    fwd: bool,
+    ido: usize,
+    l1: usize,
+    cc: &[Cx<T>],
+    ch: &mut [Cx<T>],
+    wa: &[Cx<T>],
+) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let tw1r: T = lit(0.3090169943749474241022934171828191);
     let tw1i: T = s * lit(0.9510565162951535721164393333793821);
@@ -763,7 +791,14 @@ pub(crate) fn pass5<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch:
     }
 }
 
-pub(crate) fn pass7<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass7<T: Real>(
+    fwd: bool,
+    ido: usize,
+    l1: usize,
+    cc: &[Cx<T>],
+    ch: &mut [Cx<T>],
+    wa: &[Cx<T>],
+) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let tw1r: T = lit(0.6234898018587335305250048840042398);
     let tw1i: T = s * lit(0.7818314824680298087084445266740578);
@@ -825,7 +860,14 @@ fn rotx135<T: Real>(fwd: bool, a: Cx<T>) -> Cx<T> {
     }
 }
 
-pub(crate) fn pass8<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass8<T: Real>(
+    fwd: bool,
+    ido: usize,
+    l1: usize,
+    cc: &[Cx<T>],
+    ch: &mut [Cx<T>],
+    wa: &[Cx<T>],
+) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 8 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
     let w = |x: usize, i: usize| wa[i - 1 + x * (ido - 1)];
@@ -881,7 +923,14 @@ pub(crate) fn pass8<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch:
     }
 }
 
-pub(crate) fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass11<T: Real>(
+    fwd: bool,
+    ido: usize,
+    l1: usize,
+    cc: &[Cx<T>],
+    ch: &mut [Cx<T>],
+    wa: &[Cx<T>],
+) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let r: [T; 5] = [
         lit(0.8412535328311811688618116489193677),

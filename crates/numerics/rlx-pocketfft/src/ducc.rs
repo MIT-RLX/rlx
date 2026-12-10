@@ -26,8 +26,8 @@
 
 use std::sync::Arc;
 
-use crate::engine::{self as e, good_size_cmplx, Cx, NoFma, Options, Real, SinCos2PiByN, Twiddles};
-use crate::{fix, Norm, C64};
+use crate::engine::{self as e, Cx, NoFma, Options, Real, SinCos2PiByN, Twiddles, good_size_cmplx};
+use crate::{C64, Norm, fix};
 
 /// The two arithmetics a pass runs in: scalar `f64` (contracted) or a NEON lane
 /// (`NoFma<f64>`, every product rounded).
@@ -61,7 +61,11 @@ struct Roots {
 
 impl Roots {
     fn new(n: usize, opt: Opt) -> Arc<Roots> {
-        Arc::new(Roots { n, t: SinCos2PiByN::new(n, opt.tw), opt })
+        Arc::new(Roots {
+            n,
+            t: SinCos2PiByN::new(n, opt.tw),
+            opt,
+        })
     }
     /// `(*roots)[idx]`, its two-table product in scalar code.
     fn at(&self, idx: usize) -> Cx<f64> {
@@ -74,7 +78,11 @@ impl Roots {
     }
     /// `roots->size()/N`, which ducc0 asserts exact.
     fn rfct(&self, n: usize) -> usize {
-        assert!(self.n.is_multiple_of(n), "roots of {} for a pass of {n}", self.n);
+        assert!(
+            self.n.is_multiple_of(n),
+            "roots of {} for a pass of {n}",
+            self.n
+        );
         self.n / n
     }
 }
@@ -100,7 +108,10 @@ fn exec_scalar(n: usize, opt: Opt, fwd: bool, v: Vec<Cx<f64>>) -> Vec<Cx<f64>> {
         exec_c(&cplan::<f64>(n, opt), fwd, v)
     } else {
         let w: Vec<Cx<NoFma<f64>>> = v.into_iter().map(lane).collect();
-        exec_c(&cplan::<NoFma<f64>>(n, opt), fwd, w).into_iter().map(|c| Cx::new(c.r.0, c.i.0)).collect()
+        exec_c(&cplan::<NoFma<f64>>(n, opt), fwd, w)
+            .into_iter()
+            .map(|c| Cx::new(c.r.0, c.i.0))
+            .collect()
     }
 }
 
@@ -173,7 +184,13 @@ enum CPass<T> {
     /// `cfftp1`.
     One,
     /// `cfftp{2,3,4,5,7,8,11}` and `cfftpg` (a prime < 110; `tws` its `csarr`).
-    K { ip: usize, l1: usize, ido: usize, tw: Vec<Cx<T>>, tws: Vec<Cx<T>> },
+    K {
+        ip: usize,
+        l1: usize,
+        ido: usize,
+        tw: Vec<Cx<T>>,
+        tws: Vec<Cx<T>>,
+    },
     Blue(Box<CBlue<T>>),
     /// `cfft_multipass` with `l1 == ido == 1`: the passes in turn.
     Seq(Vec<CPass<T>>),
@@ -227,8 +244,20 @@ fn make_cpass<T: Lane>(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>) -> 
             tw[(j - 1) * (ido - 1) + i - 1] = lane(roots.at(rfct * j * l1 * i));
         }
     }
-    let tws = if ip > 11 { (0..ip).map(|i| lane(roots.at(rfct * ido * l1 * i))).collect() } else { Vec::new() };
-    CPass::K { ip, l1, ido, tw, tws }
+    let tws = if ip > 11 {
+        (0..ip)
+            .map(|i| lane(roots.at(rfct * ido * l1 * i)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    CPass::K {
+        ip,
+        l1,
+        ido,
+        tw,
+        tws,
+    }
 }
 
 /// `cfft_multipass(l1, ido, ip, roots)`.
@@ -241,18 +270,45 @@ fn cmultipass<T: Lane>(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>) -> 
         let mut f = prime_factors(ip);
         f.sort_by(|a, b| b.cmp(a));
         for p in f {
-            if packets[0] > packets[1] { packets[1] *= p } else { packets[0] *= p }
+            if packets[0] > packets[1] {
+                packets[1] *= p
+            } else {
+                packets[0] *= p
+            }
         }
         packets.to_vec()
     };
     let rfct = roots.rfct(ip * l1 * ido);
     if l1 == 1 && ido == 1 {
         let mut l1l = 1;
-        CPass::Seq(sizes.iter().map(|&f| { let p = make_cpass(l1l, ip / (f * l1l), f, roots); l1l *= f; p }).collect())
+        CPass::Seq(
+            sizes
+                .iter()
+                .map(|&f| {
+                    let p = make_cpass(l1l, ip / (f * l1l), f, roots);
+                    l1l *= f;
+                    p
+                })
+                .collect(),
+        )
     } else {
         let mut l1l = 1;
-        let passes = sizes.iter().map(|&f| { let p = make_cpass(l1l, ip / (f * l1l), f, roots); l1l *= f; p }).collect();
-        CPass::Nested(Box::new(Nested { l1, ido, ip, passes, rfct, roots: roots.clone() }))
+        let passes = sizes
+            .iter()
+            .map(|&f| {
+                let p = make_cpass(l1l, ip / (f * l1l), f, roots);
+                l1l *= f;
+                p
+            })
+            .collect();
+        CPass::Nested(Box::new(Nested {
+            l1,
+            ido,
+            ip,
+            passes,
+            rfct,
+            roots: roots.clone(),
+        }))
     }
 }
 
@@ -267,7 +323,11 @@ impl<T: Lane> CBlue<T> {
             }
         }
         // the chirp: the parent's roots when they divide into 2·ip, else a 2·ip table
-        let roots2 = if roots.n.is_multiple_of(2 * ip) { roots.clone() } else { Roots::new(2 * ip, roots.opt) };
+        let roots2 = if roots.n.is_multiple_of(2 * ip) {
+            roots.clone()
+        } else {
+            Roots::new(2 * ip, roots.opt)
+        };
         let rfct2 = roots2.n / (2 * ip);
         let mut bk = vec![Cx::new(1.0, 0.0); ip];
         let mut coeff = 0;
@@ -289,7 +349,17 @@ impl<T: Lane> CBlue<T> {
         }
         let res = exec_scalar(ip2, roots.opt, true, tbkf);
         let bkf = res[..ip2 / 2 + 1].iter().map(|&c| lane(c)).collect();
-        CBlue { l1, ido, ip, ip2, sub: cplan(ip2, roots.opt), wa, bk, bkf, fused: roots.opt.fused }
+        CBlue {
+            l1,
+            ido,
+            ip,
+            ip2,
+            sub: cplan(ip2, roots.opt),
+            wa,
+            bk,
+            bkf,
+            fused: roots.opt.fused,
+        }
     }
 
     /// Returns whether the result is in `ch` (`l1 > 1`) or back in `cc`.
@@ -319,7 +389,15 @@ impl<T: Lane> CBlue<T> {
                     let v = if i == 0 || m == 0 {
                         e::smul(fwd, res[m], lane(self.bk[m]))
                     } else {
-                        e::smul(fwd, res[m], lane(cmul(self.bk[m], self.wa[i - 1 + (m - 1) * (ido - 1)], self.fused)))
+                        e::smul(
+                            fwd,
+                            res[m],
+                            lane(cmul(
+                                self.bk[m],
+                                self.wa[i - 1 + (m - 1) * (ido - 1)],
+                                self.fused,
+                            )),
+                        )
                     };
                     if l1 > 1 {
                         ch[i + ido * (k + l1 * m)] = v;
@@ -348,7 +426,11 @@ impl Nested {
         };
         if ido == 1 {
             for k in 0..l1 {
-                let y = through((0..ip).map(|m| Cx::new(NoFma(cc[m + ip * k].r.f()), NoFma(cc[m + ip * k].i.f()))).collect());
+                let y = through(
+                    (0..ip)
+                        .map(|m| Cx::new(NoFma(cc[m + ip * k].r.f()), NoFma(cc[m + ip * k].i.f())))
+                        .collect(),
+                );
                 for (m, v) in y.into_iter().enumerate() {
                     ch[k + l1 * m] = lane(v);
                 }
@@ -357,9 +439,19 @@ impl Nested {
         } else {
             assert_eq!(l1, 1, "ducc0: cfft_multipass with l1 > 1 and ido > 1");
             for i in 0..ido {
-                let y = through((0..ip).map(|m| Cx::new(NoFma(cc[i + ido * m].r.f()), NoFma(cc[i + ido * m].i.f()))).collect());
+                let y = through(
+                    (0..ip)
+                        .map(|m| {
+                            Cx::new(NoFma(cc[i + ido * m].r.f()), NoFma(cc[i + ido * m].i.f()))
+                        })
+                        .collect(),
+                );
                 for (m, v) in y.into_iter().enumerate() {
-                    cc[i + ido * m] = if i == 0 || m == 0 { lane(v) } else { e::smul(fwd, lane::<T>(v), lane(self.roots.at(self.rfct * m * i))) };
+                    cc[i + ido * m] = if i == 0 || m == 0 {
+                        lane(v)
+                    } else {
+                        e::smul(fwd, lane::<T>(v), lane(self.roots.at(self.rfct * m * i)))
+                    };
                 }
             }
             false
@@ -371,7 +463,11 @@ impl Nested {
 fn run_seq<T: Lane>(passes: &[CPass<T>], fwd: bool, cc: &mut [Cx<T>], ch: &mut [Cx<T>]) -> bool {
     let mut in_ch = false;
     for p in passes {
-        let moved = if in_ch { p.run(fwd, ch, cc) } else { p.run(fwd, cc, ch) };
+        let moved = if in_ch {
+            p.run(fwd, ch, cc)
+        } else {
+            p.run(fwd, cc, ch)
+        };
         if moved {
             in_ch = !in_ch;
         }
@@ -384,7 +480,13 @@ impl<T: Lane> CPass<T> {
     fn run(&self, fwd: bool, cc: &mut [Cx<T>], ch: &mut [Cx<T>]) -> bool {
         match self {
             CPass::One => false,
-            CPass::K { ip, l1, ido, tw, tws } => {
+            CPass::K {
+                ip,
+                l1,
+                ido,
+                tw,
+                tws,
+            } => {
                 let (ip, l1, ido) = (*ip, *l1, *ido);
                 match ip {
                     2 => e::pass2(fwd, ido, l1, cc, ch, tw),
@@ -419,7 +521,13 @@ fn exec_c<T: Lane>(p: &CPass<T>, fwd: bool, mut v: Vec<Cx<T>>) -> Vec<Cx<T>> {
 enum RPass<T> {
     One,
     /// `rfftp{2,3,4,5}` and `rfftpg` (a prime < 135; `tws` its `csarr`).
-    K { ip: usize, l1: usize, ido: usize, tw: Vec<T>, tws: Vec<T> },
+    K {
+        ip: usize,
+        l1: usize,
+        ido: usize,
+        tw: Vec<T>,
+        tws: Vec<T>,
+    },
     Blue(Box<RBlue<T>>),
     /// `rfft_multipass` (`l1 == ido == 1`).
     Seq(Vec<RPass<T>>),
@@ -444,7 +552,13 @@ struct Complexify<T> {
 }
 
 /// `rfftpass::make_pass(l1, ido, ip, roots, vectorize)`.
-fn make_rpass<T: Lane>(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vectorize: bool) -> RPass<T> {
+fn make_rpass<T: Lane>(
+    l1: usize,
+    ido: usize,
+    ip: usize,
+    roots: &Arc<Roots>,
+    vectorize: bool,
+) -> RPass<T> {
     if ip == 1 {
         return RPass::One;
     }
@@ -452,13 +566,30 @@ fn make_rpass<T: Lane>(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vec
     if ip > 1000 && ip & 1 == 0 {
         let doit = (vectorize && ip & 7 == 0) || ip > 10000 || factors.iter().any(|&f| f > 5);
         if doit {
-            return RPass::Complexify(Box::new(Complexify { n: ip, roots: roots.clone(), rfct: roots.rfct(ip), pass: cplan(ip / 2, roots.opt) }));
+            return RPass::Complexify(Box::new(Complexify {
+                n: ip,
+                roots: roots.clone(),
+                rfct: roots.rfct(ip),
+                pass: cplan(ip / 2, roots.opt),
+            }));
         }
     }
     if factors.len() > 1 {
-        assert!(l1 == 1 && ido == 1, "ducc0: rfft_multipass with l1/ido is not supported");
+        assert!(
+            l1 == 1 && ido == 1,
+            "ducc0: rfft_multipass with l1/ido is not supported"
+        );
         let mut l1l = 1;
-        return RPass::Seq(factors.iter().map(|&f| { let p = make_rpass(l1l, ip / (f * l1l), f, roots, false); l1l *= f; p }).collect());
+        return RPass::Seq(
+            factors
+                .iter()
+                .map(|&f| {
+                    let p = make_rpass(l1l, ip / (f * l1l), f, roots, false);
+                    l1l *= f;
+                    p
+                })
+                .collect(),
+        );
     }
     let n = ip * l1 * ido;
     let rfct = roots.rfct(n);
@@ -471,7 +602,13 @@ fn make_rpass<T: Lane>(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vec
         }
     }
     if ip >= 135 {
-        return RPass::Blue(Box::new(RBlue { l1, ido, ip, wa: tw, cplan: make_cpass(1, 1, ip, roots) }));
+        return RPass::Blue(Box::new(RBlue {
+            l1,
+            ido,
+            ip,
+            wa: tw,
+            cplan: make_cpass(1, 1, ip, roots),
+        }));
     }
     let mut tws = Vec::new();
     if ip > 5 {
@@ -488,7 +625,13 @@ fn make_rpass<T: Lane>(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vec
             ic = ic.wrapping_sub(2);
         }
     }
-    RPass::K { ip, l1, ido, tw, tws }
+    RPass::K {
+        ip,
+        l1,
+        ido,
+        tw,
+        tws,
+    }
 }
 
 impl<T: Lane> RBlue<T> {
@@ -520,9 +663,19 @@ impl<T: Lane> RBlue<T> {
                 while i < ido {
                     cc2[0] = Cx::new(cc[cci(i - 1, k, 0)], cc[cci(i, k, 0)]);
                     for m in 1..ipph {
-                        let (a, b) = e::mulpm(wa(m - 1, i - 2), wa(m - 1, i - 1), cc[cci(i - 1, k, m)], cc[cci(i, k, m)]);
+                        let (a, b) = e::mulpm(
+                            wa(m - 1, i - 2),
+                            wa(m - 1, i - 1),
+                            cc[cci(i - 1, k, m)],
+                            cc[cci(i, k, m)],
+                        );
                         cc2[m] = Cx::new(a, b);
-                        let (a, b) = e::mulpm(wa(ip - m - 1, i - 2), wa(ip - m - 1, i - 1), cc[cci(i - 1, k, ip - m)], cc[cci(i, k, ip - m)]);
+                        let (a, b) = e::mulpm(
+                            wa(ip - m - 1, i - 2),
+                            wa(ip - m - 1, i - 1),
+                            cc[cci(i - 1, k, ip - m)],
+                            cc[cci(i, k, ip - m)],
+                        );
                         cc2[ip - m] = Cx::new(a, b);
                     }
                     let res = exec_c(&self.cplan, true, cc2.clone());
@@ -561,16 +714,23 @@ impl<T: Lane> RBlue<T> {
                     cc2[0] = Cx::new(cc[cci(i - 1, 0, k)], cc[cci(i, 0, k)]);
                     for m in 1..=ip / 2 {
                         cc2[m] = Cx::new(cc[cci(i - 1, 2 * m, k)], cc[cci(i, 2 * m, k)]);
-                        cc2[ip - m] = Cx::new(cc[cci(ic - 1, 2 * m - 1, k)], -cc[cci(ic, 2 * m - 1, k)]);
+                        cc2[ip - m] =
+                            Cx::new(cc[cci(ic - 1, 2 * m - 1, k)], -cc[cci(ic, 2 * m - 1, k)]);
                     }
                     let res = exec_c(&self.cplan, false, cc2.clone());
                     ch[chi(i - 1, k, 0)] = res[0].r;
                     ch[chi(i, k, 0)] = res[0].i;
                     for m in 1..ip {
-                        let (a, b) = e::mulpm(wa(m - 1, i - 2), -wa(m - 1, i - 1), res[m].r, res[m].i);
+                        let (a, b) =
+                            e::mulpm(wa(m - 1, i - 2), -wa(m - 1, i - 1), res[m].r, res[m].i);
                         ch[chi(i - 1, k, m)] = a;
                         ch[chi(i, k, m)] = b;
-                        let (a, b) = e::mulpm(wa(ip - m - 1, i - 2), -wa(ip - m - 1, i - 1), res[ip - m].r, res[ip - m].i);
+                        let (a, b) = e::mulpm(
+                            wa(ip - m - 1, i - 2),
+                            -wa(ip - m - 1, i - 1),
+                            res[ip - m].r,
+                            res[ip - m].i,
+                        );
                         ch[chi(i - 1, k, ip - m)] = a;
                         ch[chi(i, k, ip - m)] = b;
                     }
@@ -590,7 +750,13 @@ impl<T: Lane> Complexify<T> {
         let root = |i: usize| lane::<T>(self.roots.at(self.rfct * i));
         let half = T::of(0.5);
         if fwd {
-            let res = exec_c(&self.pass, true, (0..n / 2).map(|k| Cx::new(cc[2 * k], cc[2 * k + 1])).collect());
+            let res = exec_c(
+                &self.pass,
+                true,
+                (0..n / 2)
+                    .map(|k| Cx::new(cc[2 * k], cc[2 * k + 1]))
+                    .collect(),
+            );
             cc[0] = res[0].r + res[0].i;
             let (mut i, mut xi) = (1, n / 2 - 1);
             while i <= xi {
@@ -637,7 +803,13 @@ impl<T: Lane> RPass<T> {
     fn run(&self, fwd: bool, cc: &mut [T], ch: &mut [T]) -> bool {
         match self {
             RPass::One => false,
-            RPass::K { ip, l1, ido, tw, tws } => {
+            RPass::K {
+                ip,
+                l1,
+                ido,
+                tw,
+                tws,
+            } => {
                 let (ip, l1, ido) = (*ip, *l1, *ido);
                 if fwd {
                     match ip {
@@ -664,10 +836,18 @@ impl<T: Lane> RPass<T> {
             RPass::Blue(b) => b.run(fwd, cc, ch),
             RPass::Seq(passes) => {
                 // forward runs the factors last to first
-                let order: Vec<&RPass<T>> = if fwd { passes.iter().rev().collect() } else { passes.iter().collect() };
+                let order: Vec<&RPass<T>> = if fwd {
+                    passes.iter().rev().collect()
+                } else {
+                    passes.iter().collect()
+                };
                 let mut in_ch = false;
                 for p in order {
-                    let moved = if in_ch { p.run(fwd, ch, cc) } else { p.run(fwd, cc, ch) };
+                    let moved = if in_ch {
+                        p.run(fwd, ch, cc)
+                    } else {
+                        p.run(fwd, cc, ch)
+                    };
                     if moved {
                         in_ch = !in_ch;
                     }
@@ -683,7 +863,10 @@ impl<T: Lane> RPass<T> {
 }
 
 fn opt_of(o: Options) -> Opt {
-    Opt { fused: o.contraction.fused(), tw: o.twiddles }
+    Opt {
+        fused: o.contraction.fused(),
+        tw: o.twiddles,
+    }
 }
 
 /// `norm_fct(inorm, n)` in `long double`: x87 extended for the Linux build's twiddles.
@@ -716,7 +899,11 @@ fn exec_r(c: &mut [f64], f: f64, fwd: bool, opt: Opt) {
             *o = if f != 1.0 { (v * ft).f() } else { v.f() };
         }
     }
-    if opt.fused { run::<f64>(c, f, fwd, opt) } else { run::<NoFma<f64>>(c, f, fwd, opt) }
+    if opt.fused {
+        run::<f64>(c, f, fwd, opt)
+    } else {
+        run::<NoFma<f64>>(c, f, fwd, opt)
+    }
 }
 
 /// `scipy.fft.rfft(x, n, norm)` (SciPy ≥ 1.18, this build).
@@ -776,14 +963,26 @@ fn c2c(x: &[C64], n: Option<usize>, nrm: Norm, inverse: bool, opt: Options) -> V
         let plan = cplan::<T>(v.len(), opt);
         let r = exec_c(&plan, fwd, v.iter().map(|&c| lane::<T>(c)).collect());
         let ft = T::of(f);
-        r.into_iter().map(|c| if f != 1.0 { [(c.r * ft).f(), (c.i * ft).f()] } else { [c.r.f(), c.i.f()] }).collect()
+        r.into_iter()
+            .map(|c| {
+                if f != 1.0 {
+                    [(c.r * ft).f(), (c.i * ft).f()]
+                } else {
+                    [c.r.f(), c.i.f()]
+                }
+            })
+            .collect()
     }
     let o = opt_of(opt);
     let n = n.unwrap_or(x.len());
     assert!(n > 0, "invalid number of data points (0) specified");
     let v: Vec<Cx<f64>> = fix(x, n).iter().map(|c| Cx::new(c[0], c[1])).collect();
     let f = norm(nrm, inverse, n, o);
-    if o.fused { run::<f64>(&v, !inverse, f, o) } else { run::<NoFma<f64>>(&v, !inverse, f, o) }
+    if o.fused {
+        run::<f64>(&v, !inverse, f, o)
+    } else {
+        run::<NoFma<f64>>(&v, !inverse, f, o)
+    }
 }
 
 /// `scipy.fft.fft(x, n, norm)` (SciPy ≥ 1.18, this build).

@@ -165,9 +165,12 @@ pub fn precompute_factors(stat: &[f32], moving: &[f32], shape: Shape, radius: us
                     let t = |it| temp[ti(sss, rr, cc, it)];
                     let imean = t(0) / cnt;
                     let jmean = t(2) / cnt;
-                    let ij = (cnt * jmean).mul_add(imean, (-imean).mul_add(t(2), (-jmean).mul_add(t(0), t(4))));
-                    let isq = (cnt * imean).mul_add(imean, (-imean).mul_add(t(0), (-imean).mul_add(t(0), t(1))));
-                    let jsq = (cnt * jmean).mul_add(jmean, (-jmean).mul_add(t(2), (-jmean).mul_add(t(2), t(3))));
+                    let ij = (cnt * jmean)
+                        .mul_add(imean, (-imean).mul_add(t(2), (-jmean).mul_add(t(0), t(4))));
+                    let isq = (cnt * imean)
+                        .mul_add(imean, (-imean).mul_add(t(0), (-imean).mul_add(t(0), t(1))));
+                    let jsq = (cnt * jmean)
+                        .mul_add(jmean, (-jmean).mul_add(t(2), (-jmean).mul_add(t(2), t(3))));
                     let v = ((ss * nr + rr) * nc + cc) as usize;
                     let f = &mut factors[5 * v..5 * v + 5];
                     f[0] = (f64::from(stat[v]) - imean) as f32;
@@ -184,40 +187,72 @@ pub fn precompute_factors(stat: &[f32], moving: &[f32], shape: Shape, radius: us
 
 /// `compute_cc_forward_step_3d` (`forward`) / `compute_cc_backward_step_3d`: the step
 /// field `[.., 3]` from the image gradient and the factors.
-pub fn cc_step(grad: &[f32], factors: &[f32], shape: Shape, radius: usize, forward: bool) -> Vec<f32> {
+pub fn cc_step(
+    grad: &[f32],
+    factors: &[f32],
+    shape: Shape,
+    radius: usize,
+    forward: bool,
+) -> Vec<f32> {
     cc_step_energy(grad, factors, shape, radius, forward).0
 }
 
-/// [`cc_step`] and its energy (`-Σ` local correlations below 1).
-pub fn cc_step_energy(grad: &[f32], factors: &[f32], shape: Shape, radius: usize, forward: bool) -> (Vec<f32>, f64) {
-    let mut energy = 0.0f64;
+/// [`cc_step`] and its energy (`-Σ` local correlations below 1, summed in voxel order).
+pub fn cc_step_energy(
+    grad: &[f32],
+    factors: &[f32],
+    shape: Shape,
+    radius: usize,
+    forward: bool,
+) -> (Vec<f32>, f64) {
+    use rayon::prelude::*;
     let mut out = vec![0.0f32; grad.len()];
-    for s in radius..shape[0].saturating_sub(radius) {
-        for r in radius..shape[1].saturating_sub(radius) {
-            for c in radius..shape[2].saturating_sub(radius) {
-                let v = (s * shape[1] + r) * shape[2] + c;
-                let f = &factors[5 * v..5 * v + 5];
-                let (ii, ji, sfm, sff, smm) = (f64::from(f[0]), f64::from(f[1]), f64::from(f[2]), f64::from(f[3]), f64::from(f[4]));
-                if sff == 0.0 || smm == 0.0 {
-                    continue;
-                }
-                let mut local = 0.0;
-                if sff * smm > 1e-5 {
-                    local = sfm * sfm / (sff * smm);
-                }
-                if local < 1.0 {
-                    energy -= local;
-                }
-                let temp = if forward {
-                    2.0 * sfm / (sff * smm) * (-(sfm / sff)).mul_add(ii, ji)
-                } else {
-                    2.0 * sfm / (sff * smm) * (-(sfm / smm)).mul_add(ji, ii)
-                };
-                for t in 0..3 {
-                    out[3 * v + t] = (-temp).mul_add(f64::from(grad[3 * v + t]), f64::from(out[3 * v + t])) as f32;
-                }
+    let inner = |v: usize| -> bool {
+        let (s, r, c) = (
+            v / (shape[1] * shape[2]),
+            (v / shape[2]) % shape[1],
+            v % shape[2],
+        );
+        let lo = |x: usize, n: usize| x >= radius && x < n.saturating_sub(radius);
+        lo(s, shape[0]) && lo(r, shape[1]) && lo(c, shape[2])
+    };
+    // each voxel's step and energy term in parallel
+    let local: Vec<Option<f64>> = out
+        .par_chunks_mut(3)
+        .enumerate()
+        .map(|(v, o)| {
+            if !inner(v) {
+                return None;
             }
-        }
+            let f = &factors[5 * v..5 * v + 5];
+            let (ii, ji, sfm, sff, smm) = (
+                f64::from(f[0]),
+                f64::from(f[1]),
+                f64::from(f[2]),
+                f64::from(f[3]),
+                f64::from(f[4]),
+            );
+            if sff == 0.0 || smm == 0.0 {
+                return None;
+            }
+            let mut lc = 0.0;
+            if sff * smm > 1e-5 {
+                lc = sfm * sfm / (sff * smm);
+            }
+            let temp = if forward {
+                2.0 * sfm / (sff * smm) * (-(sfm / sff)).mul_add(ii, ji)
+            } else {
+                2.0 * sfm / (sff * smm) * (-(sfm / smm)).mul_add(ji, ii)
+            };
+            for t in 0..3 {
+                o[t] = (-temp).mul_add(f64::from(grad[3 * v + t]), f64::from(o[t])) as f32;
+            }
+            (lc < 1.0).then_some(lc)
+        })
+        .collect();
+    let mut energy = 0.0f64;
+    for lc in local.into_iter().flatten() {
+        energy -= lc;
     }
     (out, energy)
 }

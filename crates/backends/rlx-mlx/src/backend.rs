@@ -64,6 +64,9 @@ pub struct MlxExecutable {
     /// `params` so callers can mix the f32 set_param API with the
     /// typed set_param_typed API without conflicts.
     params_typed: HashMap<String, (Vec<u8>, DType)>,
+    /// Content fingerprints of bound params, memoized on first use by the
+    /// name-keyed weight caches in lowering. Every setter drops the entry.
+    param_fps: crate::lower::ParamFingerprints,
     /// Typed inputs from `run_typed` calls (transient: filled per
     /// call, not persistent like handles). Kept on the executable
     /// just so the compiled-mode code path can read it.
@@ -258,6 +261,7 @@ impl MlxExecutable {
             pending: Vec::new(),
             compiled: None,
             params_typed: HashMap::new(),
+            param_fps: Default::default(),
             inputs_typed: HashMap::new(),
             output_dtypes,
             active_extent: None,
@@ -281,6 +285,7 @@ impl MlxExecutable {
     /// No-op for non-Compiled modes.
     pub fn warm_compile(&mut self) -> Result<(), MlxError> {
         let _guard = crate::sync::runtime_guard();
+        let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         self.maybe_disable_compile_for_graph_size();
         if self.mode != MlxMode::Compiled
             || self.compiled.is_some()
@@ -397,6 +402,7 @@ impl MlxExecutable {
             self.params.remove(name);
             self.params_typed.insert(name.to_string(), (bytes, dt));
             self.gpu_params.remove(name);
+            self.forget_param_fp(name);
             return;
         }
         // Mutate the existing Vec in place when possible so the
@@ -417,6 +423,7 @@ impl MlxExecutable {
         self.params_typed.remove(name);
         // Invalidate the device-resident cache so the new data is re-materialized.
         self.gpu_params.remove(name);
+        self.forget_param_fp(name);
     }
 
     /// Bind a parameter from raw bytes in the given dtype. No f32
@@ -442,6 +449,13 @@ impl MlxExecutable {
         // Drop any f32 override so subsequent runs see the typed data.
         self.params.remove(name);
         self.gpu_params.remove(name);
+        self.forget_param_fp(name);
+    }
+
+    fn forget_param_fp(&self, name: &str) {
+        if let Ok(mut m) = self.param_fps.lock() {
+            m.remove(name);
+        }
     }
 
     /// Share another executable's device-resident weights instead of uploading
@@ -487,6 +501,16 @@ impl MlxExecutable {
             }
         }
         self.gpu_params = shared;
+        // Same bytes as `other`, so its fingerprints apply — they are what let
+        // the name-keyed weight caches keep sharing once our host bytes go.
+        let other_fps = other
+            .param_fps
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        if let Ok(mut m) = self.param_fps.lock() {
+            *m = other_fps;
+        }
         // The host bytes are now dead weight: every param is resident, so no
         // leaf is ever rebuilt from them. Dropping them is most of the saving.
         self.params_typed.clear();
@@ -500,6 +524,11 @@ impl MlxExecutable {
             || self.params_typed.len() != other.params_typed.len()
         {
             return false;
+        }
+        // A mismatch below returns after a partial copy: forget everything
+        // first so no fingerprint outlives the bytes it described.
+        if let Ok(mut m) = self.param_fps.lock() {
+            m.clear();
         }
         for (name, data) in &other.params {
             let Some(dst) = self.params.get_mut(name) else {
@@ -521,6 +550,14 @@ impl MlxExecutable {
         }
         // Mutated in place → drop any device-resident cache for these params.
         self.gpu_params.clear();
+        let other_fps = other
+            .param_fps
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        if let Ok(mut m) = self.param_fps.lock() {
+            *m = other_fps;
+        }
         true
     }
 
@@ -578,6 +615,7 @@ impl MlxExecutable {
         // cargo-test binaries (SIGTRAP / SIGSEGV). Reentrant with the nested
         // guard inside `run_arrays`.
         let _guard = crate::sync::runtime_guard();
+        let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         let outs = self.run_arrays(inputs)?;
         let indices: Vec<usize> = match read_indices {
             None => (0..outs.len()).collect(),
@@ -608,6 +646,7 @@ impl MlxExecutable {
     /// Execute and return MLX output arrays (after GPU handle refresh).
     fn run_arrays(&mut self, inputs: &[(&str, &[f32])]) -> Result<Vec<Array>, MlxError> {
         let _guard = crate::sync::runtime_guard();
+        let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         self.sync_pending_inner();
         self.maybe_disable_compile_for_graph_size();
         let mut input_map: HashMap<String, Vec<f32>> = self.handles.clone();
@@ -674,6 +713,7 @@ impl MlxExecutable {
         inputs: &[(&str, &[u8], DType)],
     ) -> Result<Vec<(Vec<u8>, DType)>, MlxError> {
         let _guard = crate::sync::runtime_guard();
+        let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         self.sync_pending_inner();
         self.maybe_disable_compile_for_graph_size();
 
@@ -871,6 +911,7 @@ impl MlxExecutable {
     /// allocations.
     pub fn run_slots(&mut self, inputs: &[&[f32]]) -> &[(usize, usize)] {
         let _guard = crate::sync::runtime_guard();
+        let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         self.sync_pending_inner();
         self.maybe_disable_compile_for_graph_size();
 
@@ -934,6 +975,7 @@ impl MlxExecutable {
 
     pub fn commit_no_wait(&mut self, inputs: &[(&str, &[f32])]) {
         let _guard = crate::sync::runtime_guard();
+        let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         // Drain any prior in-flight work so we don't accumulate.
         self.sync_pending_inner();
         let mut input_map: HashMap<String, Vec<f32>> = self.handles.clone();
@@ -973,6 +1015,7 @@ impl MlxExecutable {
 
     pub fn sync_pending(&mut self) {
         let _guard = crate::sync::runtime_guard();
+        let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         self.sync_pending_inner();
     }
 

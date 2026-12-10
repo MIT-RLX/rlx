@@ -21,9 +21,9 @@
 // pocketfft's literals are written to 34 digits; copying them verbatim is what
 // guarantees the same rounding (a 16-digit spelling rounds some differently).
 // The allow sits here, not in engine.rs, so it survives that file being rewritten.
+pub mod ducc;
 #[allow(clippy::excessive_precision)]
 pub mod engine;
-pub mod ducc;
 mod x87;
 
 pub use engine::{Contraction, Options, Twiddles};

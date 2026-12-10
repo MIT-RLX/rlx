@@ -5,9 +5,9 @@
 //! `dipy.align.parzenhist` (dense, unmasked, 3-D): the cubic-spline Parzen joint histogram,
 //! its gradient with respect to the transform parameters, and `compute_parzen_mi`.
 
-use crate::transforms::Transform;
-use crate::vfields::{apply_affine, Affine};
 use crate::Shape;
+use crate::transforms::Transform;
+use crate::vfields::{Affine, apply_affine};
 
 /// `ParzenJointHistogram` after `setup`: bin scaling of each image, and the densities.
 pub struct Parzen {
@@ -25,16 +25,15 @@ pub struct Parzen {
 }
 
 fn min_max(v: &[f64]) -> (f64, f64) {
-    v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)))
+    v.iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| {
+            (a.min(x), b.max(x))
+        })
 }
 
 #[inline]
 fn bin_normalize(x: f64, mval: f64, delta: f64) -> f64 {
-    if delta == 0.0 {
-        0.0
-    } else {
-        x / delta - mval
-    }
+    if delta == 0.0 { 0.0 } else { x / delta - mval }
 }
 
 #[inline]
@@ -91,11 +90,30 @@ impl Parzen {
         let (smin, smax) = min_max(stat);
         let (mmin, mmax) = min_max(moving);
         let denom = (nbins as i64 - 2 * padding) as f64;
-        let sdelta = if denom != 0.0 { (smax - smin) / denom } else { 0.0 };
-        let mdelta = if denom != 0.0 { (mmax - mmin) / denom } else { 0.0 };
+        let sdelta = if denom != 0.0 {
+            (smax - smin) / denom
+        } else {
+            0.0
+        };
+        let mdelta = if denom != 0.0 {
+            (mmax - mmin) / denom
+        } else {
+            0.0
+        };
         let smin = if sdelta != 0.0 { smin / sdelta } else { 0.0 } - padding as f64;
         let mmin = if mdelta != 0.0 { mmin / mdelta } else { 0.0 } - padding as f64;
-        Parzen { nbins, padding, smin, sdelta, mmin, mdelta, joint: vec![0.0; nbins * nbins], smarginal: vec![0.0; nbins], mmarginal: vec![0.0; nbins], joint_grad: Vec::new() }
+        Parzen {
+            nbins,
+            padding,
+            smin,
+            sdelta,
+            mmin,
+            mdelta,
+            joint: vec![0.0; nbins * nbins],
+            smarginal: vec![0.0; nbins],
+            mmarginal: vec![0.0; nbins],
+            joint_grad: Vec::new(),
+        }
     }
 
     /// `update_pdfs_dense(static, moving)` (`_compute_pdfs_dense_3d`, no masks).
@@ -134,7 +152,16 @@ impl Parzen {
     /// `update_gradient_dense(theta, transform, static, moving, grid2world, mgradient)`
     /// (`_joint_pdf_gradient_dense_3d`, float64 gradient, no masks).
     #[allow(clippy::too_many_arguments)]
-    pub fn update_gradient(&mut self, theta: &[f64], transform: Transform, stat: &[f64], moving: &[f64], shape: Shape, grid2world: &Affine, mgrad: &[f64]) {
+    pub fn update_gradient(
+        &mut self,
+        theta: &[f64],
+        transform: Transform,
+        stat: &[f64],
+        moving: &[f64],
+        shape: Shape,
+        grid2world: &Affine,
+        mgrad: &[f64],
+    ) {
         let n = theta.len();
         let nb = self.nbins as i64;
         self.joint_grad = vec![0.0; self.nbins * self.nbins * n];
@@ -151,9 +178,14 @@ impl Parzen {
                     }
                     let g = &mgrad[3 * idx..3 * idx + 3];
                     for l in 0..n {
-                        prod[l] = jac[2 * n + l].mul_add(g[2], jac[l].mul_add(g[0], jac[n + l] * g[1]));
+                        prod[l] =
+                            jac[2 * n + l].mul_add(g[2], jac[l].mul_add(g[0], jac[n + l] * g[1]));
                     }
-                    let r = bin_index(bin_normalize(stat[idx], self.smin, self.sdelta), nb, self.padding);
+                    let r = bin_index(
+                        bin_normalize(stat[idx], self.smin, self.sdelta),
+                        nb,
+                        self.padding,
+                    );
                     let cn = bin_normalize(moving[idx], self.mmin, self.mdelta);
                     let c = bin_index(cn, nb, self.padding);
                     let mut arg = (c - 2) as f64 - cn;
@@ -161,7 +193,8 @@ impl Parzen {
                         let val = cubic_spline_derivative(arg);
                         let base = ((r * nb + c + off) as usize) * n;
                         for l in 0..n {
-                            self.joint_grad[base + l] = (-val).mul_add(prod[l], self.joint_grad[base + l]);
+                            self.joint_grad[base + l] =
+                                (-val).mul_add(prod[l], self.joint_grad[base + l]);
                         }
                         arg += 1.0;
                     }
@@ -182,7 +215,11 @@ pub fn parzen_mi(h: &Parzen, mut grad: Option<&mut [f64]>) -> f64 {
     // dipy's `epsilon = 2.2204460492503131e-016`
     let eps = f64::EPSILON;
     let nb = h.nbins;
-    let n = if nb > 0 { h.joint_grad.len() / (nb * nb) } else { 0 };
+    let n = if nb > 0 {
+        h.joint_grad.len() / (nb * nb)
+    } else {
+        0
+    };
     if let Some(g) = grad.as_deref_mut() {
         g.iter_mut().for_each(|v| *v = 0.0);
     }

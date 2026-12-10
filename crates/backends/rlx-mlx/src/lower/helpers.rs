@@ -32,9 +32,12 @@ pub(crate) fn build_sliding_window_mask(
     let s_k = s_k as usize;
     let w = window as i64;
     let mut buf = vec![neg_inf; s_q * s_k];
+    // Q row `qi` sits at absolute position `(s_k - s_q) + qi` (decode with a
+    // KV cache has s_q < s_k), as on CPU.
+    let q_offset = s_k.saturating_sub(s_q) as i64;
     for qi in 0..s_q {
         for ki in 0..s_k {
-            let q = qi as i64;
+            let q = q_offset + qi as i64;
             let k = ki as i64;
             // Causal + bounded distance.
             if k <= q && (q - k) <= w {
@@ -154,6 +157,64 @@ pub(crate) struct DequantCache {
 pub(crate) fn dequant_cache() -> &'static Mutex<DequantCache> {
     static CACHE: OnceLock<Mutex<DequantCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(DequantCache::default()))
+}
+
+// ── Param content fingerprints ─────────────────────────────────────
+//
+// Some cache keys above are Param-name based so a model's prefill and
+// decode-bucket executables share one upload. A name alone is not an
+// identity, though: a second executable (or a re-set) binding different
+// bytes under the same name would hit the stale entry. Those keys carry a
+// content fingerprint, memoized per executable (hashed once per set, not per
+// run) and scoped in by `MlxExecutable` around lowering.
+
+/// Per-executable `param name → content hash` memo.
+pub(crate) type ParamFingerprints = std::sync::Arc<Mutex<HashMap<String, u64>>>;
+
+thread_local! {
+    static PARAM_FPS: std::cell::RefCell<Option<ParamFingerprints>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the enclosing scope's memo on drop.
+pub(crate) struct ParamFpScope(Option<ParamFingerprints>);
+
+impl Drop for ParamFpScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        PARAM_FPS.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// Make `fps` the memo [`param_fingerprint`] reads for this thread until the
+/// returned guard drops.
+pub(crate) fn param_fp_scope(fps: &ParamFingerprints) -> ParamFpScope {
+    ParamFpScope(PARAM_FPS.with(|c| c.borrow_mut().replace(fps.clone())))
+}
+
+pub(crate) fn hash_param_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Content fingerprint of Param `name`: the scoped memo's entry, else a hash
+/// of `host` (memoized). `None` — no memo entry and no host bytes — means the
+/// caller must not cache under a name-based key.
+pub(crate) fn param_fingerprint(name: &str, host: Option<&[u8]>) -> Option<u64> {
+    let scope = PARAM_FPS.with(|c| c.borrow().clone());
+    if let Some(fp) = scope
+        .as_ref()
+        .and_then(|m| m.lock().ok().and_then(|m| m.get(name).copied()))
+    {
+        return Some(fp);
+    }
+    let fp = hash_param_bytes(host?);
+    if let Some(Ok(mut m)) = scope.as_ref().map(|m| m.lock()) {
+        m.insert(name.to_string(), fp);
+    }
+    Some(fp)
 }
 
 pub(crate) fn mlx_dequant_cache_key(

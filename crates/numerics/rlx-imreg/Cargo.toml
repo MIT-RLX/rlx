@@ -8,6 +8,7 @@ authors.workspace      = true
 license.workspace      = true
 keywords = ["dipy", "registration", "ndimage", "parity"]
 categories = ["science", "mathematics"]
+readme                 = "README.md"
 repository.workspace   = true
 documentation.workspace = true
 
@@ -22,6 +23,8 @@ rlx-numpy = { workspace = true }
 rlx-cpu = { workspace = true }
 # numpy's BLAS routing of np.dot (the SDR energy fit)
 rlx-linalg = { workspace = true }
+# per-voxel loops in parallel (each output computed alone: bit-identical to the serial order)
+rayon = "1.10"
 # SciPy's L-BFGS-B, bit-exact (dipy's Optimizer)
 rlx-lbfgsb = { workspace = true }
 # Apple's merged sin/cos (`__sincos_stret`), as clang compiles dipy's adjacent sin + cos

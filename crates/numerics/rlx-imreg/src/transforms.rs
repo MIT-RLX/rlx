@@ -39,19 +39,39 @@ impl Transform {
     /// `param_to_matrix(theta)`.
     pub fn matrix(self, th: &[f64]) -> Affine {
         match self {
-            Transform::Translation => [[1.0, 0.0, 0.0, th[0]], [0.0, 1.0, 0.0, th[1]], [0.0, 0.0, 1.0, th[2]], [0.0, 0.0, 0.0, 1.0]],
+            Transform::Translation => [
+                [1.0, 0.0, 0.0, th[0]],
+                [0.0, 1.0, 0.0, th[1]],
+                [0.0, 0.0, 1.0, th[2]],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
             Transform::Rigid => {
                 let (sa, ca) = sc(th[0]);
                 let (sb, cb) = sc(th[1]);
                 let (s_c, c_c) = sc(th[2]);
                 [
-                    [c_c.mul_add(cb, -(s_c * sa * sb)), -s_c * ca, c_c.mul_add(sb, s_c * sa * cb), th[3]],
-                    [s_c.mul_add(cb, c_c * sa * sb), c_c * ca, s_c.mul_add(sb, -(c_c * sa * cb)), th[4]],
+                    [
+                        c_c.mul_add(cb, -(s_c * sa * sb)),
+                        -s_c * ca,
+                        c_c.mul_add(sb, s_c * sa * cb),
+                        th[3],
+                    ],
+                    [
+                        s_c.mul_add(cb, c_c * sa * sb),
+                        c_c * ca,
+                        s_c.mul_add(sb, -(c_c * sa * cb)),
+                        th[4],
+                    ],
                     [-ca * sb, sa, ca * cb, th[5]],
                     [0.0, 0.0, 0.0, 1.0],
                 ]
             }
-            Transform::Affine => [[th[0], th[1], th[2], th[3]], [th[4], th[5], th[6], th[7]], [th[8], th[9], th[10], th[11]], [0.0, 0.0, 0.0, 1.0]],
+            Transform::Affine => [
+                [th[0], th[1], th[2], th[3]],
+                [th[4], th[5], th[6], th[7]],
+                [th[8], th[9], th[10], th[11]],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
         }
     }
 
@@ -76,11 +96,23 @@ impl Transform {
                 j[0] = three(-s_c * ca * sb, s_c * sa, s_c * ca * cb);
                 j[n] = three(c_c * ca * sb, -c_c * sa, -c_c * ca * cb);
                 j[2 * n] = three(sa * sb, ca, -sa * cb);
-                j[1] = (-c_c).mul_add(sb, -(s_c * sa * cb)).mul_add(px, c_c.mul_add(cb, -(s_c * sa * sb)) * pz);
-                j[n + 1] = (-s_c).mul_add(sb, c_c * sa * cb).mul_add(px, s_c.mul_add(cb, c_c * sa * sb) * pz);
+                j[1] = (-c_c)
+                    .mul_add(sb, -(s_c * sa * cb))
+                    .mul_add(px, c_c.mul_add(cb, -(s_c * sa * sb)) * pz);
+                j[n + 1] = (-s_c)
+                    .mul_add(sb, c_c * sa * cb)
+                    .mul_add(px, s_c.mul_add(cb, c_c * sa * sb) * pz);
                 j[2 * n + 1] = (-ca * cb).mul_add(px, -ca * sb * pz);
-                j[2] = three((-s_c).mul_add(cb, -(c_c * sa * sb)), -c_c * ca, (-s_c).mul_add(sb, c_c * sa * cb));
-                j[n + 2] = three(c_c.mul_add(cb, -(s_c * sa * sb)), -s_c * ca, c_c.mul_add(sb, s_c * sa * cb));
+                j[2] = three(
+                    (-s_c).mul_add(cb, -(c_c * sa * sb)),
+                    -c_c * ca,
+                    (-s_c).mul_add(sb, c_c * sa * cb),
+                );
+                j[n + 2] = three(
+                    c_c.mul_add(cb, -(s_c * sa * sb)),
+                    -s_c * ca,
+                    c_c.mul_add(sb, s_c * sa * cb),
+                );
                 j[3] = 1.0;
                 j[n + 4] = 1.0;
                 j[2 * n + 5] = 1.0;

@@ -5651,6 +5651,7 @@ dependencies = [
 name = "rlx-imreg"
 version = "0.2.20"
 dependencies = [
+ "rayon",
  "rlx-cpu",
  "rlx-lbfgsb",
  "rlx-libm",

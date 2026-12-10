@@ -5,8 +5,8 @@
 //! `scipy.ndimage` (SciPy 1.18.1) as dipy.align calls it: `gaussian_filter` on a float64
 //! volume, `mode="reflect"`, `truncate=4.0`.
 
-use crate::vfields::Voxel;
 use crate::Shape;
+use crate::vfields::Voxel;
 
 /// `_gaussian_kernel1d(sigma, 0, radius)`: `exp(-0.5 / sigma² · x²)` over `x = -radius..=radius`,
 /// normalised by its (numpy pairwise) sum.
@@ -88,46 +88,59 @@ pub fn correlate1d_reflect<T: Voxel>(data: &mut [T], shape: Shape, axis: usize, 
     let stride: usize = shape[axis + 1..].iter().product();
     let n_lines = data.len() / length.max(1);
     let fw = |j: isize| weights[(size1 as isize + j) as usize];
-    let mut line = vec![0.0f64; size1 + length + size2];
-    let mut out = vec![0.0f64; length];
-    for l in 0..n_lines {
-        // the l-th line along `axis`: C order over the other axes
-        let outer = l / stride;
-        let inner = l % stride;
-        let base = outer * length * stride + inner;
-        for t in 0..length {
-            line[size1 + t] = data[base + t * stride].f();
-        }
-        extend_reflect(&mut line, size1, length, size2);
-        for (ll, o) in out.iter_mut().enumerate() {
-            let c = size1 + ll; // iline[0]
-            let at = |j: isize| line[(c as isize + j) as usize];
-            let mut acc;
-            if symmetric > 0 {
-                // SciPy's arm64 build vectorises this loop when `size1 >= 10`: the first
-                // `size1 & !7` taps (outermost first) as plain 2-lane products added in
-                // order, the rest as scalar `fmadd`; a shorter kernel is all `fmadd`
-                acc = at(0) * fw(0);
-                let plain = if size1 >= 10 { size1 & !7 } else { 0 };
-                for (k, jj) in (-(size1 as isize)..0).enumerate() {
-                    let pair = at(jj) + at(-jj);
-                    acc = if k < plain { acc + pair * fw(jj) } else { pair.mul_add(fw(jj), acc) };
-                }
-            } else if symmetric < 0 {
-                acc = at(0) * fw(0);
-                for jj in -(size1 as isize)..0 {
-                    acc = (at(jj) - at(-jj)).mul_add(fw(jj), acc);
-                }
-            } else {
-                acc = at(size2 as isize) * fw(size2 as isize);
-                for jj in -(size1 as isize)..size2 as isize {
-                    acc = at(jj).mul_add(fw(jj), acc);
-                }
+    // the l-th line along `axis` (C order over the other axes) starts here
+    let base = |l: usize| (l / stride) * length * stride + l % stride;
+    // lines are independent: filter them in parallel, then write them back
+    use rayon::prelude::*;
+    let src: &[T] = data;
+    let lines: Vec<Vec<f64>> = (0..n_lines)
+        .into_par_iter()
+        .map(|l| {
+            let base = base(l);
+            let mut line = vec![0.0f64; size1 + length + size2];
+            let mut out = vec![0.0f64; length];
+            for t in 0..length {
+                line[size1 + t] = src[base + t * stride].f();
             }
-            *o = acc;
-        }
-        for t in 0..length {
-            data[base + t * stride] = T::of(out[t]);
+            extend_reflect(&mut line, size1, length, size2);
+            for (ll, o) in out.iter_mut().enumerate() {
+                let c = size1 + ll; // iline[0]
+                let at = |j: isize| line[(c as isize + j) as usize];
+                let mut acc;
+                if symmetric > 0 {
+                    // SciPy's arm64 build vectorises this loop when `size1 >= 10`: the first
+                    // `size1 & !7` taps (outermost first) as plain 2-lane products added in
+                    // order, the rest as scalar `fmadd`; a shorter kernel is all `fmadd`
+                    acc = at(0) * fw(0);
+                    let plain = if size1 >= 10 { size1 & !7 } else { 0 };
+                    for (k, jj) in (-(size1 as isize)..0).enumerate() {
+                        let pair = at(jj) + at(-jj);
+                        acc = if k < plain {
+                            acc + pair * fw(jj)
+                        } else {
+                            pair.mul_add(fw(jj), acc)
+                        };
+                    }
+                } else if symmetric < 0 {
+                    acc = at(0) * fw(0);
+                    for jj in -(size1 as isize)..0 {
+                        acc = (at(jj) - at(-jj)).mul_add(fw(jj), acc);
+                    }
+                } else {
+                    acc = at(size2 as isize) * fw(size2 as isize);
+                    for jj in -(size1 as isize)..size2 as isize {
+                        acc = at(jj).mul_add(fw(jj), acc);
+                    }
+                }
+                *o = acc;
+            }
+            out
+        })
+        .collect();
+    for (l, out) in lines.into_iter().enumerate() {
+        let base = base(l);
+        for (t, v) in out.into_iter().enumerate() {
+            data[base + t * stride] = T::of(v);
         }
     }
 }
