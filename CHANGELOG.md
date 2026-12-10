@@ -25,6 +25,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-rocm`: `>16 GiB` GGUF parameter hoisting and zero-copy contiguous `Narrow` views.**
+  Adds `gguf_weight_params`, `place_gguf_params_high`, `u32_reach_ok`, and
+  `RLX_ROCM_HOIST_MIN_BYTES` (`64 MiB` default) in `arena.rs` /
+  `backend/compile.rs` so packed GGUF weights read only by `DequantMatMul` /
+  `DequantGroupedMatMul` sit past the 16 GiB 32-bit element ceiling, keeping
+  all remaining slots within `u32::MAX` f32 elements. Contiguous `Narrow`
+  slices alias their input slot directly without a copy step.
 - **`rlx-rocm`: hipBLASLt FP16 weight & top-32 heuristic cache (`LtGemmCache`).**
   Adds per-executable FP16 converted-weight caching (`Q8_0 -> FP16` /
   `F32 -> FP16`), benchmark-tuned top-32 heuristic plan selection (`LtPlanKey`),
@@ -116,6 +123,12 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- **`rlx-rocm`: grouped-GGUF graph capture guard and `u32` reach audit (`backend/step.rs`).**
+  Marks `Step::DequantGroupedMatmulGguf` and `Step::DequantGroupedMatmulMlxHost`
+  as non-capture-safe (`graph_capture_safe`) because the host sorting path
+  syncs the stream and reads D2H, and adds `Compare`,
+  `DequantGroupedMatmulGguf`, and `DequantMatmulGguf` to
+  `Step::offsets_reach_16_gib`.
 - **`rlx-rocm`: ROCm 7.2.4 `hipBLAS` / `hipBLASLt` ABI enums, 24-byte algo struct, and `libhipblaslt.so.1` fallback.**
   Updates `HipblasComputeType` (`2, 4, 5, 6`), `HipblasLtEpilogue`,
   `hipblasltMatmulDescAttributes_t` / `hipblasltMatmulPreferenceAttributes_t` /

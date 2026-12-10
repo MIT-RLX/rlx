@@ -8,7 +8,8 @@
 
 use super::elem_off_u32;
 use crate::arena::{
-    Arena, CastLower, HalfDtype, arena_lane_count, classify_cast, plan_f32_uniform,
+    Arena, CastLower, HalfDtype, arena_lane_count, classify_cast, gguf_hoist_min_bytes,
+    gguf_weight_params, place_gguf_params_high, plan_f32_uniform_excluding, u32_reach_ok,
 };
 use crate::device::{RocmContext, rocm_blas, rocm_blas_lt, rocm_context, rocm_dnn};
 use crate::hip::{HipBuffer, HipDeviceptr};
@@ -105,8 +106,9 @@ impl RocmExecutable {
         let graph =
             rlx_opt::rlx_fusion::expand_partial_broadcast::ExpandPartialBatchBroadcast.run(graph);
 
+        let hoisted = gguf_weight_params(&graph, gguf_hoist_min_bytes());
         let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);
-        let mut plan = plan_f32_uniform(&graph, 16);
+        let mut plan = plan_f32_uniform_excluding(&graph, 16, &hoisted);
         let dequant_scratch_off = if dequant_scratch > 0 {
             let aligned = plan.arena_size.div_ceil(16) * 16;
             plan.arena_size = aligned + dequant_scratch;
@@ -122,29 +124,20 @@ impl RocmExecutable {
         } else {
             0
         };
-        // Arena addressing is 64-bit on the host side now: every `*_byte_off` in
-        // `Step` is `u64` and every construction site casts `arena.offset(..)`
-        // to `u64`, so nothing truncates before launch. That was the bug that
-        // cost a Qwen3.5 trunk its final two gated-delta-net layers — they came
-        // back as exact zeros while the first sixteen matched CPU to 1e-6, which
-        // reads as a layer-specific numerical bug rather than an addressing one.
-        //
-        // It is not sufficient on its own. The *shared* kernels are mixed: 115
-        // offset parameters are `unsigned long long` and 479 are still
-        // `unsigned int`. Most of those count f32 elements (`byte / 4`), so
-        // they reach 16 GiB, but some ops pass byte offsets, which wrap past
-        // 4 GiB inside the kernel signature no matter how wide the host field
-        // is. So an arena past 4 GiB is refused unless every scheduled step is
-        // one audited for element offsets (`Step::offsets_reach_16_gib`),
-        // checked once the schedule is built — silent corruption at the end
-        // of a graph is far worse than a stop.
-        let arena_past_4gib = plan.arena_size > u32::MAX as usize;
-        assert!(
-            plan.arena_size / 4 <= u32::MAX as usize,
-            "rlx-rocm: arena is {} bytes, past 16 GiB: f32-element offsets are \
-             `unsigned int` in the shared kernels. Split the graph.",
-            plan.arena_size
-        );
+        // Low-region end before hoisted GGUF weights are placed past 16 GiB.
+        let arena_low_end = plan.arena_size;
+        place_gguf_params_high(&mut plan, &graph, &hoisted, 16);
+        if let Err((id, off, end, size)) = u32_reach_ok(&plan, &graph, &hoisted) {
+            panic!(
+                "rlx-rocm: node {id:?} occupies bytes {off}..{end} ({size} bytes) of a {:.3} GiB arena, \
+                 past the 16 GiB a 32-bit f32 element index reaches. Split the graph.",
+                plan.arena_size as f64 / (1u64 << 30) as f64,
+            );
+        }
+        // Every `*_byte_off` in `Step` is `u64`, while shared kernels using 32-bit
+        // element offsets require non-hoisted slots within `u32::MAX * 4` bytes and
+        // arenas past 4 GiB to pass `Step::offsets_reach_16_gib`.
+        let arena_past_4gib = arena_low_end > u32::MAX as usize;
         let mut arena = Arena::from_plan(&ctx, &plan);
         for node in graph.nodes() {
             let slot_bytes = node
@@ -1404,6 +1397,17 @@ impl RocmExecutable {
                 Op::Narrow { axis, start, len } => {
                     let in_id = node.inputs[0];
                     let in_dims = graph.node(in_id).shape.dims();
+                    let block: usize = in_dims[*axis + 1..]
+                        .iter()
+                        .map(|d| d.unwrap_static())
+                        .product::<usize>()
+                        * *start;
+                    if in_dims[..*axis].iter().all(|d| d.unwrap_static() == 1)
+                        && !node.shape.dtype().is_complex()
+                        && arena.offset(node.id) == arena.offset(in_id) + block * 4
+                    {
+                        continue;
+                    }
                     // Complex packs `lanes` contiguous f32 per element. The lane
                     // axis is innermost, so `axis`/`start`/`len` stay element-
                     // indexed; only the per-copy contiguous `inner` count (dims
