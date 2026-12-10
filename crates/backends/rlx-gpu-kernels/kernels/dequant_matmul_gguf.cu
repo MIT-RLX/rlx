@@ -649,6 +649,39 @@ __device__ __forceinline__ void gguf_load8(
             unsigned int b = ((t < 4u) ? (q0 >> (t * 8u)) : (q1 >> ((t - 4u) * 8u))) & 0xFFu;
             w[t] = d * (float)sx8(b);
         }
+    } else if (scheme_id == 11u) {
+        // NVFP4: 4 UE4M3 sub-block scales + 32 nibble bytes (36 B / 64 elems).
+        unsigned long long base = row_base + (e0 >> 6ull) * 36ull;
+        unsigned int oi = (unsigned int)(e0 & 63ull);
+        unsigned int sb = oi >> 4u;
+        unsigned int hi = (oi >> 3u) & 1u;
+        unsigned int e = rd_byte(arena, w_word, base + (unsigned long long)sb);
+        unsigned int exp_v = (e >> 3u) & 0xFu;
+        unsigned int mant = e & 0x7u;
+        float s;
+        if (e == 0u || e == 0x7Fu) {
+            s = 0.0f;
+        } else if (exp_v == 0u) {
+            s = (float)mant * exp2f(-9.0f);
+        } else {
+            s = (1.0f + (float)mant / 8.0f) * exp2f((float)((int)exp_v - 7));
+        }
+        unsigned int q0, q1;
+        rd8(arena, w_word, base + 4ull + (unsigned long long)(sb * 8u), q0, q1);
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; t++) {
+            unsigned int b = ((t < 4u) ? (q0 >> (t * 8u)) : (q1 >> ((t - 4u) * 8u))) & 0xFFu;
+            unsigned int nib = hi ? (b >> 4u) : (b & 0x0Fu);
+            const float mag = (nib & 7u) == 0u ? 0.0f
+                : (nib & 7u) == 1u ? 0.5f
+                : (nib & 7u) == 2u ? 1.0f
+                : (nib & 7u) == 3u ? 1.5f
+                : (nib & 7u) == 4u ? 2.0f
+                : (nib & 7u) == 5u ? 3.0f
+                : (nib & 7u) == 6u ? 4.0f
+                : 6.0f;
+            w[t] = s * ((nib & 8u) ? -mag : mag);
+        }
     } else if (scheme_id <= 1u) {
         unsigned int q5 = scheme_id;
         unsigned int oi = (unsigned int)(e0 & 255ull);
@@ -861,6 +894,81 @@ extern "C" __global__ void dequant_matmul_gguf_gemv_rows(
             float sum = row32_sum(acc[r], comp[r]);
             if (lane == 0u && j < n) {
                 arena[out_off + r * n + j] = sum;
+            }
+        }
+    }
+}
+
+
+// Grouped (MoE) GEMV for a small row block (m <= 16) — capture-safe path for
+// gguf_gpu::run_dequant_grouped_matmul_gguf_small_m (no host counting-sort DtoH).
+#define GGUF_GEMV_ID_ROWS 16u
+extern "C" __global__ void dequant_matmul_gguf_gemv_rows_id(
+    float* arena,
+    unsigned long long m,
+    unsigned long long n,
+    unsigned long long k,
+    unsigned long long x_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_off,
+    unsigned int scheme_id,
+    unsigned long long ids_off,
+    unsigned long long slab_bytes
+) {
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned long long j = (unsigned long long)blockIdx.x * (blockDim.x >> 5u) + (tid >> 5u);
+    unsigned long long expert = (unsigned long long)blockIdx.y;
+
+    bool take[GGUF_GEMV_ID_ROWS];
+    unsigned int rows = (unsigned int)((m < GGUF_GEMV_ID_ROWS) ? m : GGUF_GEMV_ID_ROWS);
+    bool any = false;
+    #pragma unroll
+    for (unsigned int r = 0u; r < GGUF_GEMV_ID_ROWS; r++) {
+        take[r] = false;
+        if (r < rows) {
+            float f = arena[ids_off + (unsigned long long)r];
+            int e = (int)f;
+            take[r] = (e >= 0) && ((unsigned long long)e == expert);
+            any = any || take[r];
+        }
+    }
+    if (!any) return;
+
+    unsigned long long w_word = w_byte_off / 4ull;
+    unsigned long long row_bytes = (scheme_id == 20u) ? (k / 32ull) * 34ull
+        : (scheme_id == 11u) ? (k / 64ull) * 36ull
+        : (scheme_id == 30u || scheme_id == 31u) ? (k / 128ull) * 132ull
+        : (k / 256ull) * ((scheme_id == 0u) ? 144ull : (scheme_id == 1u) ? 176ull : 210ull);
+    float acc[GGUF_GEMV_ID_ROWS];
+    float comp[GGUF_GEMV_ID_ROWS];
+    #pragma unroll
+    for (unsigned int r = 0u; r < GGUF_GEMV_ID_ROWS; r++) {
+        acc[r] = 0.0f;
+        comp[r] = 0.0f;
+    }
+    if (j < n) {
+        unsigned long long w_expert = w_word + (expert * slab_bytes) / 4ull;
+        unsigned long long row_base = j * row_bytes;
+        bool x4 = (x_off & 3ull) == 0ull && (k & 3ull) == 0ull;
+        for (unsigned long long e0 = (unsigned long long)lane * 8ull; e0 < k; e0 += 256ull) {
+            float w[8];
+            gguf_load8(arena, w_expert, row_base, scheme_id, e0, w);
+            #pragma unroll
+            for (unsigned int r = 0u; r < GGUF_GEMV_ID_ROWS; r++) {
+                if (take[r]) {
+                    gguf_acc8(w, arena + x_off + (unsigned long long)r * k, e0, acc[r], comp[r], x4);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (unsigned int r = 0u; r < GGUF_GEMV_ID_ROWS; r++) {
+        if (r < rows && take[r]) {
+            float sum = row32_sum(acc[r], comp[r]);
+            if (lane == 0u && j < n) {
+                arena[out_off + (unsigned long long)r * n + j] = sum;
             }
         }
     }

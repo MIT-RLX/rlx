@@ -1278,15 +1278,17 @@ impl Arena {
     ) -> Result<Self, cudarc::driver::sys::CUresult> {
         let va = crate::vmem::VirtualArena::new(ctx.cu_device(), snap, plan.arena_size)?;
         let act_base = va.act_base;
+        let shared_base = va.shared_base;
         let total = va.total_bytes();
         let mut buffer = unsafe {
             ctx.default_stream()
                 .upgrade_device_ptr::<f32>(va.device_ptr(), total / 4)
         };
-        // Zero ONLY the activation half. The param region is shared, so zeroing
-        // it here would wipe weights another executable already uploaded.
-        if zero_arena_enabled() && total > act_base {
-            let mut acts = buffer.slice_mut(act_base / 4..total / 4);
+        // Zero ONLY the private activation half (`0..shared_base`). The param
+        // region is shared, so zeroing it here would wipe weights another
+        // executable already uploaded.
+        if zero_arena_enabled() && shared_base > act_base {
+            let mut acts = buffer.slice_mut(act_base / 4..shared_base / 4);
             let _ = ctx.default_stream().memset_zeros(&mut acts);
         }
         let mut offsets = HashMap::new();
@@ -1296,7 +1298,7 @@ impl Arena {
             lens.insert(*id, slot.size);
         }
         for (id, (off, len)) in param_offsets {
-            offsets.insert(*id, *off);
+            offsets.insert(*id, shared_base + *off);
             lens.insert(*id, *len);
         }
         Ok(Self {

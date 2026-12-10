@@ -268,16 +268,19 @@ pub fn set_scope_from_label(label: &str) {
     set_scope(h | 1); // never 0 — that means "no sharing"
 }
 
-/// One executable's address space: `[ shared params | private activations ]`.
+/// One executable's address space: `[ private activations | shared u64 params ]`.
 ///
-/// Unmaps and frees the reservation on drop. The shared blocks' pages outlive
-/// this because the region still holds their handles.
+/// Activations and small u32-addressed params live at `[0 .. shared_base)` so
+/// 32-bit element indices stay below 16 GiB even when the shared GGUF weight
+/// pool exceeds 16 GiB. Unmaps and frees the reservation on drop; shared blocks'
+/// pages outlive this because the region holds their handles.
 pub struct VirtualArena {
     va: cu::CUdeviceptr,
     total: usize,
-    /// Byte offset at which activations begin (== region `committed` at
-    /// creation).
+    /// Byte offset at which activations begin (`0` in `[ private | shared ]`).
     pub act_base: usize,
+    /// Byte offset at which shared parameter blocks begin (`== act_bytes`).
+    pub shared_base: usize,
 }
 
 impl VirtualArena {
@@ -288,7 +291,8 @@ impl VirtualArena {
     ) -> Result<Self, cu::CUresult> {
         let gran = granularity(device)?;
         let act_bytes = round_up(act_bytes.max(1), gran);
-        let total = snap.committed + act_bytes;
+        let shared_base = act_bytes;
+        let total = shared_base + snap.committed;
 
         let mut va: cu::CUdeviceptr = 0;
         let r = unsafe { cu::cuMemAddressReserve(&mut va, total, gran, 0, 0) };
@@ -305,35 +309,34 @@ impl VirtualArena {
             e
         };
 
-        // Shared param blocks at the front, in region order.
-        let mut mapped = 0usize;
+        // This executable's private activation pages at the front (`0..shared_base`).
+        let act = match PhysMem::new(device, act_bytes, gran) {
+            Ok(p) => p,
+            Err(e) => return Err(unwind(e, 0)),
+        };
+        let r = unsafe { cu::cuMemMap(va, act_bytes, 0, act.handle, 0) };
+        if r != cu::CUresult::CUDA_SUCCESS {
+            return Err(unwind(r, 0));
+        }
+        drop(act);
+        let mut mapped = act_bytes;
+
+        // Shared param blocks after activations, in region order.
         for (off, handle, bytes) in &snap.blocks {
-            let r = unsafe { cu::cuMemMap(va + *off as cu::CUdeviceptr, *bytes, 0, *handle, 0) };
+            let r = unsafe {
+                cu::cuMemMap(
+                    va + (shared_base + *off) as cu::CUdeviceptr,
+                    *bytes,
+                    0,
+                    *handle,
+                    0,
+                )
+            };
             if r != cu::CUresult::CUDA_SUCCESS {
                 return Err(unwind(r, mapped));
             }
-            mapped = off + bytes;
+            mapped = shared_base + off + bytes;
         }
-
-        // This executable's private activation pages. Held only by the mapping:
-        // released here so the pages die with the unmap in `drop`.
-        let act = match PhysMem::new(device, act_bytes, gran) {
-            Ok(p) => p,
-            Err(e) => return Err(unwind(e, mapped)),
-        };
-        let r = unsafe {
-            cu::cuMemMap(
-                va + snap.committed as cu::CUdeviceptr,
-                act_bytes,
-                0,
-                act.handle,
-                0,
-            )
-        };
-        if r != cu::CUresult::CUDA_SUCCESS {
-            return Err(unwind(r, mapped));
-        }
-        drop(act);
 
         let mut access: cu::CUmemAccessDesc = unsafe { std::mem::zeroed() };
         access.location.type_ = cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
@@ -341,13 +344,14 @@ impl VirtualArena {
         access.flags = cu::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         let r = unsafe { cu::cuMemSetAccess(va, total, &access, 1) };
         if r != cu::CUresult::CUDA_SUCCESS {
-            return Err(unwind(r, total));
+            return Err(unwind(r, mapped));
         }
 
         Ok(Self {
             va,
             total,
-            act_base: snap.committed,
+            act_base: 0,
+            shared_base,
         })
     }
 
