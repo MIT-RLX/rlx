@@ -977,6 +977,16 @@ impl CompiledGraph {
         self.inner.read_gpu_handle_row(name, row, row_inner)
     }
 
+    /// Update a slice of a GPU input handle in-place on device and mark it resident.
+    pub fn update_gpu_handle_slice(
+        &mut self,
+        name: &str,
+        offset_elems: usize,
+        data: &[f32],
+    ) -> bool {
+        self.inner.update_gpu_handle_slice(name, offset_elems, data)
+    }
+
     /// Register a targeted row feed for resident KV decode (graphs that emit the
     /// new token at the last bucket-padded output row). No-op (false) on
     /// backends without GPU-resident handle support. See [`Self::feed_kv_row`].

@@ -103,8 +103,18 @@ impl RocmExecutable {
         let graph = rlx_opt::rlx_fusion::pad_attention_width::PadAttentionWidth.run(graph);
         // A matmul operand broadcast along only some batch axes: expand it, the
         // batched GEMM takes the full batch or one repeated matrix only.
-        let graph =
+        let mut graph =
             rlx_opt::rlx_fusion::expand_partial_broadcast::ExpandPartialBatchBroadcast.run(graph);
+        let pack_parts = if super::weight_packs::enabled() {
+            super::weight_packs::pack_weight_concats(&mut graph)
+        } else {
+            HashMap::new()
+        };
+        let graph = if pack_parts.is_empty() {
+            graph
+        } else {
+            rlx_opt::DeadCodeElimination.run(graph)
+        };
 
         let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);
         let gn_stats_scratch = group_norm_stats_bytes(&graph);
@@ -4649,6 +4659,7 @@ impl RocmExecutable {
             schedule,
             static_once_steps,
             static_once_done: false,
+            pack_parts,
             input_offsets,
             param_offsets,
             meta_buffers,

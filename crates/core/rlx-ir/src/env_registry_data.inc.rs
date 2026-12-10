@@ -6392,6 +6392,15 @@
         layer: EnvLayer::Backend("rocm"),
     },
     EnvVarEntry {
+        name: "RLX_ROCM_NO_WEIGHT_PACKS",
+        group: "rocm",
+        summary: "Disable static concatenated weight packing on ROCm",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Internal,
+        aliases: &[],
+        layer: EnvLayer::Backend("rocm"),
+    },
+    EnvVarEntry {
         name: "RLX_ROCM_PARAM_DIAG",
         group: "rocm",
         summary: "Diagnose parameter uploads on ROCm",

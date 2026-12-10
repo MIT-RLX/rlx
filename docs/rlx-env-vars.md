@@ -788,6 +788,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_ROCM_NO_PACKED_BSHD_ATTN` | Bisect | Bool | Backend(rocm) | Disable the packed BSHD attention kernel on ROCm |
 | `RLX_ROCM_NO_TF32` | Internal | Bool | Backend(rocm) | Disable XF32/TF32 on ROCm and compute in true f32 |
 | `RLX_ROCM_NO_VENDOR_GEMM` | Internal | Bool | Backend(rocm) | Use rlx's own GEMM instead of rocBLAS |
+| `RLX_ROCM_NO_WEIGHT_PACKS` | Internal | Bool | Backend(rocm) | Disable static concatenated weight packing on ROCm |
 | `RLX_ROCM_NUMA_GUARD` | Internal | String | Backend(rocm) | ROCm on an APU of a multi-node host: opt the process out of NUMA balancing (MPOL_LOCAL) so amdgpu never evicts its queues (gfx11 MES hang, HipError 719); 0 off, 1 force |
 | `RLX_ROCM_PARAM_DIAG` | Internal | Bool | Backend(rocm) | Diagnose parameter uploads on ROCm |
 | `RLX_ROCM_PARITY` | Internal | Bool | Backend(rocm) | Tighten ROCm numerics for cross-backend parity |

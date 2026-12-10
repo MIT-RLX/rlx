@@ -137,6 +137,15 @@ type FnHipMemset = unsafe extern "C" fn(HipDeviceptr, c_int, c_size_t) -> HipErr
 type FnHipHostMalloc = unsafe extern "C" fn(*mut *mut c_void, c_size_t, c_uint) -> HipError;
 type FnHipHostFree = unsafe extern "C" fn(*mut c_void) -> HipError;
 type FnHipMemcpyHtoD = unsafe extern "C" fn(HipDeviceptr, *const c_void, c_size_t) -> HipError;
+type FnHipMemcpy2D = unsafe extern "C" fn(
+    *mut c_void,
+    c_size_t,
+    *const c_void,
+    c_size_t,
+    c_size_t,
+    c_size_t,
+    c_int,
+) -> HipError;
 type FnHipMemcpyDtoH = unsafe extern "C" fn(*mut c_void, HipDeviceptr, c_size_t) -> HipError;
 type FnHipMemcpyDtoD = unsafe extern "C" fn(HipDeviceptr, HipDeviceptr, c_size_t) -> HipError;
 type FnHipModuleLoadData = unsafe extern "C" fn(*mut HipModule, *const c_void) -> HipError;
@@ -243,6 +252,7 @@ pub struct HipRuntime {
     pub hip_host_malloc: Option<FnHipHostMalloc>,
     pub hip_host_free: Option<FnHipHostFree>,
     pub hip_memcpy_htod: FnHipMemcpyHtoD,
+    pub hip_memcpy_2d: Option<FnHipMemcpy2D>,
     pub hip_memcpy_dtoh: FnHipMemcpyDtoH,
     pub hip_memcpy_dtod: FnHipMemcpyDtoD,
     pub hip_module_load_data: FnHipModuleLoadData,
@@ -333,6 +343,7 @@ impl HipRuntime {
                 hip_host_malloc: sym_opt!(hip, b"hipHostMalloc", FnHipHostMalloc),
                 hip_host_free: sym_opt!(hip, b"hipHostFree", FnHipHostFree),
                 hip_memcpy_htod: sym!(hip, b"hipMemcpyHtoD", FnHipMemcpyHtoD),
+                hip_memcpy_2d: sym_opt!(hip, b"hipMemcpy2D", FnHipMemcpy2D),
                 hip_memcpy_dtoh: sym!(hip, b"hipMemcpyDtoH", FnHipMemcpyDtoH),
                 hip_memcpy_dtod: sym!(hip, b"hipMemcpyDtoD", FnHipMemcpyDtoD),
                 hip_module_load_data: sym!(hip, b"hipModuleLoadData", FnHipModuleLoadData),
@@ -447,6 +458,29 @@ impl HipRuntime {
         self.hiprtc_compile_to_hsaco_for(src, name, rocm_target_arch().as_deref())
     }
 
+    /// ROCm toolkit include directories for hipRTC (which has no default header search path).
+    /// Probes `ROCM_PATH` / `ROCM_HOME` / `HIP_PATH`, then `/opt/rocm/include`.
+    pub fn hip_include_dirs() -> Vec<String> {
+        let mut out = Vec::new();
+        for key in ["ROCM_PATH", "ROCM_HOME", "HIP_PATH"] {
+            if let Ok(p) = rlx_ir::env::read(key) {
+                let p = p.trim();
+                if !p.is_empty() {
+                    out.push(format!("{p}/include"));
+                }
+            }
+        }
+        out.push("/opt/rocm/include".to_string());
+        out.retain(|p| std::path::Path::new(p).is_dir());
+        let mut dedup = Vec::with_capacity(out.len());
+        for p in out {
+            if !dedup.contains(&p) {
+                dedup.push(p);
+            }
+        }
+        dedup
+    }
+
     /// [`hiprtc_compile_to_hsaco`](Self::hiprtc_compile_to_hsaco) targeting an
     /// explicit arch instead of the resolved one.
     ///
@@ -459,6 +493,18 @@ impl HipRuntime {
         src: &str,
         name: &str,
         arch: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        self.hiprtc_compile_to_hsaco_opts(src, name, arch, &[])
+    }
+
+    /// Compile kernel source with explicit target arch and extra compiler flags
+    /// (e.g. `-ffp-contract=off`), plus ROCm include directories.
+    pub fn hiprtc_compile_to_hsaco_opts(
+        &self,
+        src: &str,
+        name: &str,
+        arch: Option<&str>,
+        extra_opts: &[&str],
     ) -> Result<Vec<u8>, String> {
         let src_c = CString::new(src).map_err(|e| e.to_string())?;
         let name_c = CString::new(name).map_err(|e| e.to_string())?;
@@ -473,6 +519,16 @@ impl HipRuntime {
             .and_then(|a| CString::new(format!("--offload-arch={a}")).ok())
             .into_iter()
             .collect();
+        for inc in Self::hip_include_dirs() {
+            if let Ok(c) = CString::new(format!("-I{inc}")) {
+                opt_cstrs.push(c);
+            }
+        }
+        for &opt in extra_opts {
+            if let Ok(c) = CString::new(opt) {
+                opt_cstrs.push(c);
+            }
+        }
         // Opt-in native hardware FP atomics. Without this, HIP lowers
         // `atomicAdd(float*)` to a `global_atomic_cmpswap` retry loop (confirmed by
         // disassembling a kernel — the CAS + `s_cbranch_execnz` back-edge), even on
@@ -782,6 +838,62 @@ impl<T> Drop for HipBuffer<T> {
     }
 }
 
+/// Loaded `.hsaco` module shared across multiple entry-point [`HipKernel`]s so
+/// module-scoped `__device__` globals are shared across kernels compiled from
+/// the same translation unit.
+pub struct SharedHipModule {
+    rt: Arc<HipRuntime>,
+    pub module: HipModule,
+}
+
+unsafe impl Send for SharedHipModule {}
+unsafe impl Sync for SharedHipModule {}
+
+impl Drop for SharedHipModule {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            let _device = crate::device::device_lock();
+            unsafe {
+                let _ = (self.rt.hip_module_unload)(self.module);
+            }
+        }
+    }
+}
+
+impl SharedHipModule {
+    pub fn from_hsaco(rt: &Arc<HipRuntime>, hsaco: &[u8]) -> Result<Self, HipError> {
+        let _device = crate::device::device_lock();
+        unsafe {
+            let mut module: HipModule = ptr::null_mut();
+            (rt.hip_module_load_data)(&mut module, hsaco.as_ptr() as *const c_void).ok()?;
+            Ok(Self {
+                rt: rt.clone(),
+                module,
+            })
+        }
+    }
+
+    pub fn kernel(
+        self: &Arc<Self>,
+        entry: &str,
+        expected_params: Option<usize>,
+    ) -> Result<HipKernel, HipError> {
+        let _device = crate::device::device_lock();
+        unsafe {
+            let entry_c = CString::new(entry).expect("entry name has no NULs");
+            let mut function: HipFunction = ptr::null_mut();
+            (self.rt.hip_module_get_fn)(&mut function, self.module, entry_c.as_ptr()).ok()?;
+            Ok(HipKernel {
+                rt: self.rt.clone(),
+                module: self.module,
+                function,
+                expected_params,
+                _shared: Some(self.clone()),
+            })
+        }
+    }
+}
+
 /// Compiled kernel module + entry function pair (= rlx-cuda's `CudaKernel`).
 pub struct HipKernel {
     rt: Arc<HipRuntime>,
@@ -790,6 +902,9 @@ pub struct HipKernel {
     /// Parameters the `__global__` signature declares, parsed from the source
     /// this was compiled from. `None` when it could not be determined.
     pub expected_params: Option<usize>,
+    /// Retained shared module when this kernel shares a `.hsaco` with siblings;
+    /// `Drop` only unloads `module` when `_shared` is `None`.
+    _shared: Option<Arc<SharedHipModule>>,
 }
 
 // HIP module + function handles are opaque pointers. The HIP runtime
@@ -802,7 +917,7 @@ unsafe impl<T> Sync for HipBuffer<T> {}
 
 impl Drop for HipKernel {
     fn drop(&mut self) {
-        if !self.module.is_null() {
+        if self._shared.is_none() && !self.module.is_null() {
             let _device = crate::device::device_lock();
             unsafe {
                 let _ = (self.rt.hip_module_unload)(self.module);
@@ -825,6 +940,7 @@ impl HipKernel {
                 module,
                 function,
                 expected_params: None,
+                _shared: None,
             })
         }
     }
