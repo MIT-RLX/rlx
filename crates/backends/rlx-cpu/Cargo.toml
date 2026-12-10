@@ -79,7 +79,8 @@ portable = []
 # x86-64 AVX2 int8 decode GEMVs (`m == 1`) for Q4_K / Q5_K / Q6_K / Q8_0 /
 # Q4_0 / Q4_1, which otherwise dequantize each block to f32 before the dot.
 # Rounds the activation to int8 like llama.cpp, so it is not bit-identical to
-# the f32 path (`RLX_Q4K_EXACT_GEMV` keeps Q4_K on the f32-activation arm).
+# the f32 path. Q4_K is left on the f32-activation arm unless the opt-in
+# `RLX_Q4K_FUSED_MIN_N` crossover asked for int8 activations.
 # Takes effect where decode reaches the packed kernel: BLAS-less builds, or a
 # thrashing dequant cache.
 int8-gemv = []

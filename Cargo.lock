@@ -5648,6 +5648,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rlx-imreg"
+version = "0.2.20"
+dependencies = [
+ "rlx-cpu",
+ "rlx-lbfgsb",
+ "rlx-libm",
+ "rlx-linalg",
+ "rlx-numpy",
+ "serde_json",
+]
+
+[[package]]
 name = "rlx-ir"
 version = "0.2.20"
 dependencies = [
@@ -5676,6 +5688,14 @@ version = "0.2.20"
 dependencies = [
  "rayon",
  "rlx-cpu",
+]
+
+[[package]]
+name = "rlx-lbfgsb"
+version = "0.2.20"
+dependencies = [
+ "rlx-cpu",
+ "serde_json",
 ]
 
 [[package]]

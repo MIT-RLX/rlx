@@ -6140,7 +6140,7 @@
     EnvVarEntry {
         name: "RLX_Q4K_EXACT_GEMV",
         group: "cpu",
-        summary: "Q4_K decode GEMV dequantizes to f32 per block instead of quantizing the activation to Q8_K (exact, slower)",
+        summary: "Keep the activation in f32 on the RLX_Q4K_FUSED_MIN_N crossover too (every other Q4_K decode GEMV is already exact)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
         aliases: &[],
@@ -6149,7 +6149,7 @@
     EnvVarEntry {
         name: "RLX_Q4K_FUSED_MIN_N",
         group: "cpu",
-        summary: "n above which the fused Q4_K kernel is used instead of dequant",
+        summary: "Opt in: Q4_K decode GEMVs with n at or above this use int8 (Q8_K) activations instead of cached f32 BLAS; unset = never",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
         aliases: &[],

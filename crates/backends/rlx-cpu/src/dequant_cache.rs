@@ -412,7 +412,7 @@ pub fn gguf_weight_f32(
     // Once thrashing, inserting is strictly negative-value: the slab is evicted
     // before it can be reused, and we pay a write-lock plus an eviction scan on
     // every miss. Hand the caller its dequant and skip the bookkeeping. The
-    // GEMV path avoids this entirely (see `prefer_cached_blas`); this keeps GEMM
+    // GEMV path avoids this entirely (see `gguf_route::prefer_cached_blas`); this keeps GEMM
     // prefill, which still wants dequant+BLAS, from paying cache overhead too.
     if cache_thrashing() {
         // First time we notice, drop everything already cached: those slabs will

@@ -5,14 +5,16 @@
 //! weights (Tier C.11).
 //!
 //! Computes `C[m,n] = A[m,k] @ B^T` where `B` is `[n,k]` row-major in
-//! packed GGUF layout. For Q4_K decode GEMVs (`m==1`, `k` multiple of 256)
-//! activations are quantized once to Q8_K and dotted with int8 NEON kernels
-//! (llama.cpp-style); other schemes still fold one 256-element super-block
-//! at a time into stack storage.
+//! packed GGUF layout. Activations stay f32: each super-block is dequantized
+//! into stack storage and dotted against them. The one exception is the
+//! opt-in `RLX_Q4K_FUSED_MIN_N` crossover, where Q4_K decode GEMVs quantize
+//! the activation to Q8_K and use int8 NEON kernels (llama.cpp-style).
 
 use rlx_gguf::QK_K;
 use rlx_gguf::q2_dequant::{Q2_0_BLOCK_BYTES, Q8_0_G128_BYTES, QK2_0};
 use rlx_ir::quant::QuantScheme;
+
+use crate::gguf_route::{Activations, Path, RouteInputs};
 
 pub(crate) fn dequant_block(scheme: QuantScheme, block: &[u8], out: &mut [f32; QK_K]) {
     match scheme {
@@ -158,8 +160,9 @@ pub fn gguf_matmul_bt(
     n: usize,
     scheme: QuantScheme,
 ) {
+    let acts = crate::gguf_route::packed_activations(m, scheme, &RouteInputs::current());
     gguf_matmul_bt_ex(
-        x, w_bytes, out, m, k, n, scheme, /*allow_parallel=*/ true,
+        x, w_bytes, out, m, k, n, scheme, /*allow_parallel=*/ true, acts,
     );
 }
 
@@ -176,11 +179,14 @@ pub fn gguf_matmul_bt_serial(
     n: usize,
     scheme: QuantScheme,
 ) {
+    let acts = crate::gguf_route::packed_activations(m, scheme, &RouteInputs::current());
     gguf_matmul_bt_ex(
-        x, w_bytes, out, m, k, n, scheme, /*allow_parallel=*/ false,
+        x, w_bytes, out, m, k, n, scheme, /*allow_parallel=*/ false, acts,
     );
 }
 
+/// The packed kernel. `acts` comes from [`crate::gguf_route`] — the only
+/// place an int8-activation arm can be granted.
 fn gguf_matmul_bt_ex(
     x: &[f32],
     w_bytes: &[u8],
@@ -190,6 +196,7 @@ fn gguf_matmul_bt_ex(
     n: usize,
     scheme: QuantScheme,
     allow_parallel: bool,
+    acts: Activations,
 ) {
     assert_eq!(x.len(), m * k);
     assert_eq!(out.len(), m * n);
@@ -222,6 +229,11 @@ fn gguf_matmul_bt_ex(
 
     if m == 1 {
         let x_row = x;
+        // Q2_0's int8 GEMV covers any thread count; it was granted by the plan.
+        if acts.is_int8() && scheme == QuantScheme::GgufQ2_0 && k.is_multiple_of(QK2_0) {
+            q2_0_gemv_parallel(x, w_bytes, out, k);
+            return;
+        }
         if allow_parallel && num_blocks >= 32 && crate::pool::num_threads() > 1 {
             gguf_matmul_bt_m1_parallel(
                 x_row,
@@ -233,6 +245,7 @@ fn gguf_matmul_bt_ex(
                 num_blocks,
                 block_bytes,
                 block_elems,
+                acts,
             );
         } else {
             gguf_matmul_bt_m1_sequential(
@@ -244,6 +257,7 @@ fn gguf_matmul_bt_ex(
                 block_bytes,
                 block_elems,
                 k,
+                acts,
             );
         }
         return;
@@ -355,68 +369,6 @@ pub fn gguf_matmul_use_legacy() -> bool {
     )
 }
 
-/// Minimum `k*n` for cached dequant + BLAS (tiny tiles stay on fused path).
-const CACHED_BLAS_MIN_WEIGHT_ELEMS: usize = 32 * 32;
-
-/// Crossover `n` above which the parallel int8 Q4_K decode GEMV beats
-/// cached-f32-BLAS (Accelerate/AMX). Measured on Apple: BLAS ahead at n≈1k,
-/// tie at n≈3k, fused ~3× ahead at n≈128k → `n≥4096` captures the wide matmuls
-/// (LM head, large FFN) for a ~15–25% CPU decode speedup.
-///
-/// **Opt-in** (default disabled): the fused path quantizes the *activation* to
-/// Q8_K (llama.cpp-style), which is not bit-identical to the f32 cached-BLAS
-/// path and flips occasional near-tie greedy tokens — rlx keeps decode on f32
-/// for fidelity (and decode↔prefill parity) by default. Set
-/// `RLX_Q4K_FUSED_MIN_N=4096` (or another crossover) to trade that for speed.
-/// Route Q4_K decode GEMVs through the exact f32-activation kernel instead of
-/// the Q8_K one (`RLX_Q4K_EXACT_GEMV=1`). Costs ALU, keeps decode numerics
-/// independent of whether the f32 dequant cache happened to fit.
-///
-/// Its only caller is the rayon arm of `gguf_matmul_bt_m1_parallel`, itself
-/// `cfg(not(wasm32))` — so gate it the same way as `dot256` above rather than
-/// let it warn as dead code on the wasm build.
-#[cfg(not(target_family = "wasm"))]
-fn q4k_exact_gemv() -> bool {
-    rlx_ir::env::flag("RLX_Q4K_EXACT_GEMV")
-}
-
-fn q4k_fused_decode_min_n() -> usize {
-    rlx_ir::env::var("RLX_Q4K_FUSED_MIN_N")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn prefer_cached_blas(k: usize, n: usize, m: usize) -> bool {
-    if gguf_matmul_use_legacy() {
-        return false;
-    }
-    // GEMV (decode) against a THRASHING dequant cache is the worst case: the
-    // slab is evicted before it is reused, so every token re-dequantizes the
-    // whole model AND churns allocations, while the fused int8 kernel reads the
-    // packed bytes in place. Measured on Muse-Glimmer-30B UD-Q4_K_XL (f32 form
-    // ~111 GB vs a 15 GB budget): 43.1 s/token cached vs 0.76 s fused — 57x.
-    //
-    // Only `m == 1` is diverted. For `m > 1` the cached path amortizes ONE
-    // dequant across all rows and hands the work to BLAS, which still wins even
-    // while thrashing (5-token prefill: 61 s cached vs 111 s fused). A model
-    // whose f32 form fits the budget never evicts, so `cache_thrashing()` stays
-    // false and this is inert.
-    // Extended to m > 1 as well: with the row-parallel generic GEMM below, the
-    // fused path no longer loses to BLAS once "cached" means re-dequantizing the
-    // whole model on every call plus allocator churn. Both do the same total
-    // dequant work; only the fused one skips the cache bookkeeping.
-    // Reproducible runs keep one path whatever the memory budget: thrashing
-    // is the host's, and the fused kernel sums in another order.
-    if rlx_ir::reproducible::reproducible() {
-        return true;
-    }
-    if crate::dequant_cache::cache_thrashing() {
-        return false;
-    }
-    m > 1 || k.saturating_mul(n) >= CACHED_BLAS_MIN_WEIGHT_ELEMS
-}
-
 /// Dequant once (cached by weight bytes) + Accelerate/OpenBLAS `sgemm_bt`.
 ///
 /// `C[m,n] = A[m,k] @ B^T` with GGUF `B` stored `[n,k]` row-major. Mirrors the MLX
@@ -485,32 +437,20 @@ pub fn gguf_matmul_bt_dispatch_at(
     scheme: QuantScheme,
     w_off: usize,
 ) {
-    // Q2_0 decode GEMV: int8 VNNI/NEON dot (llama.cpp-style) beats
-    // dequant→f32→BLAS and stays on the int path even for large `k*n`, so it
-    // bypasses `prefer_cached_blas`. Default-on, runtime-detected.
-    if m == 1 && scheme == QuantScheme::GgufQ2_0 && k.is_multiple_of(QK2_0) {
-        q2_0_gemv_parallel(x, w_bytes, out, k);
-        return;
-    }
-    // Large Q4_K decode GEMV: the parallel int8 (Q8_K-dot) kernel beats
-    // cached-f32-BLAS (single-thread AMX) once `n` is big — measured ~3× at
-    // n≈128k, ~tie at n≈3k, BLAS ahead below. So route wide matmuls (LM head,
-    // large FFN gate/up) to the fused path; narrow ones stay on AMX. Tune the
-    // crossover with `RLX_Q4K_FUSED_MIN_N` (set huge to disable).
-    if m == 1
-        && scheme == QuantScheme::GgufQ4K
-        && k.is_multiple_of(QK_K)
-        && n >= q4k_fused_decode_min_n()
-        && crate::pool::num_threads() > 1
-        && !rlx_ir::reproducible::reproducible()
-    {
-        gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
-        return;
-    }
-    if prefer_cached_blas(k, n, m) {
-        gguf_matmul_bt_cached(x, w_bytes, out, m, k, n, scheme, w_off);
-    } else {
-        gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
+    let plan = crate::gguf_route::plan(m, k, n, scheme, &RouteInputs::current());
+    match plan.path {
+        Path::CachedBlas => gguf_matmul_bt_cached(x, w_bytes, out, m, k, n, scheme, w_off),
+        Path::Packed => gguf_matmul_bt_ex(
+            x,
+            w_bytes,
+            out,
+            m,
+            k,
+            n,
+            scheme,
+            /*allow_parallel=*/ true,
+            plan.activations,
+        ),
     }
 }
 
@@ -788,9 +728,14 @@ fn gguf_matmul_bt_m1_sequential(
     block_bytes: usize,
     block_elems: usize,
     k: usize,
+    acts: Activations,
 ) {
     if scheme == QuantScheme::GgufQ4K && k.is_multiple_of(QK_K) && block_elems == QK_K {
-        q4k_gemv_rowmajor(x_row, w_bytes, out, k);
+        if acts.is_int8() {
+            q4k_gemv_rowmajor(x_row, w_bytes, out, k);
+        } else {
+            q4k_gemv_rowmajor_f32(x_row, w_bytes, out, k);
+        }
         return;
     }
     let mut block_f32 = [0f32; QK_K];
@@ -1069,13 +1014,11 @@ fn gguf_matmul_bt_m1_parallel(
     num_blocks: usize,
     block_bytes: usize,
     block_elems: usize,
+    acts: Activations,
 ) {
-    // Q4_K included, unless the exact f32-activation arm below is asked for.
+    // `int8-gemv` (x86): the plan grants it per scheme.
     #[cfg(all(feature = "int8-gemv", target_arch = "x86_64"))]
-    if out.len() == n
-        && !(scheme == QuantScheme::GgufQ4K && q4k_exact_gemv())
-        && crate::int8_gemv::gemv(scheme, x_row, w_bytes, out, k)
-    {
+    if out.len() == n && acts.is_int8() && crate::int8_gemv::gemv(scheme, x_row, w_bytes, out, k) {
         return;
     }
     if scheme == QuantScheme::GgufQ4K && k.is_multiple_of(QK_K) && block_elems == QK_K {
@@ -1094,10 +1037,14 @@ fn gguf_matmul_bt_m1_parallel(
             // perturbs the activation. This one reads packed bytes in place and
             // keeps the activation in f32, trading ALU for both.
             //
-            // It matters most where the f32 cache does *not* fit: without it,
-            // memory pressure silently downgrades decode numerics, because
-            // `prefer_cached_blas` diverts `m == 1` to the Q8_K kernel as soon
-            // as `cache_thrashing()` trips.
+            // It matters most where the f32 cache does *not* fit:
+            // `gguf_route::plan` sends `m == 1` here as soon as
+            // `cache_thrashing()` trips. This arm used to be opt-in, so memory
+            // pressure silently switched decode to Q8_K activations — on
+            // Qwen4-35B-A3B (CPU, 64 GB) the logits drifted from 1e-6 to 3e-2
+            // of the transformers reference within a few dozen tokens, starting
+            // at a step that depended on how many layers were loaded. It is
+            // the default now; Q8_K activations need the explicit crossover.
             //
             // Measured on LFM2 (arms alternated in one process, min-of-4),
             // against the two exact options that already existed:
@@ -1120,7 +1067,7 @@ fn gguf_matmul_bt_m1_parallel(
             // reproduces without this kernel, where lowering
             // `RLX_Q4K_FUSED_MIN_N` from 2048 to 1 *raised* 2.6B RSS from
             // 5.17 GB to 14.46 GB when it should have lowered it.
-            if q4k_exact_gemv() {
+            if !acts.is_int8() {
                 let bb = rlx_gguf::Q4K_BLOCK_BYTES;
                 out.par_iter_mut().enumerate().for_each(|(j, slot)| {
                     let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
@@ -1145,7 +1092,11 @@ fn gguf_matmul_bt_m1_parallel(
         }
         #[cfg(target_family = "wasm")]
         {
-            q4k_gemv_rowmajor(x_row, w_bytes, out, k);
+            if acts.is_int8() {
+                q4k_gemv_rowmajor(x_row, w_bytes, out, k);
+            } else {
+                q4k_gemv_rowmajor_f32(x_row, w_bytes, out, k);
+            }
             return;
         }
     }
@@ -1229,6 +1180,24 @@ fn q4k_gemv_rowmajor(x: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize) {
     for j in 0..n {
         let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
         out[j] = q4k_dot_row_q8(row, &x_q8, blocks_per_row);
+    }
+}
+
+/// [`q4k_gemv_rowmajor`] with the activation kept in f32: each super-block is
+/// dequantized on the fly and dotted against the unquantized `x`.
+fn q4k_gemv_rowmajor_f32(x: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize) {
+    let blocks_per_row = k / QK_K;
+    let bb = rlx_gguf::Q4K_BLOCK_BYTES;
+    let row_bytes = blocks_per_row * bb;
+    debug_assert!(x.len() >= k);
+    debug_assert!(w_bytes.len() >= out.len() * row_bytes);
+    for (j, slot) in out.iter_mut().enumerate() {
+        let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
+        *slot = (0..blocks_per_row)
+            .map(|b| {
+                rlx_gguf::q4_k_dot_f32(&row[b * bb..(b + 1) * bb], &x[b * QK_K..(b + 1) * QK_K])
+            })
+            .sum();
     }
 }
 
@@ -1713,16 +1682,36 @@ mod tests {
             })
             .collect();
 
-        let run = |exact: bool| {
-            rlx_ir::env::set("RLX_Q4K_EXACT_GEMV", if exact { "1" } else { "0" });
+        // The packed kernel's own default (what BLAS-less builds and a
+        // thrashing cache reach) against the opt-in Q8_K arm.
+        let run = |int8: bool| {
             clear_dequant_cache();
             let mut out = vec![0f32; n];
-            gguf_matmul_bt(&x, &packed, &mut out, 1, k, n, QuantScheme::GgufQ4K);
+            gguf_matmul_bt_ex(
+                &x,
+                &packed,
+                &mut out,
+                1,
+                k,
+                n,
+                QuantScheme::GgufQ4K,
+                true,
+                if int8 {
+                    crate::gguf_route::int8_for_tests()
+                } else {
+                    Activations::F32
+                },
+            );
             out
         };
-        let q8 = run(false);
-        let exact = run(true);
-        rlx_ir::env::unset("RLX_Q4K_EXACT_GEMV");
+        let q8 = run(true);
+        let exact = run(false);
+        let mut default = vec![0f32; n];
+        gguf_matmul_bt(&x, &packed, &mut default, 1, k, n, QuantScheme::GgufQ4K);
+        assert_eq!(
+            default, exact,
+            "the packed Q4_K GEMV must default to f32 activations"
+        );
 
         // Reference: dequantize the packed weights to f32 and dot them in f64.
         // Deliberately NOT `gguf_matmul_bt_cached` — that is only a dequant+BLAS
@@ -1779,11 +1768,10 @@ mod tests {
         gguf_matmul_bt(&x, &packed, &mut legacy, m, k, n, QuantScheme::GgufQ4K);
         gguf_matmul_bt_cached(&x, &packed, &mut cached, m, k, n, QuantScheme::GgufQ4K, 0);
         for i in 0..legacy.len() {
-            // Q4_K fused decode quantizes activations to Q8_K (llama.cpp-style);
-            // allow small relative error vs full-f32 cached BLAS.
+            // Both keep the activation in f32; only the summation order differs.
             let scale = cached[i].abs().max(1.0);
             assert!(
-                (legacy[i] - cached[i]).abs() < 1e-2 * scale,
+                (legacy[i] - cached[i]).abs() < 1e-4 * scale,
                 "i={i}: legacy={} cached={}",
                 legacy[i],
                 cached[i]
@@ -1803,7 +1791,18 @@ mod tests {
         let x: Vec<f32> = (0..k).map(|i| 0.001 * i as f32 - 0.5).collect();
         let mut fast = vec![0f32; n];
         let mut slow = vec![0f32; n];
-        gguf_matmul_bt_serial(&x, &packed, &mut fast, 1, k, n, QuantScheme::GgufQ4K);
+        // The serial int8 kernel, as the opt-in Q8_K crossover would run it.
+        gguf_matmul_bt_ex(
+            &x,
+            &packed,
+            &mut fast,
+            1,
+            k,
+            n,
+            QuantScheme::GgufQ4K,
+            false,
+            crate::gguf_route::int8_for_tests(),
+        );
         // Reference: same Q8_K activations + scalar Q4×Q8 block dots.
         let bpr = k / QK_K;
         let mut x_q8 = vec![0u8; bpr * rlx_gguf::Q8K_BLOCK_BYTES];
@@ -1886,7 +1885,7 @@ mod tests {
 
     /// The decisive decode question: does the int8 Q4_K GEMV (the SDOT-
     /// optimizable path) actually BEAT cached-f32-BLAS (Accelerate = AMX), which
-    /// is what `prefer_cached_blas` routes real LLM Q4_K matmuls to? If int8
+    /// is what `gguf_route::plan` routes real LLM Q4_K matmuls to? If int8
     /// already wins, an SDOT speedup is a real decode lever; if Accelerate wins,
     /// the framework's routing is already optimal and SDOT is moot.
     ///   cargo test -p rlx-cpu q4k_int8_vs_cached_blas -- --ignored --nocapture
@@ -2155,6 +2154,7 @@ mod tests {
             block_bytes,
             block_elems,
             k,
+            Activations::F32,
         );
         if num_blocks >= 32 && crate::pool::num_threads() > 1 {
             gguf_matmul_bt_m1_parallel(
@@ -2167,6 +2167,7 @@ mod tests {
                 num_blocks,
                 block_bytes,
                 block_elems,
+                Activations::F32,
             );
         } else {
             par.copy_from_slice(&seq);

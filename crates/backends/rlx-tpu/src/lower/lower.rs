@@ -3542,9 +3542,13 @@ impl<'a> LowerCtx<'a> {
         let k = w_dims[0];
         let n = w_dims[1];
         let block = match scheme {
-            QuantScheme::Int8Block { block_size }
-            | QuantScheme::Int8BlockAsym { block_size }
-            | QuantScheme::Int4Block { block_size } => block_size as i64,
+            QuantScheme::Int8Block { block_size } | QuantScheme::Int8BlockAsym { block_size } => {
+                block_size as i64
+            }
+            // Packed signed nibbles: `convert` below reads one code per element.
+            QuantScheme::Int4Block { .. } => panic!(
+                "rlx-tpu: Int4Block (packed signed nibbles) has no HLO lowering — dequantize on CPU first."
+            ),
             // Fp8 schemes are per-tensor; treat as one-block-of-K.
             QuantScheme::Fp8E4m3 | QuantScheme::Fp8E5m2 => k,
             QuantScheme::GgufQ4_0

@@ -133,6 +133,14 @@ pub fn first_host_eval_op(graph: &Graph) -> Option<&'static str> {
                     "DequantMatMul[GGUF|NVFP4] (host dequant + cache)"
                 });
             }
+            Op::DequantMatMul {
+                scheme:
+                    rlx_ir::QuantScheme::Int8Block { .. }
+                    | rlx_ir::QuantScheme::Int8BlockAsym { .. }
+                    | rlx_ir::QuantScheme::Int4Block { .. },
+            } => {
+                return Some("DequantMatMul[Int8|Int4 block] (host kernel)");
+            }
             Op::DequantGroupedMatMul { scheme } if scheme.is_gguf() => {
                 return Some("DequantGroupedMatMul[GGUF] (host dequant)");
             }

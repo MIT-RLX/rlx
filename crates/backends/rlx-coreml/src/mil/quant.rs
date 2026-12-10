@@ -367,9 +367,11 @@ impl<'a> LowerCtx<'a> {
                     for j in 0..n {
                         let idx = p * n + j;
                         let byte = w_bytes[idx / 2];
-                        let nibble = if idx % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                        let nibble = if idx % 2 == 0 { byte << 4 } else { byte & 0xf0 };
+                        // Signed two's complement in [-8, 7] (`Int4Block` contract).
+                        let q = (nibble as i8) >> 4;
                         let s = scales[block * n + j];
-                        wf[j * k + p] = (nibble as f32) * s;
+                        wf[j * k + p] = (q as f32) * s;
                     }
                 }
                 wf

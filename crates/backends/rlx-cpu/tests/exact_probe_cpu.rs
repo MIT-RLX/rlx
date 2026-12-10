@@ -6,10 +6,7 @@
 
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{compile_thunks, execute_thunks};
-use rlx_ir::exact_probe::{
-    ExactProbeFailure, replay_failure, run_int4block_probe, run_standard_probe_suite,
-    shrink_failing_shape,
-};
+use rlx_ir::exact_probe::{run_int4block_probe, run_standard_probe_suite};
 use rlx_ir::{DType, Graph, Op};
 
 fn run_cpu(
@@ -51,17 +48,18 @@ fn run_cpu(
 
 #[test]
 fn cpu_exact_probes_suite() {
-    let rep = run_standard_probe_suite("rlx-cpu", None, false, run_cpu);
+    let rep = run_standard_probe_suite("rlx-cpu", None, true, run_cpu);
     assert_eq!(rep.exit_code, 0, "{rep:?}");
     eprintln!("{rep:?}");
 }
 
+/// `Int4Block` nibbles are signed `[-8, 7]` (issue #25). Covers the m = 1
+/// fused path and the m > 1 dequant + sgemm path at 0 ULP.
 #[test]
-fn cpu_int4block_signed_nibble_diagnostic() {
-    let run = |s: &[usize]| run_int4block_probe(s, 7, run_cpu).0;
-    let mut f = *run(&[2, 64, 8]).expect_err("cpu Int4Block unsigned bug must fail");
-    f.shrunk_shape = shrink_failing_shape(&[2, 64, 8], &[1, 1, 1], |s| run(s).is_err());
-    let p = ExactProbeFailure::from_json(&f.to_json()).unwrap();
-    assert_eq!(replay_failure(&p, |b| run(&b.shrunk_shape)).exit_code, 1);
-    eprintln!("CPU_INT4BLOCK_SHRUNK_BUNDLE={}", f.to_json());
+fn cpu_int4block_signed_nibbles_exact() {
+    for s in [[1, 32, 4], [1, 128, 128], [2, 64, 8], [5, 96, 7]] {
+        for sd in [7u64, 17] {
+            run_int4block_probe(&s, sd, run_cpu).0.unwrap();
+        }
+    }
 }

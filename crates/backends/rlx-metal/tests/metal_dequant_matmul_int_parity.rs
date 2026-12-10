@@ -6,7 +6,8 @@
 //! Block-quantized int8 / int4 `Op::DequantMatMul` on Metal vs CPU. These ran
 //! as a host fallback over unified memory; they now have native MSL kernels
 //! (`dequant_matmul_int8` / `_int4`) — the GPU path for running calibrated
-//! AWQ/GPTQ weights. Outputs must match the CPU reference.
+//! AWQ/GPTQ weights. Outputs must match the CPU backend and an f64 reference
+//! built from the signed codes (`Int4Block` nibbles are `[-8, 7]`, issue #25).
 
 #![cfg(target_os = "macos")]
 
@@ -34,23 +35,24 @@ fn run_case(scheme: QuantScheme, m: usize, k: usize, n: usize, block: usize) {
         .collect();
     let zp: Vec<f32> = vec![0.0; n_blocks * n]; // symmetric
 
-    // Quantized weight bytes per scheme.
-    let (w_bytes, is_int4) = match scheme {
+    // Signed codes per `[k, n]` element, and their packed bytes.
+    let (codes, w_bytes, is_int4) = match scheme {
         QuantScheme::Int4Block { .. } => {
-            // u4 nibbles in [0,15], packed 2 per byte (low first).
-            let nibs: Vec<u8> = (0..k * n).map(|i| ((i * 5 + 3) % 16) as u8).collect();
+            // Signed nibbles in [-8, 7], packed 2 per byte (low first).
+            let codes: Vec<i8> = (0..k * n).map(|i| ((i * 5 + 3) % 16) as i8 - 8).collect();
             let mut packed = vec![0u8; (k * n).div_ceil(2)];
-            for (idx, &nv) in nibs.iter().enumerate() {
-                packed[idx >> 1] |= nv << ((idx & 1) * 4);
+            for (idx, &q) in codes.iter().enumerate() {
+                packed[idx >> 1] |= ((q as u8) & 0x0f) << ((idx & 1) * 4);
             }
-            (packed, true)
+            (codes, packed, true)
         }
         _ => {
             // i8 in [-100,100] reinterpreted as bytes.
-            let w: Vec<i8> = (0..k * n)
+            let codes: Vec<i8> = (0..k * n)
                 .map(|i| (((i * 37 + 11) % 201) as i32 - 100) as i8)
                 .collect();
-            (w.iter().map(|&v| v as u8).collect(), false)
+            let bytes = codes.iter().map(|&v| v as u8).collect();
+            (codes, bytes, false)
         }
     };
 
@@ -85,6 +87,26 @@ fn run_case(scheme: QuantScheme, m: usize, k: usize, n: usize, block: usize) {
         .fold(0.0f32, f32::max);
     eprintln!("dequant_matmul {scheme:?}: max_abs={max_abs:.6}");
     assert!(max_abs < 1e-3, "{scheme:?} Metal vs CPU max_abs={max_abs}");
+
+    for i in 0..m {
+        for j in 0..n {
+            let want: f64 = (0..k)
+                .map(|p| {
+                    x[i * k + p] as f64
+                        * codes[p * n + j] as f64
+                        * scales[(p / block) * n + j] as f64
+                })
+                .sum();
+            for (name, got) in [("metal", &metal), ("cpu", &cpu)] {
+                let d = (got[i * n + j] as f64 - want).abs();
+                assert!(
+                    d < 1e-4,
+                    "{scheme:?} {name} [{i}, {j}]: {} vs {want}",
+                    got[i * n + j]
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -95,6 +117,12 @@ fn metal_dequant_matmul_int8_matches_cpu() {
 #[test]
 fn metal_dequant_matmul_int4_matches_cpu() {
     run_case(QuantScheme::Int4Block { block_size: 32 }, 2, 64, 8, 32);
+}
+
+#[test]
+fn metal_dequant_matmul_int4_gemv() {
+    // m = 1 hits the CPU fused nibble path; odd k·n leaves a dangling nibble.
+    run_case(QuantScheme::Int4Block { block_size: 16 }, 1, 33, 7, 16);
 }
 
 #[test]

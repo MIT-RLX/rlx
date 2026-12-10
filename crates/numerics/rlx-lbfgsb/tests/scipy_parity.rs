@@ -30,19 +30,35 @@ fn hexf(s: &str) -> f64 {
 #[test]
 fn matches_scipy() {
     // the vendor BLAS is part of the parity (see rlx_cpu::scipy_blas)
-    assert!(rlx_cpu::scipy_blas::uses_accelerate() || !cfg!(target_vendor = "apple"), "Accelerate is off: rlx-lbfgsb is only at parity through it");
-    let path = format!("{}/.cache/rlx-parity/lbfgsb.json", std::env::var("HOME").unwrap());
+    assert!(
+        rlx_cpu::scipy_blas::uses_accelerate() || !cfg!(target_vendor = "apple"),
+        "Accelerate is off: rlx-lbfgsb is only at parity through it"
+    );
+    let path = format!(
+        "{}/.cache/rlx-parity/lbfgsb.json",
+        std::env::var("HOME").unwrap()
+    );
     let Ok(text) = std::fs::read_to_string(&path) else {
         eprintln!("SKIP: {path} missing");
         return;
     };
     let cases: Vec<Value> = serde_json::from_str(&text).unwrap();
-    let arr = |v: &Value| v.as_array().unwrap().iter().map(|x| hexf(x.as_str().unwrap())).collect::<Vec<f64>>();
+    let arr = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| hexf(x.as_str().unwrap()))
+            .collect::<Vec<f64>>()
+    };
     let mut bad = Vec::new();
     for (k, c) in cases.iter().enumerate() {
         let (a, cc, x0) = (arr(&c["a"]), arr(&c["c"]), arr(&c["x0"]));
         let n = x0.len();
-        let bounds: Option<Vec<(f64, f64)>> = c["bounds"].as_array().map(|b| b.iter().map(|p| (hexf(p[0].as_str().unwrap()), hexf(p[1].as_str().unwrap()))).collect());
+        let bounds: Option<Vec<(f64, f64)>> = c["bounds"].as_array().map(|b| {
+            b.iter()
+                .map(|p| (hexf(p[0].as_str().unwrap()), hexf(p[1].as_str().unwrap())))
+                .collect()
+        });
         let fg = |x: &[f64]| {
             let mut f = 0.0f64;
             let mut g = vec![0.0f64; n];
@@ -59,15 +75,33 @@ fn matches_scipy() {
             }
             (f, g)
         };
-        let opts = rlx_lbfgsb::Options { maxiter: c["maxiter"].as_u64().unwrap() as usize, maxcor: c["maxcor"].as_u64().unwrap() as usize, ..Default::default() };
+        let opts = rlx_lbfgsb::Options {
+            maxiter: c["maxiter"].as_u64().unwrap() as usize,
+            maxcor: c["maxcor"].as_u64().unwrap() as usize,
+            ..Default::default()
+        };
         let r = rlx_lbfgsb::minimize(fg, &x0, bounds.as_deref(), &opts);
         let want = arr(&c["x"]);
-        let same = r.x.iter().zip(&want).all(|(p, q)| p.to_bits() == q.to_bits());
-        let counts = r.nit as u64 == c["nit"].as_u64().unwrap() && r.nfev as u64 == c["nfev"].as_u64().unwrap() && r.status as i64 == c["status"].as_i64().unwrap();
+        let same =
+            r.x.iter()
+                .zip(&want)
+                .all(|(p, q)| p.to_bits() == q.to_bits());
+        let counts = r.nit as u64 == c["nit"].as_u64().unwrap()
+            && r.nfev as u64 == c["nfev"].as_u64().unwrap()
+            && r.status as i64 == c["status"].as_i64().unwrap();
         if !(same && counts) {
-            bad.push(format!("case {k}: x {same}, nit {} vs {}, nfev {} vs {}, status {} vs {}", r.nit, c["nit"], r.nfev, c["nfev"], r.status, c["status"]));
+            bad.push(format!(
+                "case {k}: x {same}, nit {} vs {}, nfev {} vs {}, status {} vs {}",
+                r.nit, c["nit"], r.nfev, c["nfev"], r.status, c["status"]
+            ));
         }
     }
-    assert!(bad.is_empty(), "{} of {} cases differ:\n{}", bad.len(), cases.len(), bad.iter().take(12).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{} of {} cases differ:\n{}",
+        bad.len(),
+        cases.len(),
+        bad.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
     eprintln!("{} L-BFGS-B cases identical", cases.len());
 }

@@ -9010,7 +9010,8 @@ kernel void dequant_matmul_int8(
     out[i * n + j] = acc;
 }
 
-// Block-quantized int4 (two nibbles per byte) weight matmul. Low nibble first.
+// Block-quantized int4 (two nibbles per byte) weight matmul. Low nibble first;
+// nibbles are signed two's complement in [-8, 7] (`QuantScheme::Int4Block`).
 kernel void dequant_matmul_int4(
     device const float* x      [[buffer(0)]],
     device const uchar* wq     [[buffer(1)]],
@@ -9040,7 +9041,8 @@ kernel void dequant_matmul_int4(
             uint idx = p * n + j;
             uchar byte = wq[idx >> 1];
             uint nib = ((idx & 1u) == 0u) ? (uint(byte) & 0x0Fu) : (uint(byte) >> 4);
-            bacc += x[i * k + p] * (float(nib) - z);
+            int q = int(nib) - int((nib & 8u) << 1);
+            bacc += x[i * k + p] * (float(q) - z);
         }
         acc += bacc * s;
     }

@@ -202,8 +202,21 @@ pub(crate) fn exec_synth_mat_mul(t: &Thunk, base: *mut u8) {
     }
 }
 
+/// `QuantScheme::Int4Block` code at flat element `elem` of the `[k, n]`
+/// nibble stream (low nibble first): signed two's complement, `[-8, 7]`.
+#[inline(always)]
+pub fn int4_block_code(w_bytes: &[u8], elem: usize) -> i8 {
+    let byte = w_bytes[elem / 2];
+    let nibble = if elem & 1 == 0 {
+        byte << 4
+    } else {
+        byte & 0xF0
+    };
+    (nibble as i8) >> 4
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn dequant_matmul_int4(
+pub fn dequant_matmul_int4(
     x: &[f32],
     w_bytes: &[u8],
     scales: &[f32],
@@ -224,13 +237,9 @@ pub(crate) fn dequant_matmul_int4(
             let b = p / block_size;
             for j in 0..n {
                 let elem = p * n + j;
-                let nibble = if elem & 1 == 0 {
-                    w_bytes[elem / 2] & 0x0F
-                } else {
-                    w_bytes[elem / 2] >> 4
-                };
+                let q = int4_block_code(w_bytes, elem);
                 let z = if asym { zps[b * n + j] } else { 0.0 };
-                w_f[elem] = (nibble as f32 - z) * scales[b * n + j];
+                w_f[elem] = (q as f32 - z) * scales[b * n + j];
             }
         }
         crate::blas::sgemm(x, &w_f, out, m, k, n);
@@ -249,14 +258,8 @@ pub(crate) fn dequant_matmul_int4(
                 let hi = (lo + block_size).min(k);
                 let mut bacc = 0f32;
                 for p in lo..hi {
-                    let elem = p * n + j;
-                    let byte_idx = elem / 2;
-                    let nibble = if elem & 1 == 0 {
-                        w_bytes[byte_idx] & 0x0F
-                    } else {
-                        w_bytes[byte_idx] >> 4
-                    };
-                    bacc += x_row[p] * (nibble as f32 - z);
+                    let q = int4_block_code(w_bytes, p * n + j);
+                    bacc += x_row[p] * (q as f32 - z);
                 }
                 acc += bacc * s;
             }
@@ -3299,6 +3302,71 @@ pub(crate) fn quant_layout(shape: &rlx_ir::Shape, axis: Option<usize>) -> (usize
                 .product::<usize>()
                 .max(1);
             (d, chan_dim, inner)
+        }
+    }
+}
+
+#[cfg(test)]
+mod int4_block_tests {
+    use super::{dequant_matmul_int4, int4_block_code};
+
+    // Every byte value: low nibble at even elements, high at odd, both
+    // sign-extended from bit 3 (`Int4Block` contract, issue #25).
+    #[test]
+    fn int4_block_code_sign_extends_both_nibbles() {
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        for (i, &b) in bytes.iter().enumerate() {
+            let lo = (b & 0x0f) as i8;
+            let hi = (b >> 4) as i8;
+            let want = |v: i8| if v >= 8 { v - 16 } else { v };
+            assert_eq!(int4_block_code(&bytes, 2 * i), want(lo), "byte {b:#04x} lo");
+            assert_eq!(
+                int4_block_code(&bytes, 2 * i + 1),
+                want(hi),
+                "byte {b:#04x} hi"
+            );
+        }
+    }
+
+    // The m = 1 fused path and the m > 1 dequant + sgemm path must decode the
+    // same signed weights. Inputs are small integers × power-of-two scales, so
+    // both sums are exact and compared bitwise.
+    #[test]
+    fn dequant_matmul_int4_paths_agree_on_signed_codes() {
+        let (k, n, bs) = (64, 6, 16);
+        let codes: Vec<i8> = (0..k * n)
+            .map(|e| ((e * 7 + e / 16) % 16) as i8 - 8)
+            .collect();
+        let mut w = vec![0u8; k * n / 2];
+        for (e, &q) in codes.iter().enumerate() {
+            w[e / 2] |= ((q as u8) & 0x0f) << ((e & 1) * 4);
+        }
+        let scales: Vec<f32> = (0..(k / bs) * n).map(|t| [0.5, 1.0, 2.0][t % 3]).collect();
+        let m = 3;
+        let x: Vec<f32> = (0..m * k).map(|i| ((i * 5) % 7) as f32 - 3.0).collect();
+        let mut multi = vec![0f32; m * n];
+        dequant_matmul_int4(&x, &w, &scales, &[], &mut multi, m, k, n, bs, false);
+        for i in 0..m {
+            let mut row = vec![0f32; n];
+            dequant_matmul_int4(
+                &x[i * k..(i + 1) * k],
+                &w,
+                &scales,
+                &[],
+                &mut row,
+                1,
+                k,
+                n,
+                bs,
+                false,
+            );
+            for j in 0..n {
+                let want: f32 = (0..k)
+                    .map(|p| x[i * k + p] * codes[p * n + j] as f32 * scales[(p / bs) * n + j])
+                    .sum();
+                assert_eq!(row[j], want, "m=1 [{i}, {j}]");
+                assert_eq!(multi[i * n + j], want, "m={m} [{i}, {j}]");
+            }
         }
     }
 }

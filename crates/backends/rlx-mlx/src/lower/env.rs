@@ -2492,7 +2492,11 @@ pub fn lower_with_env_writeback(
                     scheme,
                     rlx_ir::QuantScheme::Int8Block { .. }
                         | rlx_ir::QuantScheme::Int8BlockAsym { .. }
+                        | rlx_ir::QuantScheme::Int4Block { .. }
                 ) {
+                    // Host kernels shared with rlx-cpu: `Int4Block` is signed
+                    // [-8, 7] nibbles in a [K, N] stream, which MLX's unsigned
+                    // affine `quantized_matmul` ([N, K] packing) can't take as-is.
                     let x = lookup(&env, node.inputs[0])?;
                     let wq = lookup(&env, node.inputs[1])?;
                     let sc = lookup(&env, node.inputs[2])?;
@@ -2504,30 +2508,46 @@ pub fn lower_with_env_writeback(
                     let k = x_total / m.max(1);
                     let block_size = match scheme {
                         rlx_ir::QuantScheme::Int8Block { block_size }
-                        | rlx_ir::QuantScheme::Int8BlockAsym { block_size } => *block_size,
+                        | rlx_ir::QuantScheme::Int8BlockAsym { block_size }
+                        | rlx_ir::QuantScheme::Int4Block { block_size } => *block_size,
                         _ => unreachable!(),
                     };
                     let asym = matches!(scheme, rlx_ir::QuantScheme::Int8BlockAsym { .. });
                     let xs = x.to_f32()?;
                     let w_raw = wq.to_bytes()?;
-                    let w_bytes = unsafe {
-                        std::slice::from_raw_parts(w_raw.as_ptr() as *const i8, w_raw.len())
-                    };
                     let scales = sc.to_f32()?;
                     let zps = if asym { zp.to_f32()? } else { Vec::new() };
                     let mut out_host = vec![0f32; m * n];
-                    rlx_cpu::thunk::dequant_matmul_int8(
-                        &xs,
-                        w_bytes,
-                        &scales,
-                        &zps,
-                        &mut out_host,
-                        m,
-                        k,
-                        n,
-                        block_size as usize,
-                        asym,
-                    );
+                    if matches!(scheme, rlx_ir::QuantScheme::Int4Block { .. }) {
+                        rlx_cpu::thunk::dequant_matmul_int4(
+                            &xs,
+                            &w_raw,
+                            &scales,
+                            &zps,
+                            &mut out_host,
+                            m,
+                            k,
+                            n,
+                            block_size as usize,
+                            asym,
+                        );
+                    } else {
+                        let w_bytes = unsafe {
+                            std::slice::from_raw_parts(w_raw.as_ptr() as *const i8, w_raw.len())
+                        };
+                        rlx_cpu::thunk::dequant_matmul_int8(
+                            &xs,
+                            w_bytes,
+                            &scales,
+                            &zps,
+                            &mut out_host,
+                            m,
+                            k,
+                            n,
+                            block_size as usize,
+                            asym,
+                        );
+                    }
                     let out_shape: Vec<usize> = node
                         .shape
                         .dims()

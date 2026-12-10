@@ -34,8 +34,11 @@ pub enum QuantScheme {
     Int8Block { block_size: u32 },
     /// Asymmetric int8 with scale + zero-point per `block_size` elements.
     Int8BlockAsym { block_size: u32 },
-    /// Int4 packed two-per-byte, scale per `block_size` elements
-    /// (Q4_K-ish; matches GGUF block layout).
+    /// Symmetric int4 with one scale per `block_size` elements along K.
+    /// Weight is the `[K, N]` row-major code stream packed two per byte
+    /// (element `e` in byte `e / 2`, low nibble first). Each nibble is a
+    /// signed two's-complement code in `[-8, 7]`; `w = q · scale[e_k /
+    /// block_size, n]`. The zero-point input is unused, as for `Int8Block`.
     Int4Block { block_size: u32 },
     /// FP8 e4m3 (no scale; same domain as half).
     Fp8E4m3,

@@ -148,7 +148,31 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   - **Speed:** on an M4 Pro, one thread, 10×256×768 takes 6.0 µs against 14 µs for
     `SDOT` alone. 480×64×192 takes 21 µs against 53 µs.
 
+### Changed
+
+- **`rlx-cpu`: one routing decision for packed GGUF matmuls (`gguf_route.rs`).**
+  `gguf_route::plan` picks cached BLAS vs the packed kernel and whether the
+  activation may be rounded to int8, as a pure function of the shape, scheme and
+  a `RouteInputs` snapshot (cache thrashing, reproducible, legacy, threads,
+  opt-ins). Int8 kernels need an `Int8Grant` only that module can create, and its
+  tests enumerate every combination of run-time inputs: with nothing opted in,
+  only the Q2_0 decode GEMV rounds its activation. Opt-ins are unchanged —
+  `RLX_Q4K_FUSED_MIN_N`, the `int8-gemv` feature — and `RLX_Q4K_EXACT_GEMV=1`
+  now only matters on the `RLX_Q4K_FUSED_MIN_N` crossover. A Q4_K decode GEMV that
+  reaches the packed kernel without opting in (a thrashing dequant cache, a
+  BLAS-less build, a MoE expert) uses the f32-activation kernel, which is slower
+  than the Q8_K one it used to get. No public API change.
+
 ### Fixed
+
+- **`rlx-cpu`: Q4_K decode drifted once the dequant cache started thrashing.**
+  The packed Q4_K GEMV that a thrashing cache (or a BLAS-less build, or the MoE
+  expert path) falls back to quantized the activation to Q8_K by default, so CPU
+  decode numerics depended on how much of the f32 cache fit. On Qwen4-35B-A3B
+  (Ora 2.6bpw GGUF, 64 GB Mac) the logits drifted from 1e-6 to 3e-2 relative to
+  the transformers reference within 36 tokens, from a step that depended on how
+  many layers were loaded; now 1.7e-5 at every position, matching Metal. See
+  *Changed* for the routing that keeps it that way.
 
 - **`rlx-rocm`: grouped-GGUF graph capture guard and `u32` reach audit (`backend/step.rs`).**
   Marks `Step::DequantGroupedMatmulGguf` and `Step::DequantGroupedMatmulMlxHost`

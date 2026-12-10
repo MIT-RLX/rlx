@@ -56,6 +56,7 @@ pub use rlx_linux_ref::lapack as numpy_lapack;
 pub use rlx_linux_ref::openblas as numpy_openblas;
 pub mod gdn;
 pub mod gguf_matmul;
+pub(crate) mod gguf_route;
 pub mod gguf_scheme;
 pub mod iir; // IIR biquad zero-phase Butterworth filtering (filter-bank front-end)
 pub mod spd; // SPD-manifold Riemannian kernels (logm/expm/sqrtm, AIRM distance, Karcher mean, batched eigh)

@@ -23,6 +23,7 @@
 // The allow sits here, not in engine.rs, so it survives that file being rewritten.
 #[allow(clippy::excessive_precision)]
 pub mod engine;
+pub mod ducc;
 mod x87;
 
 pub use engine::{Contraction, Options, Twiddles};
@@ -44,7 +45,7 @@ pub enum Norm {
 
 /// `norm_fct(inorm, N)` of `pypocketfft.cxx`, in `ldbl_t`: `double` on Apple arm64,
 /// x87 extended on the Linux x86-64 reference (see [`x87`]).
-fn fct(norm: Norm, inverse: bool, n: usize) -> f64 {
+pub(crate) fn fct(norm: Norm, inverse: bool, n: usize) -> f64 {
     let inorm = match (norm, inverse) {
         (Norm::Backward, false) | (Norm::Forward, true) => 0,
         (Norm::Ortho, _) => 1,
@@ -79,7 +80,7 @@ pub fn norm_fct_as(inorm: u8, n: usize, x87: bool) -> f64 {
 }
 
 /// `x` zero-padded or truncated to `n` (SciPy's `_fix_shape`).
-fn fix<T: Copy + Default>(x: &[T], n: usize) -> Vec<T> {
+pub(crate) fn fix<T: Copy + Default>(x: &[T], n: usize) -> Vec<T> {
     let mut v: Vec<T> = x.iter().take(n).copied().collect();
     v.resize(n, T::default());
     v

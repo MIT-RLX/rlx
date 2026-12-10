@@ -234,8 +234,16 @@ impl RandomState {
     fn btrs(&mut self, count: f32, prob: f32) -> f32 {
         fn tail(k: f64) -> f64 {
             const T: [f64; 10] = [
-                0.0810614667953272, 0.0413406959554092, 0.0276779256849983, 0.02079067210376509, 0.0166446911898211,
-                0.0138761288230707, 0.0118967099458917, 0.0104112652619720, 0.00925546218271273, 0.00833056343336287,
+                0.0810614667953272,
+                0.0413406959554092,
+                0.0276779256849983,
+                0.02079067210376509,
+                0.0166446911898211,
+                0.0138761288230707,
+                0.0118967099458917,
+                0.0104112652619720,
+                0.00925546218271273,
+                0.00833056343336287,
             ];
             if k <= 9.0 {
                 return T[k as usize];
@@ -593,7 +601,11 @@ mod tensor_init_tests {
         let (mut total, mut rem, mut res) = (512f32, 1f32, Vec::new());
         for (i, s) in sizes.iter().enumerate() {
             let p = s / sum;
-            let x = if i < 3 { g.binomial_f32(total, p / rem) } else { total };
+            let x = if i < 3 {
+                g.binomial_f32(total, p / rem)
+            } else {
+                total
+            };
             res.push(x as u32);
             total -= x;
             rem -= p;

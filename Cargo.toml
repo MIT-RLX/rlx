@@ -94,6 +94,7 @@ members = [
     "crates/numerics/rlx-rng",       # Bit-exact numpy/torch random streams
     "crates/numerics/rlx-numpy",     # Bit-exact numpy host numerics (sum, round, linspace)
     "crates/numerics/rlx-lbfgsb",    # SciPy L-BFGS-B, bit-exact
+    "crates/numerics/rlx-imreg",     # dipy.align volume registration, bit-exact
     "crates/numerics/rlx-special",   # Bit-exact Boost.Math special functions as SciPy computes them
     "crates/numerics/rlx-pocketfft", # scipy.fft bit-for-bit (SciPy's pinned pocketfft header)
     "crates/numerics/rlx-libm",      # glibc libm (x86_64 FMA variants) bit-for-bit, pure Rust
@@ -256,6 +257,7 @@ rlx-rng = { path = "crates/numerics/rlx-rng", version = "0.2.20" }
 rlx-numpy = { path = "crates/numerics/rlx-numpy", version = "0.2.20" }
 rlx-special = { path = "crates/numerics/rlx-special", version = "0.2.20" }
 rlx-lbfgsb = { path = "crates/numerics/rlx-lbfgsb", version = "0.2.20" }
+rlx-imreg = { path = "crates/numerics/rlx-imreg", version = "0.2.20" }
 rlx-nnpack = { path = "crates/numerics/rlx-nnpack", version = "0.2.20" }
 rlx-pocketfft = { path = "crates/numerics/rlx-pocketfft", version = "0.2.20" }
 rlx-libm = { path = "crates/numerics/rlx-libm", version = "0.2.20" }

@@ -53,7 +53,6 @@ pub(crate) fn quant_scheme_to_mlx(
         Q::Int8Block { block_size } | Q::Int8BlockAsym { block_size } => {
             Ok((8, *block_size as i32, "affine"))
         }
-        Q::Int4Block { block_size } => Ok((4, *block_size as i32, "affine")),
         Q::MlxAffine { bits, group_size } => Ok((*bits as i32, *group_size as i32, "affine")),
         // mlx-lm `nvfp4` is MlxMxfp4 with group_size 16 (FP8 scales).
         Q::MlxMxfp4 { group_size } if *group_size == 16 => Ok((4, 16, "nvfp4")),

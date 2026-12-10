@@ -17,7 +17,6 @@ use rlx_cpu::scipy_blas as blas;
 
 const EPSMACH: f64 = f64::EPSILON;
 
-
 /// A work region of `setulb`'s `wa` at the same 8-byte parity it has there: SciPy's `wa`
 /// is one NumPy array (16-byte aligned) cut at fixed offsets, and Accelerate's `ddot` (at
 /// least) sums differently when its second vector is not 16-byte aligned.
@@ -34,7 +33,9 @@ impl Buf {
         let base = v.as_ptr() as usize;
         // the first index whose address has the parity element `c_offset` has in the C
         let want = (c_offset % 2) * 8;
-        let off = (0..2).find(|&o| (base + o * 8) % 16 == want).expect("an 8-byte-aligned allocation");
+        let off = (0..2)
+            .find(|&o| (base + o * 8) % 16 == want)
+            .expect("an 8-byte-aligned allocation");
         Buf { v, off, len }
     }
 }
@@ -57,8 +58,6 @@ impl std::ops::DerefMut for Buf {
 fn fma(a: f64, b: f64, c: f64) -> f64 {
     a.mul_add(b, c)
 }
-
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Task {
@@ -114,7 +113,14 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { maxcor: 10, ftol: 2.220_446_049_250_313e-9, gtol: 1e-5, maxfun: 15000, maxiter: 15000, maxls: 20 }
+        Options {
+            maxcor: 10,
+            ftol: 2.220_446_049_250_313e-9,
+            gtol: 1e-5,
+            maxfun: 15000,
+            maxiter: 15000,
+            maxls: 20,
+        }
     }
 }
 
@@ -205,7 +211,16 @@ struct Lbfgsb {
 }
 
 impl Lbfgsb {
-    fn new(n: usize, m: usize, l: Vec<f64>, u: Vec<f64>, nbd: Vec<i32>, factr: f64, pgtol: f64, maxls: usize) -> Self {
+    fn new(
+        n: usize,
+        m: usize,
+        l: Vec<f64>,
+        u: Vec<f64>,
+        nbd: Vec<i32>,
+        factr: f64,
+        pgtol: f64,
+        maxls: usize,
+    ) -> Self {
         Lbfgsb {
             n,
             m,
@@ -507,7 +522,11 @@ impl Lbfgsb {
                 self.iwhere[i] = -1;
             } else {
                 self.cnstnd = true;
-                self.iwhere[i] = if self.nbd[i] == 2 && self.u[i] - self.l[i] <= 0.0 { 3 } else { 0 };
+                self.iwhere[i] = if self.nbd[i] == 2 && self.u[i] - self.l[i] <= 0.0 {
+                    3
+                } else {
+                    0
+                };
             }
         }
     }
@@ -564,7 +583,8 @@ impl Lbfgsb {
                 f1 = fma(-neggi, neggi, f1);
                 for j in 0..col {
                     self.wa[p0 + j] = fma(self.wy[i + n * pointr], neggi, self.wa[p0 + j]);
-                    self.wa[p0 + col + j] = fma(self.ws[i + n * pointr], neggi, self.wa[p0 + col + j]);
+                    self.wa[p0 + col + j] =
+                        fma(self.ws[i + n * pointr], neggi, self.wa[p0 + col + j]);
                     pointr = (pointr + 1) % m;
                 }
                 if nb <= 2 && nb != 0 && neggi < 0.0 {
@@ -738,10 +758,24 @@ impl Lbfgsb {
         let wa: &mut [f64] = &mut self.wa;
         if v_off > p_off {
             let (lo, hi) = wa.split_at_mut(v_off);
-            bmv(self.m, &self.sy, &self.wt, self.col, &hi[..c2], &mut lo[p_off..p_off + c2])
+            bmv(
+                self.m,
+                &self.sy,
+                &self.wt,
+                self.col,
+                &hi[..c2],
+                &mut lo[p_off..p_off + c2],
+            )
         } else {
             let (lo, hi) = wa.split_at_mut(p_off);
-            bmv(self.m, &self.sy, &self.wt, self.col, &lo[v_off..v_off + c2], &mut hi[..c2])
+            bmv(
+                self.m,
+                &self.sy,
+                &self.wt,
+                self.col,
+                &lo[v_off..v_off + c2],
+                &mut hi[..c2],
+            )
         }
     }
 
@@ -920,7 +954,11 @@ impl Lbfgsb {
         }
         for is in col..col2 {
             for js in is..col2 {
-                let dot = blas::ddot(col, &wn[m2 * is..m2 * is + col], &wn[m2 * js..m2 * js + col]);
+                let dot = blas::ddot(
+                    col,
+                    &wn[m2 * is..m2 * is + col],
+                    &wn[m2 * js..m2 * js + col],
+                );
                 wn[is + m2 * js] += dot;
             }
         }
@@ -954,7 +992,11 @@ impl Lbfgsb {
             let a2 = theta * self.wa[col + j];
             for i in 0..self.nfree {
                 let k = self.index[i];
-                self.r[i] = fma(self.ws[k + n * pointr], a2, fma(self.wy[k + n * pointr], a1, self.r[i]));
+                self.r[i] = fma(
+                    self.ws[k + n * pointr],
+                    a2,
+                    fma(self.wy[k + n * pointr], a1, self.r[i]),
+                );
             }
             pointr = (pointr + 1) % m;
         }
@@ -1003,7 +1045,11 @@ impl Lbfgsb {
             let js = col + jy;
             for i in 0..nsub {
                 let k = ind[i];
-                d[i] = fma(self.ws[k + n * pointr], wv[js], d[i] + (self.wy[k + n * pointr] * wv[jy] / theta));
+                d[i] = fma(
+                    self.ws[k + n * pointr],
+                    wv[js],
+                    d[i] + (self.wy[k + n * pointr] * wv[jy] / theta),
+                );
             }
             pointr = (pointr + 1) % m;
         }
@@ -1131,7 +1177,11 @@ impl Lbfgsb {
                     }
                 }
             }
-            self.stp = if self.iter == 0 && !self.boxed { (1.0 / self.dnorm).min(self.stpmx) } else { 1.0 };
+            self.stp = if self.iter == 0 && !self.boxed {
+                (1.0 / self.dnorm).min(self.stpmx)
+            } else {
+                1.0
+            };
             self.t.copy_from_slice(x);
             self.r.copy_from_slice(g);
             self.fold = f;
@@ -1149,7 +1199,19 @@ impl Lbfgsb {
             }
         }
         let mut stp = self.stp;
-        dcsrch(f, self.gd, &mut stp, ftol, gtol, xtol, 0.0, self.stpmx, &mut self.ln_task, &mut self.ln_msg, &mut self.search);
+        dcsrch(
+            f,
+            self.gd,
+            &mut stp,
+            ftol,
+            gtol,
+            xtol,
+            0.0,
+            self.stpmx,
+            &mut self.ln_task,
+            &mut self.ln_msg,
+            &mut self.search,
+        );
         self.stp = stp;
         self.xstep = stp * self.dnorm;
         if self.ln_task != Task::Convergence && self.ln_task != Task::Warning {
@@ -1204,11 +1266,17 @@ impl Lbfgsb {
         }
         let mut pointr = self.head;
         for j in 0..col - 1 {
-            self.sy[col - 1 + m * j] = blas::ddot(n, &self.d, &self.wy[pointr * n..(pointr + 1) * n]);
-            self.ss[j + m * (col - 1)] = blas::ddot(n, &self.ws[pointr * n..(pointr + 1) * n], &self.d);
+            self.sy[col - 1 + m * j] =
+                blas::ddot(n, &self.d, &self.wy[pointr * n..(pointr + 1) * n]);
+            self.ss[j + m * (col - 1)] =
+                blas::ddot(n, &self.ws[pointr * n..(pointr + 1) * n], &self.d);
             pointr = (pointr + 1) % m;
         }
-        self.ss[(col - 1) + m * (col - 1)] = if self.stp == 1.0 { self.dtd } else { self.stp * self.stp * self.dtd };
+        self.ss[(col - 1) + m * (col - 1)] = if self.stp == 1.0 {
+            self.dtd
+        } else {
+            self.stp * self.stp * self.dtd
+        };
         self.sy[(col - 1) + m * (col - 1)] = dr;
     }
 
@@ -1349,10 +1417,30 @@ fn hpsolb(n: usize, t: &mut [f64], iorder: &mut [usize], iheap: i64) {
 
 /// `dcsrch` (Moré–Thuente).
 #[allow(clippy::too_many_arguments)]
-fn dcsrch(f: f64, g: f64, stp: &mut f64, ftol: f64, gtol: f64, xtol: f64, stpmin: f64, stpmax: f64, task: &mut Task, msg: &mut Msg, s: &mut Search) {
+fn dcsrch(
+    f: f64,
+    g: f64,
+    stp: &mut f64,
+    ftol: f64,
+    gtol: f64,
+    xtol: f64,
+    stpmin: f64,
+    stpmax: f64,
+    task: &mut Task,
+    msg: &mut Msg,
+    s: &mut Search,
+) {
     let (xtrapl, xtrapu) = (1.1f64, 4.0f64);
     if *task == Task::Start {
-        if *stp < stpmin || *stp > stpmax || g >= 0.0 || ftol < 0.0 || gtol < 0.0 || xtol < 0.0 || stpmin < 0.0 || stpmax < stpmin {
+        if *stp < stpmin
+            || *stp > stpmax
+            || g >= 0.0
+            || ftol < 0.0
+            || gtol < 0.0
+            || xtol < 0.0
+            || stpmin < 0.0
+            || stpmax < stpmin
+        {
             *task = Task::Error;
             *msg = Msg::Other;
             return;
@@ -1409,13 +1497,39 @@ fn dcsrch(f: f64, g: f64, stp: &mut f64, ftol: f64, gtol: f64, xtol: f64, stpmin
         let gm = g - s.gtest;
         let mut gxm = s.gx - s.gtest;
         let mut gym = s.gy - s.gtest;
-        dcstep(&mut s.stx, &mut fxm, &mut gxm, &mut s.sty, &mut fym, &mut gym, stp, fm, gm, &mut s.brackt, s.stmin, s.stmax);
+        dcstep(
+            &mut s.stx,
+            &mut fxm,
+            &mut gxm,
+            &mut s.sty,
+            &mut fym,
+            &mut gym,
+            stp,
+            fm,
+            gm,
+            &mut s.brackt,
+            s.stmin,
+            s.stmax,
+        );
         s.fx = fma(s.stx, s.gtest, fxm);
         s.fy = fma(s.sty, s.gtest, fym);
         s.gx = gxm + s.gtest;
         s.gy = gym + s.gtest;
     } else {
-        dcstep(&mut s.stx, &mut s.fx, &mut s.gx, &mut s.sty, &mut s.fy, &mut s.gy, stp, f, g, &mut s.brackt, s.stmin, s.stmax);
+        dcstep(
+            &mut s.stx,
+            &mut s.fx,
+            &mut s.gx,
+            &mut s.sty,
+            &mut s.fy,
+            &mut s.gy,
+            stp,
+            f,
+            g,
+            &mut s.brackt,
+            s.stmin,
+            s.stmax,
+        );
     }
     if s.brackt {
         if (s.sty - s.stx).abs() >= 0.66 * s.width1 {
@@ -1433,7 +1547,9 @@ fn dcsrch(f: f64, g: f64, stp: &mut f64, ftol: f64, gtol: f64, xtol: f64, stpmin
     }
     *stp = stp.max(stpmin);
     *stp = stp.min(stpmax);
-    if (s.brackt && (*stp <= s.stmin || *stp >= s.stmax)) || (s.brackt && s.stmax - s.stmin <= xtol * s.stmax) {
+    if (s.brackt && (*stp <= s.stmin || *stp >= s.stmax))
+        || (s.brackt && s.stmax - s.stmin <= xtol * s.stmax)
+    {
         *stp = s.stx;
     }
     *task = Task::Fg;
@@ -1442,7 +1558,20 @@ fn dcsrch(f: f64, g: f64, stp: &mut f64, ftol: f64, gtol: f64, xtol: f64, stpmin
 
 /// `dcstep`: the safeguarded step.
 #[allow(clippy::too_many_arguments)]
-fn dcstep(stx: &mut f64, fx: &mut f64, dx: &mut f64, sty: &mut f64, fy: &mut f64, dy: &mut f64, stp: &mut f64, fp: f64, dp: f64, brackt: &mut bool, stpmin: f64, stpmax: f64) {
+fn dcstep(
+    stx: &mut f64,
+    fx: &mut f64,
+    dx: &mut f64,
+    sty: &mut f64,
+    fy: &mut f64,
+    dy: &mut f64,
+    stp: &mut f64,
+    fp: f64,
+    dp: f64,
+    brackt: &mut bool,
+    stpmin: f64,
+    stpmax: f64,
+) {
     let sgnd = dp * (*dx / dx.abs());
     let stpf;
     if fp > *fx {
@@ -1457,8 +1586,16 @@ fn dcstep(stx: &mut f64, fx: &mut f64, dx: &mut f64, sty: &mut f64, fy: &mut f64
         let q = ((gamma - *dx) + gamma) + dp;
         let r = p / q;
         let stpc = fma(r, *stp - *stx, *stx);
-        let stpq = fma((*dx / ((*fx - fp) / (*stp - *stx) + *dx)) / 2.0, *stp - *stx, *stx);
-        stpf = if (stpc - *stx).abs() < (stpq - *stx).abs() { stpc } else { stpc + (stpq - stpc) / 2.0 };
+        let stpq = fma(
+            (*dx / ((*fx - fp) / (*stp - *stx) + *dx)) / 2.0,
+            *stp - *stx,
+            *stx,
+        );
+        stpf = if (stpc - *stx).abs() < (stpq - *stx).abs() {
+            stpc
+        } else {
+            stpc + (stpq - stpc) / 2.0
+        };
         *brackt = true;
     } else if sgnd < 0.0 {
         let theta = 3.0 * (*fx - fp) / (*stp - *stx) + *dx + dp;
@@ -1473,7 +1610,11 @@ fn dcstep(stx: &mut f64, fx: &mut f64, dx: &mut f64, sty: &mut f64, fy: &mut f64
         let r = p / q;
         let stpc = fma(r, *stx - *stp, *stp);
         let stpq = fma(dp / (dp - *dx), *stx - *stp, *stp);
-        stpf = if (stpc - *stp).abs() > (stpq - *stp).abs() { stpc } else { stpq };
+        stpf = if (stpc - *stp).abs() > (stpq - *stp).abs() {
+            stpc
+        } else {
+            stpq
+        };
         *brackt = true;
     } else if dp.abs() < dx.abs() {
         let theta = 3.0 * (*fx - fp) / (*stp - *stx) + *dx + dp;
@@ -1495,7 +1636,11 @@ fn dcstep(stx: &mut f64, fx: &mut f64, dx: &mut f64, sty: &mut f64, fy: &mut f64
         };
         let stpq = fma(dp / (dp - *dx), *stx - *stp, *stp);
         if *brackt {
-            let mut sf = if (stpc - *stp).abs() < (stpq - *stp).abs() { stpc } else { stpq };
+            let mut sf = if (stpc - *stp).abs() < (stpq - *stp).abs() {
+                stpc
+            } else {
+                stpq
+            };
             if *stp > *stx {
                 sf = fma(0.66, *sty - *stp, *stp).min(sf);
             } else {
@@ -1503,7 +1648,11 @@ fn dcstep(stx: &mut f64, fx: &mut f64, dx: &mut f64, sty: &mut f64, fy: &mut f64
             }
             stpf = sf;
         } else {
-            let sf = if (stpc - *stp).abs() > (stpq - *stp).abs() { stpc } else { stpq };
+            let sf = if (stpc - *stp).abs() > (stpq - *stp).abs() {
+                stpc
+            } else {
+                stpq
+            };
             stpf = stpmin.max(stpmax.min(sf));
         }
     } else if *brackt {
@@ -1542,7 +1691,12 @@ fn dcstep(stx: &mut f64, fx: &mut f64, dx: &mut f64, sty: &mut f64, fy: &mut f64
 
 /// `scipy.optimize.minimize(fun, x0, jac=True, method="L-BFGS-B", bounds=bounds,
 /// options=opts)`: `fun(x) -> (f, g)`; `bounds` per variable (`±inf` for none).
-pub fn minimize(mut fun: impl FnMut(&[f64]) -> (f64, Vec<f64>), x0: &[f64], bounds: Option<&[(f64, f64)]>, opts: &Options) -> Result {
+pub fn minimize(
+    mut fun: impl FnMut(&[f64]) -> (f64, Vec<f64>),
+    x0: &[f64],
+    bounds: Option<&[(f64, f64)]>,
+    opts: &Options,
+) -> Result {
     let n = x0.len();
     let m = opts.maxcor;
     let pgtol = opts.gtol;
@@ -1617,5 +1771,13 @@ pub fn minimize(mut fun: impl FnMut(&[f64]) -> (f64, Vec<f64>), x0: &[f64], boun
         2
     };
     let message = format!("{:?}: {:?}", s.task, s.msg);
-    Result { x, fun: f, jac: g, nit, nfev, status, message }
+    Result {
+        x,
+        fun: f,
+        jac: g,
+        nit,
+        nfev,
+        status,
+        message,
+    }
 }

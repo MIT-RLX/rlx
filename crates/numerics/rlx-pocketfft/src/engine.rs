@@ -130,16 +130,16 @@ impl<T: Real> Cx<T> {
         Cx { r, i }
     }
     #[inline(always)]
-    fn add(self, o: Cx<T>) -> Cx<T> {
+    pub(crate) fn add(self, o: Cx<T>) -> Cx<T> {
         Cx::new(self.r + o.r, self.i + o.i)
     }
     #[inline(always)]
-    fn sub(self, o: Cx<T>) -> Cx<T> {
+    pub(crate) fn sub(self, o: Cx<T>) -> Cx<T> {
         Cx::new(self.r - o.r, self.i - o.i)
     }
     /// `cmplx * T` (not fused: a separate operator).
     #[inline(always)]
-    fn scale(self, s: T) -> Cx<T> {
+    pub(crate) fn scale(self, s: T) -> Cx<T> {
         Cx::new(self.r * s, self.i * s)
     }
 }
@@ -147,7 +147,7 @@ impl<T: Real> Cx<T> {
 /// `special_mul<fwd>(v1, v2)`: `v1 · conj(v2)` (fwd) or `v1 · v2`, each component one
 /// fused expression.
 #[inline(always)]
-fn smul<T: Real>(fwd: bool, v1: Cx<T>, v2: Cx<T>) -> Cx<T> {
+pub(crate) fn smul<T: Real>(fwd: bool, v1: Cx<T>, v2: Cx<T>) -> Cx<T> {
     if fwd {
         Cx::new(v1.r.fma(v2.r, v1.i * v2.i), v1.i.fma(v2.r, -(v1.r * v2.i)))
     } else {
@@ -322,7 +322,7 @@ fn calc(x: usize, n: usize, ang: f64, merged: bool, linux: bool) -> Cx<f64> {
 }
 
 /// `sincos_2pibyn<T>`: `e^{2πi·k/n}` from two tables of `f64` values.
-struct SinCos2PiByN {
+pub(crate) struct SinCos2PiByN {
     n: usize,
     mask: usize,
     shift: u32,
@@ -331,7 +331,7 @@ struct SinCos2PiByN {
 }
 
 impl SinCos2PiByN {
-    fn new(n: usize, tw: Twiddles) -> Self {
+    pub(crate) fn new(n: usize, tw: Twiddles) -> Self {
         let merged = tw.merged();
         let linux = tw == Twiddles::Linux;
         // Thigh(0.25L*pi/n): long double is double on Apple arm64, x87 on x86-64 Linux
@@ -362,7 +362,7 @@ impl SinCos2PiByN {
             v2,
         }
     }
-    fn get<T: Real>(&self, idx: usize) -> Cx<T> {
+    pub(crate) fn get<T: Real>(&self, idx: usize) -> Cx<T> {
         let (idx, neg) = if 2 * idx <= self.n {
             (idx, false)
         } else {
@@ -639,7 +639,7 @@ impl<T: Real> Cfftp<T> {
     }
 }
 
-fn pass2<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass2<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 2 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
     let w = |x: usize, i: usize| wa[i - 1 + x * (ido - 1)];
@@ -653,7 +653,7 @@ fn pass2<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
-fn pass3<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass3<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let tw1r: T = lit(-0.5);
     let tw1i: T =
         lit::<T>(0.8660254037844386467637231707529362) * if fwd { -T::ONE } else { T::ONE };
@@ -679,7 +679,7 @@ fn pass3<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
-fn pass4<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass4<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 4 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
     let w = |x: usize, i: usize| wa[i - 1 + x * (ido - 1)];
@@ -722,7 +722,7 @@ fn signed_chain<T: Real>(terms: &[(T, T)]) -> T {
     acc
 }
 
-fn pass5<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass5<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let tw1r: T = lit(0.3090169943749474241022934171828191);
     let tw1i: T = s * lit(0.9510565162951535721164393333793821);
@@ -763,7 +763,7 @@ fn pass5<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
-fn pass7<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass7<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let tw1r: T = lit(0.6234898018587335305250048840042398);
     let tw1i: T = s * lit(0.7818314824680298087084445266740578);
@@ -825,7 +825,7 @@ fn rotx135<T: Real>(fwd: bool, a: Cx<T>) -> Cx<T> {
     }
 }
 
-fn pass8<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass8<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 8 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
     let w = |x: usize, i: usize| wa[i - 1 + x * (ido - 1)];
@@ -881,7 +881,7 @@ fn pass8<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
-fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
+pub(crate) fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let r: [T; 5] = [
         lit(0.8412535328311811688618116489193677),
@@ -985,7 +985,7 @@ fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<
 
 /// `passg`: a generic odd prime factor; the result is left in `cc`.
 #[allow(clippy::too_many_arguments)]
-fn passg<T: Real>(
+pub(crate) fn passg<T: Real>(
     fwd: bool,
     ido: usize,
     ip: usize,
@@ -1139,7 +1139,7 @@ pub struct Rfftp<T> {
 
 /// `MULPM(a, b, c, d, e, f)`: `a = c*e + d*f`, `b = c*f - d*e`, each fused.
 #[inline(always)]
-fn mulpm<T: Real>(c: T, d: T, e: T, f: T) -> (T, T) {
+pub(crate) fn mulpm<T: Real>(c: T, d: T, e: T, f: T) -> (T, T) {
     (c.fma(e, d * f), c.fma(f, -(d * e)))
 }
 
@@ -1296,7 +1296,7 @@ impl<T: Real> Rfftp<T> {
     }
 }
 
-fn radf2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
+pub(crate) fn radf2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let w = |x: usize, i: usize| wa[i + x * (ido - 1)];
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + l1 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + 2 * c);
@@ -1327,7 +1327,7 @@ fn radf2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
-fn radf3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
+pub(crate) fn radf3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let taur: T = lit(-0.5);
     let taui: T = lit(0.8660254037844386467637231707529362);
     let w = |x: usize, i: usize| wa[i + x * (ido - 1)];
@@ -1366,7 +1366,7 @@ fn radf3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
-fn radf4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
+pub(crate) fn radf4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let hsqt2: T = lit(std::f64::consts::FRAC_1_SQRT_2);
     let w = |x: usize, i: usize| wa[i + x * (ido - 1)];
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + l1 * c)];
@@ -1416,7 +1416,7 @@ fn radf4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
-fn radf5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
+pub(crate) fn radf5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let tr11: T = lit(0.3090169943749474241022934171828191);
     let ti11: T = lit(0.9510565162951535721164393333793821);
     let tr12: T = lit(-0.8090169943749474241022934171828191);
@@ -1475,7 +1475,7 @@ fn radf5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
 
 /// `radfg`: a generic odd factor; the result is left in `cc`.
 #[allow(clippy::too_many_arguments)]
-fn radfg<T: Real>(
+pub(crate) fn radfg<T: Real>(
     ido: usize,
     ip: usize,
     l1: usize,
@@ -1649,7 +1649,7 @@ fn radfg<T: Real>(
     }
 }
 
-fn radb2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
+pub(crate) fn radb2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let w = |x: usize, i: usize| wa[i + x * (ido - 1)];
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 2 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
@@ -1683,7 +1683,7 @@ fn radb2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
-fn radb3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
+pub(crate) fn radb3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let taur: T = lit(-0.5);
     let taui: T = lit(0.8660254037844386467637231707529362);
     let two: T = lit(2.0);
@@ -1728,7 +1728,7 @@ fn radb3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
-fn radb4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
+pub(crate) fn radb4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let sqrt2: T = lit(std::f64::consts::SQRT_2);
     let two: T = lit(2.0);
     let w = |x: usize, i: usize| wa[i + x * (ido - 1)];
@@ -1796,7 +1796,7 @@ fn radb4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
-fn radb5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
+pub(crate) fn radb5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let tr11: T = lit(0.3090169943749474241022934171828191);
     let ti11: T = lit(0.9510565162951535721164393333793821);
     let tr12: T = lit(-0.8090169943749474241022934171828191);
@@ -1862,7 +1862,7 @@ fn radb5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn radbg<T: Real>(
+pub(crate) fn radbg<T: Real>(
     ido: usize,
     ip: usize,
     l1: usize,

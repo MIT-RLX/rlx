@@ -70,7 +70,8 @@ lookup or shape math. A Thunk variant has one compile arm
 - `spd.rs` / `spd_batched.rs` / `spd_kernels.rs` — SPD-manifold kernels
   (logm/expm/sqrtm, Karcher mean) and batched, differentiable ReEig/LogEig.
 - `gguf_matmul.rs` / `dequant_cache.rs` / `int8_gemv.rs` — packed GGUF
-  quantized matmul and decode GEMVs.
+  quantized matmul and decode GEMVs; `gguf_route.rs` decides which of them runs
+  (see [GGUF matmul routing](#gguf-matmul-routing)).
 
 ## Cargo features
 
@@ -88,6 +89,33 @@ lookup or shape math. A Thunk variant has one compile arm
 
 With `--no-default-features`, a portable scalar gemm is linked instead
 — slow, but useful on hosts without a system BLAS.
+
+## GGUF matmul routing
+
+A packed GGUF matmul runs either on cached dequant + BLAS or on the packed
+kernels in `gguf_matmul.rs`, and the packed decode GEMVs come in two numerical
+kinds: f32 activations (what prefill and the other backends compute) and int8
+activations (Q8_K / Q8_0 per block, llama.cpp-style: faster, ~1e-3 relative off
+per matmul, compounding over a decode).
+
+`gguf_route::plan` makes that choice, and nothing else does. It is a pure
+function of the shape, the scheme and a `RouteInputs` snapshot of every
+run-time input (cache thrashing, reproducible mode, legacy mode, thread count,
+the opt-ins below), and an int8 kernel can only run with an `Int8Grant`, which
+only `gguf_route` can create. Without an opt-in, decode stays f32 whatever the
+memory state:
+
+| int8 activations on | asked for by |
+|---|---|
+| Q4_K decode GEMV, `n ≥ RLX_Q4K_FUSED_MIN_N` | setting `RLX_Q4K_FUSED_MIN_N` (unset by default); `RLX_Q4K_EXACT_GEMV=1` takes it back |
+| decode GEMVs the `int8-gemv` feature covers, Q4_K excepted | building with `int8-gemv` (x86-64) |
+| Q2_0 decode GEMV | always (ternary checkpoints; the format exists for this kernel) |
+
+A thrashing dequant cache moves decode onto the packed kernel (cheaper than
+re-dequantizing every slab) but never onto int8 activations. Adding an int8
+route means adding it to `plan` and this table; the tests in `gguf_route.rs`
+enumerate every combination of the run-time inputs and fail on any int8 route
+the table does not list.
 
 ## Spin pool (`spin-pool`)
 

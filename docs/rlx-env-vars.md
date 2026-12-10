@@ -146,8 +146,8 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_FAST_CONV` | Public | BoolOr | Backend(cpu) | CPU Conv2d im2col+BLAS path (default on; set 0 for scalar nested loops) |
 | `RLX_NUMPY_BLAS_TRACE` | Internal | Bool | Backend(cpu) | One stderr line per NumPy-routed BLAS call (kind, shape, strides) |
 | `RLX_PAR_THRESHOLD` | Bisect | U64 | Backend(cpu) | Minimum element count before an op dispatches in parallel |
-| `RLX_Q4K_EXACT_GEMV` | Internal | Bool | Backend(cpu) | Q4_K decode GEMV dequantizes to f32 per block instead of quantizing the activation to Q8_K (exact, slower) |
-| `RLX_Q4K_FUSED_MIN_N` | Internal | String | Backend(cpu) | n above which the fused Q4_K kernel is used instead of dequant |
+| `RLX_Q4K_EXACT_GEMV` | Internal | Bool | Backend(cpu) | Keep the activation in f32 on the RLX_Q4K_FUSED_MIN_N crossover too (every other Q4_K decode GEMV is already exact) |
+| `RLX_Q4K_FUSED_MIN_N` | Internal | String | Backend(cpu) | Opt in: Q4_K decode GEMVs with n at or above this use int8 (Q8_K) activations instead of cached f32 BLAS; unset = never |
 | `RLX_Q4K_NO_DOTPROD` | Internal | String | Backend(cpu) | Force the baseline Q4_K path instead of the dotprod intrinsics |
 | `RLX_SDPA_BLOCK_MIN` | Bisect | U64 | Backend(cpu) | Score-matrix size (floats, default 4M) above which CPU attention runs row-blocked |
 | `RLX_SDPA_THRESHOLD` | Bisect | U64 | Backend(cpu) | Sequence length above which SDPA switches from NEON dots to BLAS sgemm |
