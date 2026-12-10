@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! rlx-lbfgsb against `scipy.optimize.minimize(method="L-BFGS-B")` on 300 generated
 //! problems (parity/models/scipy/lbfgsb_fixture.py in exg): the objective is evaluated
 //! bit-identically on both sides, so the optimizer alone is compared — x bit for bit, the

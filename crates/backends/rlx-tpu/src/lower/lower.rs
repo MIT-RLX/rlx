@@ -3538,17 +3538,13 @@ impl<'a> LowerCtx<'a> {
         let w_q = self.hlo(w_id);
         let scale = self.hlo(s_id);
         let zp = self.hlo(z_id);
-        let w_dims = self.ir_shape_dims(w_id); // [K, N]
-        let k = w_dims[0];
-        let n = w_dims[1];
+        // [K, N] from x / out: a packed Int4Block weight is a flat byte stream.
+        let k = *self.ir_shape_dims(x_id).last().unwrap();
+        let n = *out.dimensions.last().unwrap();
         let block = match scheme {
-            QuantScheme::Int8Block { block_size } | QuantScheme::Int8BlockAsym { block_size } => {
-                block_size as i64
-            }
-            // Packed signed nibbles: `convert` below reads one code per element.
-            QuantScheme::Int4Block { .. } => panic!(
-                "rlx-tpu: Int4Block (packed signed nibbles) has no HLO lowering — dequantize on CPU first."
-            ),
+            QuantScheme::Int8Block { block_size }
+            | QuantScheme::Int8BlockAsym { block_size }
+            | QuantScheme::Int4Block { block_size } => block_size as i64,
             // Fp8 schemes are per-tensor; treat as one-block-of-K.
             QuantScheme::Fp8E4m3 | QuantScheme::Fp8E5m2 => k,
             QuantScheme::GgufQ4_0
@@ -3600,7 +3596,13 @@ impl<'a> LowerCtx<'a> {
         let kb = (k + block - 1) / block;
 
         let kn_f32 = Shape::array(prim::F32, &[k, n]);
-        let w_f = self.entry.convert(w_q, kn_f32.clone());
+        let w_f = if matches!(scheme, QuantScheme::Int4Block { .. }) {
+            let codes = self.unpack_int4_block_codes(w_q, w_id, k * n);
+            let codes_kn = self.entry.reshape(codes, Shape::array(prim::S32, &[k, n]));
+            self.entry.convert(codes_kn, kn_f32.clone())
+        } else {
+            self.entry.convert(w_q, kn_f32.clone())
+        };
 
         // Helper: broadcast a [K/block, N] tile to [K, N] by tiling
         // each row `block` times. HLO's `broadcast` requires the
@@ -3608,16 +3610,30 @@ impl<'a> LowerCtx<'a> {
         // by broadcast_dims — it does NOT auto-expand size-1 dims.
         // So go [kb, n] → [kb, block, n] (broadcast_dims = [0, 2],
         // adds a fresh size-`block` axis at dim 1) → [k, n] (reshape).
+        // A partial last block (k % block != 0) reshapes to [kb·block, n],
+        // then slices back to the first k rows.
         let tile_block = |this: &Self, t: i64, t_dt: i32| -> i64 {
             let t_b = this
                 .entry
                 .broadcast(t, &[0, 2], Shape::array(t_dt, &[kb, block, n]));
-            this.entry.reshape(t_b, Shape::array(t_dt, &[k, n]))
+            let full = this
+                .entry
+                .reshape(t_b, Shape::array(t_dt, &[kb * block, n]));
+            if kb * block == k {
+                return full;
+            }
+            this.entry
+                .slice(full, &[0, 0], &[k, n], &[1, 1], Shape::array(t_dt, &[k, n]))
         };
         let scale_kn = tile_block(self, scale, prim::F32);
-        let zp_kn = tile_block(self, zp, prim::F32);
 
-        let centered = self.entry.binary("subtract", w_f, zp_kn, kn_f32.clone());
+        // Int4Block is symmetric: its zero-point input is unused.
+        let centered = if matches!(scheme, QuantScheme::Int4Block { .. }) {
+            w_f
+        } else {
+            let zp_kn = tile_block(self, zp, prim::F32);
+            self.entry.binary("subtract", w_f, zp_kn, kn_f32.clone())
+        };
         let w_dq = self.entry.binary("multiply", centered, scale_kn, kn_f32);
 
         let dn = DotDimNumbers {
@@ -3627,6 +3643,46 @@ impl<'a> LowerCtx<'a> {
             rhs_batch: vec![],
         };
         self.dot_dequant(x, w_dq, dn, out)
+    }
+
+    /// `QuantScheme::Int4Block` codes as a flat `[elems]` S32 vector: bytes
+    /// hold two nibbles, low first, each a signed two's-complement code in
+    /// `[-8, 7]` — sign-extended as `(v ^ 8) - 8`.
+    fn unpack_int4_block_codes(&mut self, w_q: i64, w_id: NodeId, elems: i64) -> i64 {
+        let nbytes: i64 = self.ir_shape_dims(w_id).iter().product();
+        let flat_u8 = self.entry.reshape(w_q, Shape::array(prim::U8, &[nbytes]));
+        let b_s32 = Shape::array(prim::S32, &[nbytes]);
+        let bytes = self.entry.convert(flat_u8, b_s32.clone());
+        let splat = |this: &Self, v: i32, sh: &Shape| -> i64 {
+            let c = this.entry.constant_s32_scalar(v);
+            this.entry.broadcast(c, &[], sh.clone())
+        };
+        let (c15, c4) = (splat(self, 15, &b_s32), splat(self, 4, &b_s32));
+        let lo = self.entry.binary("and", bytes, c15, b_s32.clone());
+        let hi = self
+            .entry
+            .binary("shift-right-logical", bytes, c4, b_s32.clone());
+        let col = Shape::array(prim::S32, &[nbytes, 1]);
+        let lo = self.entry.reshape(lo, col.clone());
+        let hi = self.entry.reshape(hi, col);
+        let pairs = self
+            .entry
+            .concat(&[lo, hi], 1, Shape::array(prim::S32, &[nbytes, 2]));
+        let all = Shape::array(prim::S32, &[2 * nbytes]);
+        let nib = self.entry.reshape(pairs, all.clone());
+        let c8 = splat(self, 8, &all);
+        let flipped = self.entry.binary("xor", nib, c8, all.clone());
+        let codes = self.entry.binary("subtract", flipped, c8, all);
+        if 2 * nbytes == elems {
+            return codes;
+        }
+        self.entry.slice(
+            codes,
+            &[0],
+            &[elems],
+            &[1],
+            Shape::array(prim::S32, &[elems]),
+        )
     }
 
     // ── QMatMul ───────────────────────────────────────────────────

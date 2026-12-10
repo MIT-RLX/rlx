@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Split-N top-k (k = 16) scratch and the shape test that selects it.
 //!
 //! `kernels/topk.cu`'s single-block kernel makes `k` passes over the row, so a

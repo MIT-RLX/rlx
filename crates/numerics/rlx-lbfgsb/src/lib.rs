@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! SciPy's L-BFGS-B — `scipy.optimize.minimize(method="L-BFGS-B")` as SciPy 1.15+ runs it:
 //! the C translation `scipy/optimize/src/lbfgsb.c` driven by `_minimize_lbfgsb`.
 //!

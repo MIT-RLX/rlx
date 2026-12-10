@@ -5,11 +5,16 @@
 //! Bit-exact parity of [`rlx_pocketfft::ducc`] against `scipy.fft` of SciPy 1.18.1 (ducc0)
 //! on macOS arm64 (`tests/vectors/scipy118_ducc.txt` from `tools/gen_vectors_ducc.py`).
 //! Every output is compared through an FNV-1a hash of its IEEE-754 bits.
-#![cfg(all(target_os = "macos", target_arch = "aarch64", feature = "libm"))]
+//!
+//! The Linux x86-64 wheel's outputs (`vectors/linux-x86_64/`, generated on msi) are checked
+//! on every host: that build is SSE2 (no FMA, no AVX), glibc `sincos` and x87 `long double`,
+//! all of which `Options { contraction: None, twiddles: Linux }` reproduces in pure Rust.
 
-use rlx_pocketfft::{ducc, Norm, C64};
+use rlx_pocketfft::{ducc, Contraction, Norm, Options, Twiddles, C64};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "libm"))]
 const VECTORS: &str = include_str!("vectors/scipy118_ducc.txt");
+const LINUX: &str = include_str!("vectors/linux-x86_64/scipy118_ducc.txt");
 
 fn lcg(n: usize, seed: u64) -> Vec<f64> {
     (0..n as u64).map(|k| ((k.wrapping_mul(2654435761).wrapping_add(seed)) % (1u64 << 32)) as f64 / 4294967296.0 - 0.5).collect()
@@ -27,11 +32,21 @@ fn fnv(v: &[f64]) -> u64 {
     h
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "libm"))]
 #[test]
 fn matches_scipy_1_18_bit_for_bit() {
+    check(VECTORS, Options::default());
+}
+
+#[test]
+fn matches_scipy_1_18_linux_x86_64_bit_for_bit() {
+    check(LINUX, Options { contraction: Contraction::None, twiddles: Twiddles::Linux });
+}
+
+fn check(vectors: &str, opt: Options) {
     let (mut n_ok, mut fails) = (0usize, Vec::new());
     let mut last_rfft: Vec<C64> = Vec::new();
-    for line in VECTORS.lines() {
+    for line in vectors.lines() {
         let t: Vec<&str> = line.split(' ').collect();
         let n: usize = t[1].parse().unwrap();
         let norm = match t[2] {
@@ -42,12 +57,12 @@ fn matches_scipy_1_18_bit_for_bit() {
         let z: Vec<C64> = lcg(2 * n, 7 * n as u64).chunks(2).map(|c| [c[0], c[1]]).collect();
         let got = match t[0] {
             "rfft" => {
-                last_rfft = ducc::rfft(&lcg(n, n as u64), None, norm);
+                last_rfft = ducc::rfft_with(&lcg(n, n as u64), None, norm, opt);
                 flat(&last_rfft)
             }
-            "irfft" => ducc::irfft(&last_rfft, Some(n), norm),
-            "fft" => flat(&ducc::fft(&z, None, norm)),
-            "ifft" => flat(&ducc::ifft(&z, None, norm)),
+            "irfft" => ducc::irfft_with(&last_rfft, Some(n), norm, opt),
+            "fft" => flat(&ducc::fft_with(&z, None, norm, opt)),
+            "ifft" => flat(&ducc::ifft_with(&z, None, norm, opt)),
             o => panic!("op {o}"),
         };
         let (h, len) = (u64::from_str_radix(t[3], 16).unwrap(), t[4].parse::<usize>().unwrap());

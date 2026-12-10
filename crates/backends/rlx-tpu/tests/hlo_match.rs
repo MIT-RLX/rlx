@@ -837,6 +837,47 @@ fn dequant_matmul_emits_convert_and_dot() {
     );
 }
 
+/// `Int4Block` weights are a flat packed byte stream: the lowering unpacks
+/// both nibbles (`and` / `shift-right-logical`), interleaves them
+/// (`concatenate`), sign-extends (`xor`), and drops the odd trailing nibble
+/// and the partial last scale block (`slice`). k = 33, n = 5 hits both.
+#[test]
+fn int4_block_dequant_matmul_unpacks_signed_nibbles() {
+    let (m, k, n, block) = (2, 33, 5, 32);
+    let mut g = Graph::new("dq_int4");
+    let f = DType::F32;
+    let x = g.input("x", Shape::new(&[m, k], f));
+    let wq = g.param("wq", Shape::new(&[(k * n).div_ceil(2)], DType::U8));
+    let scale = g.param("scale", Shape::new(&[k.div_ceil(block), n], f));
+    let zp = g.param("zp", Shape::new(&[k.div_ceil(block), n], f));
+    let y = g.add_node(
+        rlx_ir::Op::DequantMatMul {
+            scheme: rlx_ir::quant::QuantScheme::Int4Block {
+                block_size: block as u32,
+            },
+        },
+        vec![x, wq, scale, zp],
+        Shape::new(&[m, n], f),
+    );
+    g.set_outputs(vec![y]);
+    let b = lower_to_bytes(&g);
+    for op in [
+        "and",
+        "shift-right-logical",
+        "concatenate",
+        "xor",
+        "slice",
+        "convert",
+        "multiply",
+        "dot",
+    ] {
+        assert!(
+            contains_opcode(&b, op),
+            "Int4Block lowering should emit `{op}`"
+        );
+    }
+}
+
 #[test]
 fn gguf_dequant_matmul_constant_emits_baked_dot() {
     use rlx_ir::quant::QuantScheme;

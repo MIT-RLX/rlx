@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! # `scipy.fft` from SciPy 1.18 on: ducc0's 1-D FFT
 //!
 //! SciPy 1.18 replaced its pocketfft (the [`crate::engine`] port, SciPy ≤ 1.17) with
@@ -14,45 +18,59 @@
 //!   2-lane NEON vector type — whose operators are separate functions, so clang does not
 //!   contract them ([`NoFma`]) — joined by fused scalar twiddles.
 //!
-//! Root tables (`UnityRoots`) are [`SinCos2PiByN`] (the same code), always fused. The entry
-//! points mirror [`crate::rfft`] & co. Measured against SciPy 1.18.1 on macOS arm64.
+//! Root tables (`UnityRoots`) are [`SinCos2PiByN`] (the same code). The entry points mirror
+//! [`crate::rfft`] & co, with `*_with` variants taking an [`Options`]: the default is the macOS
+//! arm64 build (scalar code contracted, Apple's merged `sincos`); `Options::NO_FMA` with
+//! `Twiddles::Linux` is the Linux x86-64 wheel (an SSE2 build: no FMA anywhere, glibc `sincos`,
+//! x87 `long double` angles and norms). Measured against SciPy 1.18.1 on both.
 
 use std::sync::Arc;
 
-use crate::engine::{self as e, good_size_cmplx, Cx, NoFma, Real, SinCos2PiByN, Twiddles};
-use crate::{fct, fix, Norm, C64};
+use crate::engine::{self as e, good_size_cmplx, Cx, NoFma, Options, Real, SinCos2PiByN, Twiddles};
+use crate::{fix, Norm, C64};
 
 /// The two arithmetics a pass runs in: scalar `f64` (contracted) or a NEON lane
 /// (`NoFma<f64>`, every product rounded).
 pub(crate) trait Lane: Real {
-    const SCALAR: bool;
     fn f(self) -> f64;
 }
 impl Lane for f64 {
-    const SCALAR: bool = true;
     fn f(self) -> f64 {
         self
     }
 }
 impl Lane for NoFma<f64> {
-    const SCALAR: bool = false;
     fn f(self) -> f64 {
         self.0
     }
+}
+
+/// The build: whether scalar code is contracted, and how the twiddles' sin / cos are taken.
+#[derive(Clone, Copy, Debug)]
+struct Opt {
+    fused: bool,
+    tw: Twiddles,
 }
 
 /// `UnityRoots<double, Cmplx<double>>`.
 struct Roots {
     n: usize,
     t: SinCos2PiByN,
+    opt: Opt,
 }
 
 impl Roots {
-    fn new(n: usize) -> Arc<Roots> {
-        Arc::new(Roots { n, t: SinCos2PiByN::new(n, Twiddles::Platform) })
+    fn new(n: usize, opt: Opt) -> Arc<Roots> {
+        Arc::new(Roots { n, t: SinCos2PiByN::new(n, opt.tw), opt })
     }
+    /// `(*roots)[idx]`, its two-table product in scalar code.
     fn at(&self, idx: usize) -> Cx<f64> {
-        self.t.get::<f64>(idx)
+        if self.opt.fused {
+            self.t.get::<f64>(idx)
+        } else {
+            let c = self.t.get::<NoFma<f64>>(idx);
+            Cx::new(c.r.0, c.i.0)
+        }
     }
     /// `roots->size()/N`, which ducc0 asserts exact.
     fn rfct(&self, n: usize) -> usize {
@@ -65,9 +83,25 @@ fn lane<T: Lane>(c: Cx<f64>) -> Cx<T> {
     Cx::new(T::of(c.r), T::of(c.i))
 }
 
-/// `Cmplx<double> * Cmplx<double>` in scalar code: each part one contracted expression.
-fn cmul(a: Cx<f64>, b: Cx<f64>) -> Cx<f64> {
-    Cx::new(a.r.mul_add(b.r, -(a.i * b.i)), a.r.mul_add(b.i, a.i * b.r))
+/// `Cmplx<double> * Cmplx<double>` in scalar code: each part one expression, contracted when
+/// the build fuses.
+fn cmul(a: Cx<f64>, b: Cx<f64>, fused: bool) -> Cx<f64> {
+    if fused {
+        Cx::new(a.r.mul_add(b.r, -(a.i * b.i)), a.r.mul_add(b.i, a.i * b.r))
+    } else {
+        Cx::new(a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r)
+    }
+}
+
+/// A complex plan of the scalar type the build runs `n` in, applied once (Bluestein's chirp
+/// transform, computed at construction).
+fn exec_scalar(n: usize, opt: Opt, fwd: bool, v: Vec<Cx<f64>>) -> Vec<Cx<f64>> {
+    if opt.fused {
+        exec_c(&cplan::<f64>(n, opt), fwd, v)
+    } else {
+        let w: Vec<Cx<NoFma<f64>>> = v.into_iter().map(lane).collect();
+        exec_c(&cplan::<NoFma<f64>>(n, opt), fwd, w).into_iter().map(|c| Cx::new(c.r.0, c.i.0)).collect()
+    }
 }
 
 /// `cfftpass::factorize`: 8s, 4s, a 2 moved to the front, then odd factors.
@@ -157,6 +191,7 @@ struct CBlue<T> {
     wa: Vec<Cx<f64>>,
     bk: Vec<Cx<f64>>,
     bkf: Vec<Cx<T>>,
+    fused: bool,
 }
 
 struct Nested {
@@ -169,8 +204,8 @@ struct Nested {
 }
 
 /// `cfftpass::make_pass(ip, vectorize)`: a length's own roots.
-fn cplan<T: Lane>(n: usize) -> CPass<T> {
-    make_cpass(1, 1, n, &Roots::new(n))
+fn cplan<T: Lane>(n: usize, opt: Opt) -> CPass<T> {
+    make_cpass(1, 1, n, &Roots::new(n, opt))
 }
 
 /// `cfftpass::make_pass(l1, ido, ip, roots)` (no 4-lane vector pass: NEON has 2 doubles).
@@ -232,7 +267,7 @@ impl<T: Lane> CBlue<T> {
             }
         }
         // the chirp: the parent's roots when they divide into 2·ip, else a 2·ip table
-        let roots2 = if roots.n.is_multiple_of(2 * ip) { roots.clone() } else { Roots::new(2 * ip) };
+        let roots2 = if roots.n.is_multiple_of(2 * ip) { roots.clone() } else { Roots::new(2 * ip, roots.opt) };
         let rfct2 = roots2.n / (2 * ip);
         let mut bk = vec![Cx::new(1.0, 0.0); ip];
         let mut coeff = 0;
@@ -252,9 +287,9 @@ impl<T: Lane> CBlue<T> {
             tbkf[m] = v;
             tbkf[ip2 - m] = v;
         }
-        let res = exec_c(&cplan::<f64>(ip2), true, tbkf);
+        let res = exec_scalar(ip2, roots.opt, true, tbkf);
         let bkf = res[..ip2 / 2 + 1].iter().map(|&c| lane(c)).collect();
-        CBlue { l1, ido, ip, ip2, sub: cplan(ip2), wa, bk, bkf }
+        CBlue { l1, ido, ip, ip2, sub: cplan(ip2, roots.opt), wa, bk, bkf, fused: roots.opt.fused }
     }
 
     /// Returns whether the result is in `ch` (`l1 > 1`) or back in `cc`.
@@ -284,7 +319,7 @@ impl<T: Lane> CBlue<T> {
                     let v = if i == 0 || m == 0 {
                         e::smul(fwd, res[m], lane(self.bk[m]))
                     } else {
-                        e::smul(fwd, res[m], lane(cmul(self.bk[m], self.wa[i - 1 + (m - 1) * (ido - 1)])))
+                        e::smul(fwd, res[m], lane(cmul(self.bk[m], self.wa[i - 1 + (m - 1) * (ido - 1)], self.fused)))
                     };
                     if l1 > 1 {
                         ch[i + ido * (k + l1 * m)] = v;
@@ -300,8 +335,9 @@ impl<T: Lane> CBlue<T> {
 
 impl Nested {
     /// `cfft_multipass::exec_` with `l1 > 1` or `ido > 1`: each column through the passes
-    /// on NEON lanes; an `l1 == 1` packet then applies its twiddles in scalar code.
-    fn run(&self, fwd: bool, cc: &mut [Cx<f64>], ch: &mut [Cx<f64>]) -> bool {
+    /// on vector lanes; an `l1 == 1` packet then applies its twiddles in the caller's type —
+    /// contracted only where that is fused scalar code.
+    fn run<T: Lane>(&self, fwd: bool, cc: &mut [Cx<T>], ch: &mut [Cx<T>]) -> bool {
         let (l1, ido, ip) = (self.l1, self.ido, self.ip);
         let through = |x: Vec<Cx<NoFma<f64>>>| -> Vec<Cx<f64>> {
             let mut a = x;
@@ -312,18 +348,18 @@ impl Nested {
         };
         if ido == 1 {
             for k in 0..l1 {
-                let y = through((0..ip).map(|m| lane(cc[m + ip * k])).collect());
+                let y = through((0..ip).map(|m| Cx::new(NoFma(cc[m + ip * k].r.f()), NoFma(cc[m + ip * k].i.f()))).collect());
                 for (m, v) in y.into_iter().enumerate() {
-                    ch[k + l1 * m] = v;
+                    ch[k + l1 * m] = lane(v);
                 }
             }
             true
         } else {
             assert_eq!(l1, 1, "ducc0: cfft_multipass with l1 > 1 and ido > 1");
             for i in 0..ido {
-                let y = through((0..ip).map(|m| lane(cc[i + ido * m])).collect());
+                let y = through((0..ip).map(|m| Cx::new(NoFma(cc[i + ido * m].r.f()), NoFma(cc[i + ido * m].i.f()))).collect());
                 for (m, v) in y.into_iter().enumerate() {
-                    cc[i + ido * m] = if i == 0 || m == 0 { v } else { e::smul(fwd, v, self.roots.at(self.rfct * m * i)) };
+                    cc[i + ido * m] = if i == 0 || m == 0 { lane(v) } else { e::smul(fwd, lane::<T>(v), lane(self.roots.at(self.rfct * m * i))) };
                 }
             }
             false
@@ -367,19 +403,7 @@ impl<T: Lane> CPass<T> {
             }
             CPass::Blue(b) => b.run(fwd, cc, ch),
             CPass::Seq(p) => run_seq(p, fwd, cc, ch),
-            CPass::Nested(n) => {
-                assert!(T::SCALAR, "ducc0: a packet split inside a vector pass is not ported");
-                // T is f64 here: reinterpret through the lane conversions
-                let mut a: Vec<Cx<f64>> = cc.iter().map(|c| Cx::new(c.r.f(), c.i.f())).collect();
-                let mut b: Vec<Cx<f64>> = vec![Cx::new(0.0, 0.0); a.len()];
-                let in_b = n.run(fwd, &mut a, &mut b);
-                let src = if in_b { &b } else { &a };
-                let dst = if in_b { &mut *ch } else { &mut *cc };
-                for (d, s) in dst.iter_mut().zip(src) {
-                    *d = lane(*s);
-                }
-                in_b
-            }
+            CPass::Nested(n) => n.run(fwd, cc, ch),
         }
     }
 }
@@ -392,35 +416,35 @@ fn exec_c<T: Lane>(p: &CPass<T>, fwd: bool, mut v: Vec<Cx<T>>) -> Vec<Cx<T>> {
 
 // ── real passes ───────────────────────────────────────────────────────────────
 
-enum RPass {
+enum RPass<T> {
     One,
     /// `rfftp{2,3,4,5}` and `rfftpg` (a prime < 135; `tws` its `csarr`).
-    K { ip: usize, l1: usize, ido: usize, tw: Vec<f64>, tws: Vec<f64> },
-    Blue(Box<RBlue>),
+    K { ip: usize, l1: usize, ido: usize, tw: Vec<T>, tws: Vec<T> },
+    Blue(Box<RBlue<T>>),
     /// `rfft_multipass` (`l1 == ido == 1`).
-    Seq(Vec<RPass>),
-    Complexify(Box<Complexify>),
+    Seq(Vec<RPass<T>>),
+    Complexify(Box<Complexify<T>>),
 }
 
 /// `rfftpblue`: an odd prime factor through a complex plan of its length.
-struct RBlue {
+struct RBlue<T> {
     l1: usize,
     ido: usize,
     ip: usize,
-    wa: Vec<f64>,
-    cplan: CPass<f64>,
+    wa: Vec<T>,
+    cplan: CPass<T>,
 }
 
 /// `rfftp_complexify`: a complex FFT of `n/2` and a twiddled split.
-struct Complexify {
+struct Complexify<T> {
     n: usize,
     roots: Arc<Roots>,
     rfct: usize,
-    pass: CPass<f64>,
+    pass: CPass<T>,
 }
 
 /// `rfftpass::make_pass(l1, ido, ip, roots, vectorize)`.
-fn make_rpass(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vectorize: bool) -> RPass {
+fn make_rpass<T: Lane>(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vectorize: bool) -> RPass<T> {
     if ip == 1 {
         return RPass::One;
     }
@@ -428,7 +452,7 @@ fn make_rpass(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vectorize: b
     if ip > 1000 && ip & 1 == 0 {
         let doit = (vectorize && ip & 7 == 0) || ip > 10000 || factors.iter().any(|&f| f > 5);
         if doit {
-            return RPass::Complexify(Box::new(Complexify { n: ip, roots: roots.clone(), rfct: roots.rfct(ip), pass: cplan(ip / 2) }));
+            return RPass::Complexify(Box::new(Complexify { n: ip, roots: roots.clone(), rfct: roots.rfct(ip), pass: cplan(ip / 2, roots.opt) }));
         }
     }
     if factors.len() > 1 {
@@ -438,12 +462,12 @@ fn make_rpass(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vectorize: b
     }
     let n = ip * l1 * ido;
     let rfct = roots.rfct(n);
-    let mut tw = vec![0.0; (ip - 1) * (ido - 1)];
+    let mut tw = vec![T::ZERO; (ip - 1) * (ido - 1)];
     for j in 1..ip {
         for i in 1..=(ido - 1) / 2 {
             let v = roots.at(rfct * j * l1 * i);
-            tw[(j - 1) * (ido - 1) + 2 * i - 2] = v.r;
-            tw[(j - 1) * (ido - 1) + 2 * i - 1] = v.i;
+            tw[(j - 1) * (ido - 1) + 2 * i - 2] = T::of(v.r);
+            tw[(j - 1) * (ido - 1) + 2 * i - 1] = T::of(v.i);
         }
     }
     if ip >= 135 {
@@ -451,15 +475,15 @@ fn make_rpass(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vectorize: b
     }
     let mut tws = Vec::new();
     if ip > 5 {
-        tws = vec![0.0; 2 * ip];
-        tws[0] = 1.0;
+        tws = vec![T::ZERO; 2 * ip];
+        tws[0] = T::ONE;
         let (mut i, mut ic) = (2, 2 * ip - 2);
         while i <= ic {
             let v = roots.at(i / 2 * rfct * (n / ip));
-            tws[i] = v.r;
-            tws[i + 1] = v.i;
-            tws[ic] = v.r;
-            tws[ic + 1] = -v.i;
+            tws[i] = T::of(v.r);
+            tws[i + 1] = T::of(v.i);
+            tws[ic] = T::of(v.r);
+            tws[ic + 1] = T::of(-v.i);
             i += 2;
             ic = ic.wrapping_sub(2);
         }
@@ -467,17 +491,18 @@ fn make_rpass(l1: usize, ido: usize, ip: usize, roots: &Arc<Roots>, vectorize: b
     RPass::K { ip, l1, ido, tw, tws }
 }
 
-impl RBlue {
-    fn run(&self, fwd: bool, cc: &mut [f64], ch: &mut [f64]) -> bool {
+impl<T: Lane> RBlue<T> {
+    fn run(&self, fwd: bool, cc: &mut [T], ch: &mut [T]) -> bool {
         let (l1, ido, ip) = (self.l1, self.ido, self.ip);
         let wa = |x: usize, i: usize| self.wa[i + x * (ido - 1)];
-        let mut cc2 = vec![Cx::new(0.0, 0.0); ip];
+        let zero = T::ZERO;
+        let mut cc2 = vec![Cx::new(zero, zero); ip];
         if fwd {
             let cci = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
             let chi = |a: usize, b: usize, c: usize| a + ido * (b + ip * c);
             for k in 0..l1 {
                 for m in 0..ip {
-                    cc2[m] = Cx::new(cc[cci(0, k, m)], 0.0);
+                    cc2[m] = Cx::new(cc[cci(0, k, m)], zero);
                 }
                 let res = exec_c(&self.cplan, true, cc2.clone());
                 ch[chi(0, 0, k)] = res[0].r;
@@ -517,7 +542,7 @@ impl RBlue {
             let cci = |a: usize, b: usize, c: usize| a + ido * (b + ip * c);
             let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
             for k in 0..l1 {
-                cc2[0] = Cx::new(cc[cci(0, 0, k)], 0.0);
+                cc2[0] = Cx::new(cc[cci(0, 0, k)], zero);
                 for m in 1..=ip / 2 {
                     cc2[m] = Cx::new(cc[cci(ido - 1, 2 * m - 1, k)], cc[cci(0, 2 * m, k)]);
                     cc2[ip - m] = Cx::new(cc[cci(ido - 1, 2 * m - 1, k)], -cc[cci(0, 2 * m, k)]);
@@ -558,11 +583,12 @@ impl RBlue {
     }
 }
 
-impl Complexify {
+impl<T: Lane> Complexify<T> {
     /// The packed real result, written over `cc`.
-    fn run(&self, fwd: bool, cc: &mut [f64]) {
+    fn run(&self, fwd: bool, cc: &mut [T]) {
         let n = self.n;
-        let root = |i: usize| self.roots.at(self.rfct * i);
+        let root = |i: usize| lane::<T>(self.roots.at(self.rfct * i));
+        let half = T::of(0.5);
         if fwd {
             let res = exec_c(&self.pass, true, (0..n / 2).map(|k| Cx::new(cc[2 * k], cc[2 * k + 1])).collect());
             cc[0] = res[0].r + res[0].i;
@@ -572,17 +598,17 @@ impl Complexify {
                 let t = Cx::new(res[i].i + res[xi].i, res[xi].r - res[i].r);
                 let w = root(i);
                 let (wr, wi) = (w.r, -w.i);
-                let xo = Cx::new(t.r.mul_add(wr, -(t.i * wi)), t.r.mul_add(wi, t.i * wr));
-                cc[2 * i - 1] = 0.5 * (xe.r + xo.r);
-                cc[2 * i] = 0.5 * (xe.i + xo.i);
-                cc[2 * xi - 1] = 0.5 * (xe.r - xo.r);
-                cc[2 * xi] = 0.5 * (xo.i - xe.i);
+                let xo = Cx::new(t.r.fma(wr, -(t.i * wi)), t.r.fma(wi, t.i * wr));
+                cc[2 * i - 1] = half * (xe.r + xo.r);
+                cc[2 * i] = half * (xe.i + xo.i);
+                cc[2 * xi - 1] = half * (xe.r - xo.r);
+                cc[2 * xi] = half * (xo.i - xe.i);
                 i += 1;
                 xi -= 1;
             }
             cc[n - 1] = res[0].r - res[0].i;
         } else {
-            let mut cch = vec![Cx::new(0.0, 0.0); n / 2];
+            let mut cch = vec![Cx::new(T::ZERO, T::ZERO); n / 2];
             cch[0] = Cx::new(cc[0] + cc[n - 1], cc[0] - cc[n - 1]);
             let (mut i, mut xi) = (1, n / 2 - 1);
             while i <= xi {
@@ -590,7 +616,8 @@ impl Complexify {
                 let t2 = Cx::new(cc[2 * xi - 1], -cc[2 * xi]);
                 let xe = t1.add(t2);
                 let d = t1.sub(t2);
-                let xo = cmul(d, root(i));
+                let w = root(i);
+                let xo = Cx::new(d.r.fma(w.r, -(d.i * w.i)), d.r.fma(w.i, d.i * w.r));
                 cch[i] = xe.add(Cx::new(-xo.i, xo.r));
                 cch[xi] = Cx::new(xe.r, -xe.i).add(Cx::new(xo.i, xo.r));
                 i += 1;
@@ -605,9 +632,9 @@ impl Complexify {
     }
 }
 
-impl RPass {
+impl<T: Lane> RPass<T> {
     /// One pass from `cc`; whether its result is in `ch`.
-    fn run(&self, fwd: bool, cc: &mut [f64], ch: &mut [f64]) -> bool {
+    fn run(&self, fwd: bool, cc: &mut [T], ch: &mut [T]) -> bool {
         match self {
             RPass::One => false,
             RPass::K { ip, l1, ido, tw, tws } => {
@@ -637,7 +664,7 @@ impl RPass {
             RPass::Blue(b) => b.run(fwd, cc, ch),
             RPass::Seq(passes) => {
                 // forward runs the factors last to first
-                let order: Vec<&RPass> = if fwd { passes.iter().rev().collect() } else { passes.iter().collect() };
+                let order: Vec<&RPass<T>> = if fwd { passes.iter().rev().collect() } else { passes.iter().collect() };
                 let mut in_ch = false;
                 for p in order {
                     let moved = if in_ch { p.run(fwd, ch, cc) } else { p.run(fwd, cc, ch) };
@@ -655,27 +682,55 @@ impl RPass {
     }
 }
 
-/// `pocketfft_r<double>(n, vectorize = true).exec(c, fct, fwd)` (a 1-D transform).
-fn exec_r(c: &mut Vec<f64>, fct: f64, fwd: bool) {
-    let n = c.len();
-    let plan = make_rpass(1, 1, n, &Roots::new(n), true);
-    let mut ch = vec![0.0; n];
-    if plan.run(fwd, c, &mut ch) {
-        std::mem::swap(c, &mut ch);
-    }
-    if fct != 1.0 {
-        for v in c.iter_mut() {
-            *v *= fct;
-        }
+fn opt_of(o: Options) -> Opt {
+    Opt { fused: o.contraction.fused(), tw: o.twiddles }
+}
+
+/// `norm_fct(inorm, n)` in `long double`: x87 extended for the Linux build's twiddles.
+fn norm(norm: Norm, inverse: bool, n: usize, opt: Opt) -> f64 {
+    let inorm = match (norm, inverse) {
+        (Norm::Backward, false) | (Norm::Forward, true) => 0,
+        (Norm::Ortho, _) => 1,
+        (Norm::Backward, true) | (Norm::Forward, false) => 2,
+    };
+    if opt.tw == Twiddles::Linux {
+        crate::norm_fct_as(inorm, n, true)
+    } else {
+        crate::norm_fct(inorm, n)
     }
 }
 
-/// `scipy.fft.rfft(x, n, norm)` (SciPy ≥ 1.18).
+/// `pocketfft_r<double>(n, vectorize = true).exec(c, fct, fwd)` (a 1-D transform), in the
+/// build's scalar type.
+fn exec_r(c: &mut [f64], f: f64, fwd: bool, opt: Opt) {
+    fn run<T: Lane>(c: &mut [f64], f: f64, fwd: bool, opt: Opt) {
+        let n = c.len();
+        let plan = make_rpass::<T>(1, 1, n, &Roots::new(n, opt), true);
+        let mut a: Vec<T> = c.iter().map(|&x| T::of(x)).collect();
+        let mut ch = vec![T::ZERO; n];
+        if plan.run(fwd, &mut a, &mut ch) {
+            std::mem::swap(&mut a, &mut ch);
+        }
+        let ft = T::of(f);
+        for (o, v) in c.iter_mut().zip(a) {
+            *o = if f != 1.0 { (v * ft).f() } else { v.f() };
+        }
+    }
+    if opt.fused { run::<f64>(c, f, fwd, opt) } else { run::<NoFma<f64>>(c, f, fwd, opt) }
+}
+
+/// `scipy.fft.rfft(x, n, norm)` (SciPy ≥ 1.18, this build).
 pub fn rfft(x: &[f64], n: Option<usize>, norm: Norm) -> Vec<C64> {
+    rfft_with(x, n, norm, Options::default())
+}
+
+/// [`rfft`] of the build `opt` describes.
+pub fn rfft_with(x: &[f64], n: Option<usize>, nrm: Norm, opt: Options) -> Vec<C64> {
+    let o = opt_of(opt);
     let n = n.unwrap_or(x.len());
     assert!(n > 0, "invalid number of data points (0) specified");
     let mut t = fix(x, n);
-    exec_r(&mut t, fct(norm, false, n), true);
+    exec_r(&mut t, norm(nrm, false, n, o), true, o);
     let mut out = Vec::with_capacity(n / 2 + 1);
     out.push([t[0], 0.0]);
     let mut i = 1;
@@ -689,8 +744,14 @@ pub fn rfft(x: &[f64], n: Option<usize>, norm: Norm) -> Vec<C64> {
     out
 }
 
-/// `scipy.fft.irfft(x, n, norm)` (SciPy ≥ 1.18).
+/// `scipy.fft.irfft(x, n, norm)` (SciPy ≥ 1.18, this build).
 pub fn irfft(x: &[C64], n: Option<usize>, norm: Norm) -> Vec<f64> {
+    irfft_with(x, n, norm, Options::default())
+}
+
+/// [`irfft`] of the build `opt` describes.
+pub fn irfft_with(x: &[C64], n: Option<usize>, nrm: Norm, opt: Options) -> Vec<f64> {
+    let o = opt_of(opt);
     let n = n.unwrap_or(2 * x.len().saturating_sub(1));
     assert!(n > 0, "Invalid number of data points (0) specified");
     let x = fix(x, n / 2 + 1);
@@ -706,31 +767,41 @@ pub fn irfft(x: &[C64], n: Option<usize>, norm: Norm) -> Vec<f64> {
     if i < n {
         t[i] = x[ii][0];
     }
-    exec_r(&mut t, fct(norm, true, n), false);
+    exec_r(&mut t, norm(nrm, true, n, o), false, o);
     t
 }
 
-fn c2c(x: &[C64], n: Option<usize>, norm: Norm, inverse: bool) -> Vec<C64> {
+fn c2c(x: &[C64], n: Option<usize>, nrm: Norm, inverse: bool, opt: Options) -> Vec<C64> {
+    fn run<T: Lane>(v: &[Cx<f64>], fwd: bool, f: f64, opt: Opt) -> Vec<C64> {
+        let plan = cplan::<T>(v.len(), opt);
+        let r = exec_c(&plan, fwd, v.iter().map(|&c| lane::<T>(c)).collect());
+        let ft = T::of(f);
+        r.into_iter().map(|c| if f != 1.0 { [(c.r * ft).f(), (c.i * ft).f()] } else { [c.r.f(), c.i.f()] }).collect()
+    }
+    let o = opt_of(opt);
     let n = n.unwrap_or(x.len());
     assert!(n > 0, "invalid number of data points (0) specified");
     let v: Vec<Cx<f64>> = fix(x, n).iter().map(|c| Cx::new(c[0], c[1])).collect();
-    let plan = cplan::<f64>(n);
-    let mut r = exec_c(&plan, !inverse, v);
-    let f = fct(norm, inverse, n);
-    if f != 1.0 {
-        for c in &mut r {
-            *c = c.scale(f);
-        }
-    }
-    r.into_iter().map(|c| [c.r, c.i]).collect()
+    let f = norm(nrm, inverse, n, o);
+    if o.fused { run::<f64>(&v, !inverse, f, o) } else { run::<NoFma<f64>>(&v, !inverse, f, o) }
 }
 
-/// `scipy.fft.fft(x, n, norm)` (SciPy ≥ 1.18).
+/// `scipy.fft.fft(x, n, norm)` (SciPy ≥ 1.18, this build).
 pub fn fft(x: &[C64], n: Option<usize>, norm: Norm) -> Vec<C64> {
-    c2c(x, n, norm, false)
+    c2c(x, n, norm, false, Options::default())
 }
 
-/// `scipy.fft.ifft(x, n, norm)` (SciPy ≥ 1.18).
+/// [`fft`] of the build `opt` describes.
+pub fn fft_with(x: &[C64], n: Option<usize>, norm: Norm, opt: Options) -> Vec<C64> {
+    c2c(x, n, norm, false, opt)
+}
+
+/// `scipy.fft.ifft(x, n, norm)` (SciPy ≥ 1.18, this build).
 pub fn ifft(x: &[C64], n: Option<usize>, norm: Norm) -> Vec<C64> {
-    c2c(x, n, norm, true)
+    c2c(x, n, norm, true, Options::default())
+}
+
+/// [`ifft`] of the build `opt` describes.
+pub fn ifft_with(x: &[C64], n: Option<usize>, norm: Norm, opt: Options) -> Vec<C64> {
+    c2c(x, n, norm, true, opt)
 }

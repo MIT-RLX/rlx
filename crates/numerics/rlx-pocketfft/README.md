@@ -10,6 +10,15 @@ submodule SciPy 1.17.1 pins) translated operation for operation: the FFTPACK
 passes, Bluestein, the plan choice and the two-table twiddles. No C is compiled,
 so it builds for every target, wasm32 included.
 
+**SciPy ≥ 1.18 is a different FFT.** SciPy 1.18 replaced pocketfft with ducc0's
+(`scipy.fft._duccfft`), whose planner differs (Bluestein as a pass for large prime
+factors, "complexified" even real lengths > 1000, two-packet splits above 10000 complex
+points), so from a length of ~600 on the results round apart. `ducc::{rfft, irfft, fft,
+ifft}` (and `*_with`) reproduce SciPy 1.18.1: bit-identical on 5408 cases each for the
+macOS arm64 wheel (the default) and the Linux x86-64 wheel (`Options { contraction:
+Contraction::None, twiddles: Twiddles::Linux }`, checked on every host). Pick by the
+SciPy version of the reference you match.
+
 ## Rounding options
 
 Two build choices decide the last bits, and `Options` selects both:

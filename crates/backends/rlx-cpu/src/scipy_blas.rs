@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The BLAS / LAPACK routines SciPy's compiled extensions call, by the symbols they link: on
 //! macOS the Accelerate `…$NEWLAPACK` Fortran interface with 32-bit integers (`nm -u
 //! scipy/optimize/_lbfgsb*.so`). Their results are vendor properties — Accelerate's `daxpy`
