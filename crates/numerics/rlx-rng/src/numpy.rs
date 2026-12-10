@@ -294,6 +294,13 @@ impl SeedSequence {
             words.push((e & 0xffff_ffff) as u32);
             e >>= 32;
         }
+        Self::from_words(&words)
+    }
+
+    /// `SeedSequence([a, b, ...])` over integers below 2^32: the entropy array is their
+    /// words in order (`_coerce_to_uint32_array`), so `[33, 0, 0]` is NOT the integer 33 —
+    /// `np.random.default_rng([seed, epoch, rank])` needs this form.
+    pub fn from_words(words: &[u32]) -> Self {
         let mut pool = [0u32; POOL_SIZE];
         let mut hash_const = INIT_A;
         let hashmix = |value: u32, hc: &mut u32| -> u32 {
@@ -364,7 +371,16 @@ pub struct Generator {
 impl Generator {
     /// `np.random.PCG64(seed)`.
     pub fn new(seed: u128) -> Self {
-        let w = SeedSequence::new(seed).generate_state(8);
+        Self::from_seed_sequence(&SeedSequence::new(seed))
+    }
+
+    /// `np.random.default_rng([w0, w1, ...])` (each `w` below 2^32).
+    pub fn from_words(words: &[u32]) -> Self {
+        Self::from_seed_sequence(&SeedSequence::from_words(words))
+    }
+
+    fn from_seed_sequence(ss: &SeedSequence) -> Self {
+        let w = ss.generate_state(8);
         let u64s: Vec<u64> = w
             .chunks(2)
             .map(|c| (c[1] as u64) << 32 | c[0] as u64)

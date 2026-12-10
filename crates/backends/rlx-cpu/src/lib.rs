@@ -49,6 +49,7 @@ pub mod f64_kernels;
 pub mod geev;
 // the exact Accelerate symbols NumPy / SciPy call ($NEWLAPACK$ILP64 / $NEWLAPACK)
 pub mod numpy_blas;
+pub mod scipy_blas;
 // the OpenBLAS (Haswell) kernels and LAPACK NumPy/SciPy run on the Linux reference
 pub use expand::{NO_THUNK_ARM, expand_cpu_nop_fused, prepare_graph_for_thunks};
 pub use rlx_linux_ref::lapack as numpy_lapack;

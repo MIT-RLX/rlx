@@ -1,0 +1,26 @@
+[package]
+name = "rlx-lbfgsb"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description = "SciPy's L-BFGS-B (scipy.optimize, the C translation in SciPy 1.15+) reproduced bit-for-bit: the same algorithm, FMA contraction and BLAS calls"
+authors.workspace      = true
+license.workspace      = true
+keywords = ["scipy", "lbfgsb", "optimization", "parity"]
+categories = ["science", "mathematics"]
+repository.workspace   = true
+documentation.workspace = true
+
+[lib]
+name = "rlx_lbfgsb"
+path = "src/lib.rs"
+
+[dependencies]
+# SciPy's BLAS / LAPACK symbols (Accelerate `$NEWLAPACK` on macOS)
+rlx-cpu = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = "1"

@@ -183,6 +183,102 @@ fn logf(x: f32) -> f32 {
 }
 
 impl RandomState {
+    /// `at::uniform_real_distribution<double>(0, 1)`: 53 bits of [`Self::random64`].
+    pub fn uniform_double(&mut self) -> f64 {
+        (self.random64() & ((1u64 << 53) - 1)) as f64 * (2f64).powi(-53)
+    }
+
+    /// One element of `torch.binomial(count, prob)` on float32 CPU tensors
+    /// (`_s_binomial_cpu` → `sample_binomial<float, double>`): BTRS when the mean of the
+    /// smaller tail is at least 10, else inversion by geometric gaps; `float` arithmetic
+    /// where ATen's `scalar_t` is float, `double` where it is `accscalar_t`.
+    pub fn binomial_f32(&mut self, count: f32, prob: f32) -> f32 {
+        if count <= 0.0 || prob <= 0.0 {
+            0.0
+        } else if prob >= 1.0 {
+            count
+        } else if prob <= 0.5 {
+            if count * prob >= 10.0 {
+                self.btrs(count, prob)
+            } else {
+                self.binomial_inversion(count, prob)
+            }
+        } else if prob <= 1.0 {
+            let q = 1.0 - prob;
+            if count * q >= 10.0 {
+                count - self.btrs(count, q)
+            } else {
+                count - self.binomial_inversion(count, q)
+            }
+        } else {
+            f32::NAN
+        }
+    }
+
+    fn binomial_inversion(&mut self, count: f32, prob: f32) -> f32 {
+        let mut geom_sum = 0f64;
+        let mut num_geom = 0f32;
+        let logprob = (-(prob as f64)).ln_1p();
+        loop {
+            let u = self.uniform_double();
+            let geom = (u.ln() / logprob).ceil();
+            geom_sum += geom;
+            if geom_sum > count as f64 {
+                break;
+            }
+            num_geom += 1.0;
+        }
+        num_geom
+    }
+
+    fn btrs(&mut self, count: f32, prob: f32) -> f32 {
+        fn tail(k: f64) -> f64 {
+            const T: [f64; 10] = [
+                0.0810614667953272, 0.0413406959554092, 0.0276779256849983, 0.02079067210376509, 0.0166446911898211,
+                0.0138761288230707, 0.0118967099458917, 0.0104112652619720, 0.00925546218271273, 0.00833056343336287,
+            ];
+            if k <= 9.0 {
+                return T[k as usize];
+            }
+            let kp1sq = (k + 1.0) * (k + 1.0);
+            (1.0 / 12.0 - (1.0 / 360.0 - 1.0 / 1260.0 / kp1sq) / kp1sq) / (k + 1.0)
+        }
+        // `count * prob * (1 - prob)` and the rest of the scalar_t (float) products
+        let stddev = ((count * prob * (1.0 - prob)) as f64).sqrt();
+        let b = 1.15 + 2.53 * stddev;
+        let a = -0.0873 + 0.0248 * b + 0.01 * prob as f64;
+        let c = (count * prob) as f64 + 0.5;
+        let v_r = 0.92 - 4.2 / b;
+        let r = (prob / (1.0 - prob)) as f64;
+        let alpha = (2.83 + 5.1 / b) * stddev;
+        let m = (((count + 1.0) * prob) as f64).floor();
+        let n = count as f64;
+        loop {
+            let u = self.uniform_double() - 0.5;
+            let mut v = self.uniform_double();
+            let us = 0.5 - u.abs();
+            let k = ((2.0 * a / us + b) * u + c).floor() as f32;
+            if k < 0.0 || k > count {
+                continue;
+            }
+            if us >= 0.07 && v <= v_r {
+                return k;
+            }
+            v = (v * alpha / (a / (us * us) + b)).ln();
+            let kd = k as f64;
+            let upper = (m + 0.5) * ((m + 1.0) / (r * (n - m + 1.0))).ln()
+                + ((count + 1.0) as f64) * ((n - m + 1.0) / ((count - k) as f64 + 1.0)).ln()
+                + (kd + 0.5) * (r * ((count - k) as f64 + 1.0) / (kd + 1.0)).ln()
+                + tail(m)
+                + tail(n - m)
+                - tail(kd)
+                - tail((count - k) as f64);
+            if v <= upper {
+                return k;
+            }
+        }
+    }
+
     /// ATen `CPUGeneratorImpl::random64`: two 32-bit draws, high word first.
     pub fn random64(&mut self) -> u64 {
         let hi = self.genrand_u32() as u64;
@@ -467,5 +563,41 @@ mod tensor_init_tests {
             hex(&g.uniform_tensor_f32(3, -1.0, 1.0)),
             ["3c659180", "bec72900", "3f0c2a7a"]
         );
+    }
+
+    /// `torch.binomial` on seeded generators (torch 2.15, float32 tensors): both BTRS
+    /// branches, inversion on both sides, the degenerate cases, and vector_quantize_pytorch's
+    /// `sample_multinomial` split.
+    #[test]
+    fn binomial_matches_torch() {
+        let mut g = RandomState::new(7);
+        let cases: [(f32, f32, [u32; 6]); 10] = [
+            (512.0, 0.5, [248, 270, 276, 249, 265, 234]),
+            (512.0, 0.37, [177, 175, 195, 206, 190, 194]),
+            (300.0, 0.02, [3, 7, 5, 14, 6, 10]),
+            (13.0, 0.4, [6, 6, 6, 10, 6, 4]),
+            (512.0, 0.93, [473, 476, 475, 474, 477, 479]),
+            (20.0, 0.97, [19, 18, 20, 20, 20, 19]),
+            (1000.0, 0.011, [12, 12, 11, 14, 7, 8]),
+            (512.0, 1.0, [512; 6]),
+            (0.0, 0.5, [0; 6]),
+            (7.0, 0.0, [0; 6]),
+        ];
+        for (c, p, want) in cases {
+            let got: Vec<u32> = (0..6).map(|_| g.binomial_f32(c, p) as u32).collect();
+            assert_eq!(got, want, "binomial({c}, {p})");
+        }
+        let mut g = RandomState::new(33);
+        let sizes = [37f32, 1200.0, 5.0, 800.0];
+        let sum: f32 = sizes.iter().sum();
+        let (mut total, mut rem, mut res) = (512f32, 1f32, Vec::new());
+        for (i, s) in sizes.iter().enumerate() {
+            let p = s / sum;
+            let x = if i < 3 { g.binomial_f32(total, p / rem) } else { total };
+            res.push(x as u32);
+            total -= x;
+            rem -= p;
+        }
+        assert_eq!(res, [11, 279, 0, 222]);
     }
 }

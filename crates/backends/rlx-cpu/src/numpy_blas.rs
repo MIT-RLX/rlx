@@ -392,6 +392,55 @@ pub fn dgelsd_scipy(
     crate::blas::dgelsd_solve(a, b, m, n, nrhs, cond, x)
 }
 
+/// `np.linalg.inv(a)` as NumPy calls it: `dgesv$NEWLAPACK$ILP64` on `a` (n×n, row-major, copied
+/// to Fortran order) with the identity as its `n` right-hand sides. Returns the row-major
+/// inverse or LAPACK's `info`. Without Accelerate each column goes through [`dgesv_numpy`].
+pub fn inv_numpy(a: &[f64], n: usize) -> Result<Vec<f64>, i64> {
+    trace(|| format!("dgesv inv n={n}"));
+    #[cfg(rlx_cpu_blas_accelerate)]
+    if !crate::config::portable() {
+        let mut a_col = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                a_col[i + j * n] = a[i * n + j];
+            }
+        }
+        let mut b = vec![0.0f64; n * n];
+        for i in 0..n {
+            b[i + i * n] = 1.0;
+        }
+        let (nn, ld) = (n as i64, n.max(1) as i64);
+        let mut ipiv = vec![0i64; n.max(1)];
+        let mut info = 0i64;
+        unsafe {
+            np_dgesv(
+                &nn,
+                &nn,
+                a_col.as_mut_ptr(),
+                &ld,
+                ipiv.as_mut_ptr(),
+                b.as_mut_ptr(),
+                &ld,
+                &mut info,
+            )
+        };
+        if info != 0 {
+            return Err(info);
+        }
+        // Fortran column j of B is column j of the inverse
+        return Ok((0..n * n).map(|k| b[(k / n) + (k % n) * n]).collect());
+    }
+    let mut out = vec![0.0f64; n * n];
+    for j in 0..n {
+        let e: Vec<f64> = (0..n).map(|i| f64::from(u8::from(i == j))).collect();
+        let x = dgesv_numpy(a, &e, n)?;
+        for i in 0..n {
+            out[i * n + j] = x[i];
+        }
+    }
+    Ok(out)
+}
+
 /// `np.linalg.solve(a, b)` for one right-hand side as NumPy calls it: `a` (n×n,
 /// row-major) copied to Fortran order, `dgesv$NEWLAPACK$ILP64`. Returns `x` or LAPACK's
 /// `info` (> 0: singular).
