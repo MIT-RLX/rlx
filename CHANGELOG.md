@@ -25,6 +25,11 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-cuda` / `rlx-gpu-kernels`: split-N `k=16` top-k, capture-safe
+  grouped GGUF small-M GEMV (`dequant_matmul_gguf_gemv_rows_id` + NVFP4),
+  and `[private | shared]` VMM layout.** Keeps activations below 16 GiB
+  u32 offsets while shared GGUF weights sit above, and eliminates host
+  counting-sort readback on grouped MoE verify blocks.
 - **`rlx-metal`: AOT `.metallib` build with cryptex fallback, `q5k_mv_routed_f32_sg`
   and `bf16_mm_f32_sg` kernels, `alloc_shared_no_zero`, and `RLX_METAL_THUNK_SHAPES`.**
   Compiles `dequant_gguf.msl` at build time with macOS 27.2+ cryptex toolchain

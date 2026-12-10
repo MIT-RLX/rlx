@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use crate::gguf_host::scheme_from_id;
 use crate::kernels::{
-    dequant_gguf_kernel, dequant_matmul_gguf_g8_gemv_kernel, dequant_matmul_gguf_kernel,
+    dequant_gguf_kernel, dequant_matmul_gguf_g8_gemv_kernel,
+    dequant_matmul_gguf_gemv_rows_id_kernel, dequant_matmul_gguf_kernel,
     dequant_matmul_gguf_q1_gemv_kernel, dequant_matmul_gguf_q2_gemv_kernel,
     dequant_matmul_gguf_q4k_gemv_kernel, dequant_matmul_gguf_q4k_gemv_warp_kernel,
     matmul_bt_kernel, matmul_bt_tma_kernel,
@@ -80,9 +81,12 @@ pub fn dequant_gguf_scratch_bytes(graph: &Graph) -> usize {
             let m = in_shape.dim(in_shape.rank() - 2).unwrap_static();
             let k = in_shape.dim(in_shape.rank() - 1).unwrap_static();
             let n = node.shape.dim(node.shape.rank() - 1).unwrap_static();
+            let scheme_id = crate::gguf_host::gguf_scheme_id(*scheme);
+            if gguf_grouped_small_m_supported(scheme_id, m, k) {
+                continue;
+            }
             // dequant slab + packed input + packed output (bytes).
             max = max.max(k * n * 4 + m * k * 4 + m * n * 4);
-            let _ = scheme;
         }
     }
     max
@@ -112,6 +116,109 @@ pub fn gguf_fused_gemv_m1_supported(scheme_id: u32, m: usize, k: usize) -> bool 
         30 | 31 => k.is_multiple_of(128),
         1 => gguf_gemv_elem_enabled() && k.is_multiple_of(256),
         _ => false,
+    }
+}
+
+/// Rows **one launch** of the grouped small-m GEMV decodes (`GGUF_GEMV_ID_ROWS`).
+pub const GGUF_GROUPED_GEMV_ROWS_MAX: usize = 16;
+
+/// Most activation rows covered by the chunked grouped small-m GEMV.
+pub const ADA_MOE_MAX_ROWS: usize = 128;
+
+/// Whether the grouped small-m GEMV covers `m` rows of this scheme without a
+/// host counting-sort readback or `[k, n]` dequant slab.
+pub fn gguf_grouped_small_m_supported(scheme_id: u32, m: usize, k: usize) -> bool {
+    (1..=ADA_MOE_MAX_ROWS).contains(&m)
+        && match scheme_id {
+            20 => k.is_multiple_of(32),
+            11 => k.is_multiple_of(64),
+            30 | 31 => k.is_multiple_of(128),
+            0..=2 => k.is_multiple_of(256),
+            _ => false,
+        }
+}
+
+/// The launches one grouped small-m GEMV issues, in order, without allocating:
+/// `(rows, x_byte_off, idx_byte_off, out_byte_off)` per launch.
+#[inline]
+pub fn grouped_small_m_launches(
+    m: usize,
+    k: usize,
+    n: usize,
+    x_byte_off: usize,
+    idx_byte_off: usize,
+    out_byte_off: usize,
+) -> impl Iterator<Item = (usize, usize, usize, usize)> {
+    let mut start = 0usize;
+    std::iter::from_fn(move || {
+        if start >= m {
+            return None;
+        }
+        let rows = (m - start).min(GGUF_GROUPED_GEMV_ROWS_MAX);
+        let launch = (
+            rows,
+            x_byte_off + start * k * 4,
+            idx_byte_off + start * 4,
+            out_byte_off + start * n * 4,
+        );
+        start += rows;
+        Some(launch)
+    })
+}
+
+/// Capture-safe grouped MoE GEMV for `m <= ADA_MOE_MAX_ROWS` rows: zero D2H,
+/// zero H2D, no host counting-sort plan.
+#[allow(clippy::too_many_arguments)]
+pub fn run_dequant_grouped_matmul_gguf_small_m(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    buffer: &mut CudaSlice<f32>,
+    m: usize,
+    k: usize,
+    n: usize,
+    num_experts: usize,
+    scheme_id: u32,
+    x_byte_off: usize,
+    w_byte_off: usize,
+    idx_byte_off: usize,
+    out_byte_off: usize,
+) {
+    debug_assert!(gguf_grouped_small_m_supported(scheme_id, m, k));
+    let scheme = scheme_from_id(scheme_id);
+    let slab_bytes = slab_bytes_for(scheme, k, n);
+    let kernel = dequant_matmul_gguf_gemv_rows_id_kernel(ctx);
+    let (n_u, k_u) = (n as u64, k as u64);
+    let w_u = w_byte_off as u64;
+    let slab_u = slab_bytes as u64;
+    let cfg = LaunchConfig {
+        grid_dim: ((n as u32).div_ceil(8), num_experts as u32, 1),
+        block_dim: (256u32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    for (rows, x_off, idx_off, out_off) in
+        grouped_small_m_launches(m, k, n, x_byte_off, idx_byte_off, out_byte_off)
+    {
+        let m_u = rows as u64;
+        let x_u = (x_off / 4) as u64;
+        let out_u = (out_off / 4) as u64;
+        let ids_u = (idx_off / 4) as u64;
+        let mut launcher = stream.launch_builder(&kernel.function);
+        launcher
+            .arg(&mut *buffer)
+            .arg(&m_u)
+            .arg(&n_u)
+            .arg(&k_u)
+            .arg(&x_u)
+            .arg(&w_u)
+            .arg(&out_u)
+            .arg(&scheme_id)
+            .arg(&ids_u)
+            .arg(&slab_u);
+        unsafe {
+            launcher
+                .launch(cfg)
+                .expect("rlx-cuda: grouped gguf small-m gemv launch failed");
+        }
     }
 }
 
@@ -781,4 +888,79 @@ pub fn run_dequant_grouped_matmul_gguf_gpu(
             &mut buffer.slice_mut(out_f32_off..out_f32_off + m * n),
         )
         .expect("rlx-cuda: grouped gguf out htod failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rlx_ir::quant::QuantScheme;
+    use rlx_ir::{DType, Shape};
+
+    fn grouped_moe(m: usize, scheme: QuantScheme, n: usize, k: usize, e: usize) -> Graph {
+        let mut g = Graph::new("moe");
+        let x = g.add_node(
+            Op::Input { name: "x".into() },
+            vec![],
+            Shape::new(&[1, m, k], DType::F32),
+        );
+        let block_bytes = scheme.gguf_block_bytes() as usize;
+        let block_elems = scheme.gguf_block_size() as usize;
+        let wbytes = (k * n / block_elems) * block_bytes * e;
+        let w = g.add_node(
+            Op::Param {
+                name: "blk.0.ffn_gate_exps.weight".into(),
+            },
+            vec![],
+            Shape::new(&[wbytes], DType::U8),
+        );
+        let idx = g.add_node(
+            Op::Input { name: "idx".into() },
+            vec![],
+            Shape::new(&[1, m], DType::F32),
+        );
+        let out = g.add_node(
+            Op::DequantGroupedMatMul { scheme },
+            vec![x, w, idx],
+            Shape::new(&[1, m, n], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+        g
+    }
+
+    #[test]
+    fn grouped_small_m_chunks_a_wide_block_into_16_row_launches() {
+        let (k, n) = (2304usize, 1152usize);
+        let launches: Vec<(usize, usize, usize, usize)> =
+            grouped_small_m_launches(64, k, n, 0, 0, 0).collect();
+        assert_eq!(launches.len(), 4);
+        for (i, &(rows, x, idx, out)) in launches.iter().enumerate() {
+            assert_eq!(rows, GGUF_GROUPED_GEMV_ROWS_MAX);
+            assert_eq!(x, i * k * GGUF_GROUPED_GEMV_ROWS_MAX * 4);
+            assert_eq!(idx, i * GGUF_GROUPED_GEMV_ROWS_MAX * 4);
+            assert_eq!(out, i * n * GGUF_GROUPED_GEMV_ROWS_MAX * 4);
+        }
+        let ragged: Vec<(usize, usize, usize, usize)> =
+            grouped_small_m_launches(24, k, n, 0, 0, 0).collect();
+        assert_eq!(ragged.iter().map(|l| l.0).collect::<Vec<_>>(), vec![16, 8]);
+        assert_eq!(grouped_small_m_launches(0, k, n, 0, 0, 0).count(), 0);
+    }
+
+    #[test]
+    fn wide_grouped_blocks_plan_no_slab_and_cover_mixed_schemes() {
+        let (k, n, e) = (2304usize, 1152usize, 4usize);
+        for (scheme, id) in [
+            (QuantScheme::GgufQ4K, 0u32),
+            (QuantScheme::GgufQ6K, 2),
+            (QuantScheme::GgufQ8_0, 20),
+            (QuantScheme::GgufNVFP4, 11),
+        ] {
+            assert_eq!(crate::gguf_host::gguf_scheme_id(scheme), id);
+            assert!(gguf_grouped_small_m_supported(id, 64, k));
+            assert_eq!(
+                dequant_gguf_scratch_bytes(&grouped_moe(64, scheme, n, k, e)),
+                0
+            );
+        }
+        assert!(!gguf_grouped_small_m_supported(0, ADA_MOE_MAX_ROWS + 1, k));
+    }
 }

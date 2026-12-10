@@ -886,6 +886,18 @@ kernel_cache!(CUM_SCAN, cum_scan_kernel, CUM_SCAN_CU, "cum_scan");
 kernel_cache!(CUMSCAN_ROW, cumscan_row_kernel, CUM_SCAN_CU, "cumscan_row");
 kernel_cache!(TOPK, topk_kernel, TOPK_CU, "topk");
 kernel_cache!(
+    TOPK_SPLIT_P1,
+    topk_split_p1_kernel,
+    TOPK_CU,
+    "topk_split_p1"
+);
+kernel_cache!(
+    TOPK_SPLIT_P2,
+    topk_split_p2_kernel,
+    TOPK_CU,
+    "topk_split_p2"
+);
+kernel_cache!(
     GROUPED_MATMUL,
     grouped_matmul_kernel,
     GROUPED_MATMUL_CU,
@@ -1029,6 +1041,12 @@ kernel_cache!(
     dequant_matmul_gguf_gemv_rows_kernel,
     DEQUANT_MATMUL_GGUF_CU,
     "dequant_matmul_gguf_gemv_rows"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_ID,
+    dequant_matmul_gguf_gemv_rows_id_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_id"
 );
 kernel_cache!(
     DEQUANT_MATMUL_GGUF_Q4K_GEMV,

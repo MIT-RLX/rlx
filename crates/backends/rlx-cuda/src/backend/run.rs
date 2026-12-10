@@ -48,8 +48,8 @@ use crate::kernels::{
     sample_kernel, sample_row_kernel, scatter_add_acc_kernel, scatter_add_zero_kernel,
     scatter_elements_kernel, scatter_nd_reduce_kernel, selective_scan_kernel, slice_kernel,
     softmax_cross_entropy_backward_kernel, softmax_cross_entropy_kernel,
-    softmax_cross_entropy_with_logits_kernel, softmax_kernel, topk_kernel, transpose_kernel,
-    umap_knn_topk_kernel, unary_kernel, where_kernel,
+    softmax_cross_entropy_with_logits_kernel, softmax_kernel, topk_kernel, topk_split_p1_kernel,
+    topk_split_p2_kernel, transpose_kernel, umap_knn_topk_kernel, unary_kernel, where_kernel,
 };
 use cudarc::cublas::{CudaBlas, sys as cublas_sys};
 use cudarc::cublaslt::{result as cublaslt_result, sys as cublaslt_sys};
@@ -3402,24 +3402,74 @@ impl CudaExecutable {
                     k,
                     in_off,
                     out_off,
+                    scratch_ptr,
                 } => {
-                    let kernel = topk_kernel(&self.ctx);
-                    // One block of 256 (`TOPK_BLOCK` in topk.cu) per row.
-                    let cfg = LaunchConfig {
-                        grid_dim: ((*outer).max(1), 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    let mut launcher = stream.launch_builder(&kernel.function);
-                    launcher
-                        .arg(self.arena.f32_buf_mut())
-                        .arg(outer)
-                        .arg(inner)
-                        .arg(k)
-                        .arg(in_off)
-                        .arg(out_off);
-                    unsafe {
-                        launcher.launch(cfg).expect("rlx-cuda: topk launch failed");
+                    if *scratch_ptr == 0 {
+                        let kernel = topk_kernel(&self.ctx);
+                        let cfg = LaunchConfig {
+                            grid_dim: ((*outer).max(1), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(outer)
+                            .arg(inner)
+                            .arg(k)
+                            .arg(in_off)
+                            .arg(out_off);
+                        unsafe {
+                            launcher.launch(cfg).expect("rlx-cuda: topk launch failed");
+                        }
+                    } else {
+                        let sp: u64 = *scratch_ptr;
+                        {
+                            let p1 = topk_split_p1_kernel(&self.ctx);
+                            let cfg = LaunchConfig {
+                                grid_dim: (
+                                    crate::topk_split::TOPK_SPLIT_BLOCKS,
+                                    (*outer).max(1),
+                                    1,
+                                ),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            };
+                            let mut launcher = stream.launch_builder(&p1.function);
+                            launcher
+                                .arg(self.arena.f32_buf_mut())
+                                .arg(&sp)
+                                .arg(outer)
+                                .arg(inner)
+                                .arg(in_off);
+                            unsafe {
+                                launcher
+                                    .launch(cfg)
+                                    .expect("rlx-cuda: topk split pass 1 launch failed");
+                            }
+                        }
+                        {
+                            let p2 = topk_split_p2_kernel(&self.ctx);
+                            let cfg = LaunchConfig {
+                                grid_dim: ((*outer).max(1), 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            };
+                            let mut launcher = stream.launch_builder(&p2.function);
+                            launcher
+                                .arg(self.arena.f32_buf_mut())
+                                .arg(&sp)
+                                .arg(outer)
+                                .arg(inner)
+                                .arg(k)
+                                .arg(in_off)
+                                .arg(out_off);
+                            unsafe {
+                                launcher
+                                    .launch(cfg)
+                                    .expect("rlx-cuda: topk split pass 2 launch failed");
+                            }
+                        }
                     }
                 }
                 Step::GroupedMatmul {
@@ -3987,7 +4037,26 @@ impl CudaExecutable {
                     out_byte_off,
                 } => {
                     let use_gpu = self.dequant_scratch_off > 0;
-                    if use_gpu {
+                    if crate::gguf_gpu::gguf_grouped_small_m_supported(
+                        *scheme_id,
+                        *m as usize,
+                        *k as usize,
+                    ) {
+                        crate::gguf_gpu::run_dequant_grouped_matmul_gguf_small_m(
+                            &self.ctx,
+                            &stream,
+                            self.arena.f32_buf_mut(),
+                            *m as usize,
+                            *k as usize,
+                            *n as usize,
+                            *num_experts as usize,
+                            *scheme_id,
+                            *x_byte_off as usize,
+                            *w_byte_off as usize,
+                            *idx_byte_off as usize,
+                            *out_byte_off as usize,
+                        );
+                    } else if use_gpu {
                         crate::gguf_gpu::run_dequant_grouped_matmul_gguf_gpu(
                             &self.ctx,
                             &stream,

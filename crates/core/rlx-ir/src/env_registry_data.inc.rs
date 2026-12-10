@@ -7868,6 +7868,15 @@
         layer: EnvLayer::Backend("metal"),
     },
     EnvVarEntry {
+        name: "RLX_TOPK_SPLIT",
+        group: "cuda",
+        summary: "Enable two-pass split-N top-k (k=16) kernel on wide rows (0 disables)",
+        kind: EnvKind::BoolOr { default: true },
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("cuda"),
+    },
+    EnvVarEntry {
         name: "RLX_WSP_EXE",
         group: "misc",
         summary: "Path of the rlx-wsp executable for job workers when this process is not rlx-wsp (tests)",

@@ -2488,12 +2488,18 @@ impl CudaExecutable {
                         .map(|d| d.unwrap_static() as u32)
                         .product::<u32>()
                         .max(1);
+                    let scratch_ptr = if crate::topk_split::split_enabled(outer, inner, *k as u32) {
+                        crate::topk_split::ensure_scratch(&ctx)
+                    } else {
+                        0
+                    };
                     schedule.push(Step::TopK {
                         outer,
                         inner,
                         k: *k as u32,
                         in_off: elem_off_u32(arena.offset(in_id)),
                         out_off: elem_off_u32(arena.offset(node.id)),
+                        scratch_ptr,
                     });
                 }
                 Op::GroupedMatMul => {

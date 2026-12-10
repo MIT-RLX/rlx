@@ -563,6 +563,8 @@ pub(crate) enum Step {
         k: u32,
         in_off: u32,
         out_off: u32,
+        /// Split-N form (`k = 16` over a wide row): device scratch pointer, or `0`.
+        scratch_ptr: u64,
     },
     GroupedMatmul {
         m: u32,
@@ -2140,6 +2142,13 @@ impl Step {
     /// False when the step performs host-side work or stream sync during dispatch.
     pub fn graph_capture_safe(&self, rng_on_device: bool) -> bool {
         match self {
+            Step::DequantGroupedMatmulGguf { m, k, scheme_id, .. } => {
+                crate::gguf_gpu::gguf_grouped_small_m_supported(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                )
+            }
             Step::Im2ColHost { use_gpu, .. }
             | Step::Fft { use_gpu, .. }
             | Step::GatedDeltaNet { use_gpu, .. } => *use_gpu,
@@ -2151,9 +2160,7 @@ impl Step {
             // replays a stale seed (eager re-reads the policy every run).
             Step::RngNormal { .. } | Step::RngUniform { .. } => rng_on_device,
             Step::Llada2GroupLimitedGate { .. }
-            // `gguf_gpu::run_dequant_grouped_matmul_gguf_gpu` syncs the stream
-            // and reads `x`/`idx` D2H for host expert sorting; `MlxHost` runs on CPU.
-            | Step::DequantGroupedMatmulGguf { .. }
+            // `MlxHost` runs on CPU.
             | Step::DequantGroupedMatmulMlxHost { .. }
             | Step::MsDeformAttnHost { .. }
             | Step::CustomHost { .. }
@@ -4224,6 +4231,28 @@ mod graph_capture_tests {
         };
         assert!(!step.graph_capture_safe(true));
         assert!(!step.graph_capture_safe(false));
+    }
+
+    #[test]
+    fn wide_grouped_moe_is_capture_safe_for_every_packed_scheme() {
+        let grouped = |m: u32, k: u32, scheme_id: u32| Step::DequantGroupedMatmulGguf {
+            m,
+            k,
+            n: 1152,
+            num_experts: 4,
+            scheme_id,
+            x_byte_off: 0,
+            w_byte_off: 0,
+            idx_byte_off: 0,
+            out_byte_off: 0,
+        };
+        let k = 2304u32;
+        for scheme_id in [0u32, 1, 2, 11, 20, 30, 31] {
+            assert!(grouped(64, k, scheme_id).graph_capture_safe(false));
+        }
+        assert!(grouped(1, k, 0).graph_capture_safe(false));
+        assert!(!grouped(129, k, 0).graph_capture_safe(false));
+        assert!(!grouped(64, k, 24).graph_capture_safe(false));
     }
 
     #[test]

@@ -68,6 +68,7 @@ pub mod im2col_host {
 }
 pub mod iq_grid;
 pub mod kernels;
+mod topk_split;
 pub mod vmath;
 pub mod llada2_gate_host {
     pub use super::host_ops::run_llada2_group_limited_gate;

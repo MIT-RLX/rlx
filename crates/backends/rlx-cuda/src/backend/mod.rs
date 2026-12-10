@@ -353,6 +353,7 @@ impl CudaExecutable {
     }
 
     /// In-arena f32 copy (element offsets into the unified arena buffer).
+    /// Uses `cuMemcpyDtoDAsync` so >16 GiB byte offsets work cleanly.
     fn copy_arena_f32_range(
         ctx: &Arc<CudaContext>,
         stream: &Arc<cudarc::driver::CudaStream>,
@@ -364,20 +365,16 @@ impl CudaExecutable {
         if n == 0 || src_off == dst_off {
             return;
         }
-        let kernel = copy_kernel(ctx);
-        let count = n as u32;
-        let src = src_off as u32;
-        let dst = dst_off as u32;
-        let (grid, block) = dispatch_grid_1d(count, 64);
-        let cfg = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (block, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut launcher = stream.launch_builder(&kernel.function);
-        launcher.arg(buffer).arg(&count).arg(&src).arg(&dst);
+        let _ = ctx.bind_to_thread();
+        let (base, _rec) = cudarc::driver::DevicePtr::device_ptr(&*buffer, stream);
+        let bytes = n * std::mem::size_of::<f32>();
         unsafe {
-            let _ = launcher.launch(cfg);
+            let _ = cudarc::driver::result::memcpy_dtod_async(
+                base + (dst_off * 4) as u64,
+                base + (src_off * 4) as u64,
+                bytes,
+                stream.cu_stream(),
+            );
         }
     }
 
