@@ -383,13 +383,9 @@ impl MetalExecutable {
                 if crate::thunk_profile::shapes_enabled() {
                     let s = match &self.schedule.thunks[i] {
                         crate::thunk::Thunk::DequantMatMulGguf {
-                            m,
-                            k_dim,
-                            n,
-                            scheme,
-                            ..
+                            m, k, n, scheme, ..
                         } => {
-                            format!("dq_mm({scheme:?}, m={m}, k={k_dim}, n={n})")
+                            format!("dq_mm({scheme:?}, m={m}, k={k}, n={n})")
                         }
                         crate::thunk::Thunk::DequantGroupedMatMulGguf {
                             m,
