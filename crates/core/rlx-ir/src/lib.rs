@@ -266,6 +266,8 @@ pub mod text;
 #[cfg(feature = "std")]
 pub mod variant;
 pub mod verify;
+#[cfg(feature = "std")]
+pub mod vram_sysfs;
 
 #[cfg(feature = "std")]
 pub use ad::AdPipelineStage;
@@ -418,3 +420,9 @@ pub use rf::{
 pub use shape::{Dim, DimBinding, Shape, ada_modulation_launch, ada_modulation_lead_pack};
 #[cfg(feature = "std")]
 pub use variant::{ModelPhase, ModelVariant};
+#[cfg(feature = "std")]
+pub use vram_sysfs::{
+    DEFAULT_SYSFS_PCI_DEVICES, PciBdf, SysfsVramInfo, compute_vram_budget_bytes,
+    compute_vram_cap_fraction, physical_free_bytes, read_vram_at_dir, read_vram_for_bdf,
+    read_vram_for_pci,
+};
