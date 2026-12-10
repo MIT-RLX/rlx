@@ -931,6 +931,12 @@ extern "C" __global__ void dequant_matmul_gguf_gemv_rows_id(
             int e = (int)f;
             take[r] = (e >= 0) && ((unsigned long long)e == expert);
             any = any || take[r];
+            // No expert block claims a row routed outside `[0, gridDim.y)`;
+            // zero it so the output doesn't keep the previous run's values.
+            if (expert == 0ull && lane == 0u && j < n
+                && (e < 0 || (unsigned int)e >= gridDim.y)) {
+                arena[out_off + (unsigned long long)r * n + j] = 0.0f;
+            }
         }
     }
     if (!any) return;
@@ -948,12 +954,13 @@ extern "C" __global__ void dequant_matmul_gguf_gemv_rows_id(
         comp[r] = 0.0f;
     }
     if (j < n) {
-        unsigned long long w_expert = w_word + (expert * slab_bytes) / 4ull;
-        unsigned long long row_base = j * row_bytes;
+        // Expert offset in bytes: a slab need not be a whole number of words
+        // (Q8_0 rows are 34 B each), and `rd8` / `rd_byte` take the remainder.
+        unsigned long long row_base = expert * slab_bytes + j * row_bytes;
         bool x4 = (x_off & 3ull) == 0ull && (k & 3ull) == 0ull;
         for (unsigned long long e0 = (unsigned long long)lane * 8ull; e0 < k; e0 += 256ull) {
             float w[8];
-            gguf_load8(arena, w_expert, row_base, scheme_id, e0, w);
+            gguf_load8(arena, w_word, row_base, scheme_id, e0, w);
             #pragma unroll
             for (unsigned int r = 0u; r < GGUF_GEMV_ID_ROWS; r++) {
                 if (take[r]) {

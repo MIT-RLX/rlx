@@ -88,7 +88,9 @@ impl MetalDevice {
             .new_buffer(bytes as u64, MTLResourceOptions::StorageModeShared);
         if bytes > 0 && buf.contents().is_null() {
             panic!(
-                "rlx-metal: failed to allocate a {:.2} GB shared buffer                  (maxBufferLength {:.2} GB, likely out of free RAM).                  Lower the stage size or shard the arena.",
+                "rlx-metal: failed to allocate a {:.2} GB shared buffer \
+                 (maxBufferLength {:.2} GB, likely out of free RAM). \
+                 Lower the stage size or shard the arena.",
                 bytes as f64 / 1e9,
                 self.device.max_buffer_length() as f64 / 1e9,
             );

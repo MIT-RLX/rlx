@@ -172,6 +172,9 @@ native-gpu-fft = ["rlx-metal?/native-gpu-fft", "rlx-wgpu?/native-gpu-fft"]
 rocm = ["cpu", "dep:rlx-rocm"]
 # RCCL device collectives for ROCm groups (`device_collectives::init`).
 rccl = ["rocm", "rlx-rocm/rccl"]
+# Opt-in backend options (see the backend crate's Cargo.toml).
+rocm-hipblaslt-lt-cache = ["rocm", "rlx-rocm/hipblaslt-lt-cache"]
+metal-aot-metallib = ["metal", "rlx-metal/aot-metallib"]
 
 # Google TPU via libtpu's PJRT plugin
 tpu = ["cpu", "dep:rlx-tpu"]

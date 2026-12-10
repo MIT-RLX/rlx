@@ -35,8 +35,8 @@ pub use custom::{
     run_custom_host_bytes, run_custom_host_f32,
 };
 pub use gguf::{
-    gguf_scheme_id, run_dequant_grouped_matmul_gguf, run_dequant_matmul_gguf, scheme_from_id,
-    upload_param_bytes,
+    BF16_SCHEME_ID, gguf_kernel_scheme_id, gguf_scheme_id, run_dequant_grouped_matmul_gguf,
+    run_dequant_matmul_gguf, scheme_from_id, upload_param_bytes,
 };
 pub use mlx::{mlx_dequant_gpu_disabled, run_dequant_grouped_matmul_mlx, run_dequant_matmul_mlx};
 pub use moe::{run_moe_cold_experts, run_moe_cold_experts_from_arena};

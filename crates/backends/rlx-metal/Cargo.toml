@@ -50,6 +50,11 @@ native-gpu-fft = []
 # default: the shipping text stays the shipping path until the emitted kernel is
 # measured at least as fast (`examples/schedule_sgemm_ab.rs`).
 schedule-codegen = []
+# Compile `src/dequant_gguf.msl` to a `.metallib` at build time (macOS only;
+# needs the Metal toolchain) and build the GGUF dequant pipelines from it. Off
+# by default: the runtime library still compiles the same source, so this only
+# swaps where those pipelines come from.
+aot-metallib = []
 
 [target.'cfg(all(target_vendor = "apple", not(target_os = "watchos")))'.dependencies]
 # No `metal` (metal-rs) crate: `src/mtl.rs` binds the compute subset we use

@@ -52,6 +52,10 @@ hip-cpu-validate = ["dep:cc"]
 # the rotation only — no `cp.async` analogue is emitted, and a schedule that
 # requires one is refused by name rather than compiled.
 schedule-codegen = ["rlx-gpu-kernels/schedule-codegen"]
+# Per-executable cache of FP16-converted Q8_0 / w2 weights and benchmark-tuned
+# hipBLASLt plans (`hipblaslt::LtGemmCache`). Off by default: the executor does
+# not route matmuls through it yet.
+hipblaslt-lt-cache = []
 
 [build-dependencies]
 cc = { version = "1", optional = true }

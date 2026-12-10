@@ -21,8 +21,28 @@ pub fn gguf_scheme_id(scheme: QuantScheme) -> u32 {
         .unwrap_or_else(|| panic!("rlx-gpu-host gguf: unsupported scheme {scheme:?}"))
 }
 
-/// Inverse of [`gguf_scheme_id`].
+/// Kernel id for [`QuantScheme::GgufBF16`]. The shared table
+/// (`QuantScheme::gpu_dequant_scheme_id`) deliberately has no bf16 row, since
+/// every backend treats "has an id" as "has a kernel". Backends whose
+/// `dequant_gguf` reads bf16 (CUDA, ROCm, wgpu) map it through
+/// [`gguf_kernel_scheme_id`] instead. Far from the shared ids so the two never
+/// meet.
+pub const BF16_SCHEME_ID: u32 = 256;
+
+/// [`gguf_scheme_id`] plus [`BF16_SCHEME_ID`], for backends with a bf16 kernel.
+pub fn gguf_kernel_scheme_id(scheme: QuantScheme) -> u32 {
+    if scheme == QuantScheme::GgufBF16 {
+        BF16_SCHEME_ID
+    } else {
+        gguf_scheme_id(scheme)
+    }
+}
+
+/// Inverse of [`gguf_kernel_scheme_id`] (and so of [`gguf_scheme_id`]).
 pub fn scheme_from_id(scheme_id: u32) -> QuantScheme {
+    if scheme_id == BF16_SCHEME_ID {
+        return QuantScheme::GgufBF16;
+    }
     QuantScheme::from_gpu_dequant_scheme_id(scheme_id)
         .unwrap_or_else(|| panic!("rlx-gpu-host gguf: bad scheme_id {scheme_id}"))
 }

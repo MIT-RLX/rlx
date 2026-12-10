@@ -2489,7 +2489,19 @@ impl CudaExecutable {
                         .product::<u32>()
                         .max(1);
                     let scratch_ptr = if crate::topk_split::split_enabled(outer, inner, *k as u32) {
-                        crate::topk_split::ensure_scratch(&ctx)
+                        // Owned by this executable (a process-wide buffer raced
+                        // between executables run from different threads).
+                        let elems = crate::topk_split::scratch_elems(outer);
+                        let stream = ctx.default_stream();
+                        let buf = stream
+                            .alloc_zeros::<u32>(elems)
+                            .expect("rlx-cuda: top-k split scratch alloc failed");
+                        let ptr = {
+                            let (p, _rec) = cudarc::driver::DevicePtr::device_ptr(&buf, &stream);
+                            p
+                        };
+                        meta_buffers.push(buf);
+                        ptr
                     } else {
                         0
                     };

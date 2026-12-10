@@ -12,7 +12,8 @@ use crate::host_stage::CudaArena;
 use cudarc::driver::{CudaSlice, CudaStream};
 use std::sync::Arc;
 
-pub use rlx_gpu_host::{gguf_scheme_id, scheme_from_id};
+/// Includes `GgufBF16`: the shared `dequant_gguf` kernel reads it.
+pub use rlx_gpu_host::{gguf_kernel_scheme_id as gguf_scheme_id, scheme_from_id};
 
 /// Fused GGUF dequant matmul on the host; syncs the stream around D2H/H2D.
 pub fn run_dequant_matmul_gguf(

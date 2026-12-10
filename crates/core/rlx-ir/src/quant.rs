@@ -165,8 +165,9 @@ pub enum QuantScheme {
     /// widened to f32 — the upper half of an f32, so exact. Consumed by
     /// `Op::DequantMatMul` like a GGUF block quant whose block is one element
     /// (two inputs, GGUF row order `[out, in]`; [`Self::is_gguf`] is true).
-    /// It has no shared `gpu_dequant_scheme_id`: rlx-cpu and rlx-wgpu (under
-    /// a backend-local id) read it, other backends reject it.
+    /// It has no shared `gpu_dequant_scheme_id`: rlx-cpu and rlx-metal read
+    /// it directly, rlx-cuda / rlx-rocm / rlx-wgpu under the kernel-only
+    /// `rlx_gpu_host::BF16_SCHEME_ID`; other backends reject it.
     GgufBF16,
     /// FP8 **E4M3** weights with one f32 scale per 128 elements along K —
     /// the HF `fp8` / DeepSeek-V3 / Qwen3-FP8 block layout (128×128 blocks

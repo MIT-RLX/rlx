@@ -4682,6 +4682,7 @@ impl RocmExecutable {
             rng: std::sync::Arc::new(std::sync::RwLock::new(rng)),
             moe_resident_layers: None,
             moe_resident_merged: None,
+            #[cfg(feature = "hipblaslt-lt-cache")]
             lt_cache: crate::hipblaslt::LtGemmCache::new(),
         }
     }

@@ -270,10 +270,11 @@ pub fn set_scope_from_label(label: &str) {
 
 /// One executable's address space: `[ private activations | shared u64 params ]`.
 ///
-/// Activations and small u32-addressed params live at `[0 .. shared_base)` so
-/// 32-bit element indices stay below 16 GiB even when the shared GGUF weight
-/// pool exceeds 16 GiB. Unmaps and frees the reservation on drop; shared blocks'
-/// pages outlive this because the region holds their handles.
+/// Activations live at `[0 .. shared_base)`, so their 32-bit element offsets
+/// stay below 16 GiB however large the shared pool grows. Every param is in the
+/// shared band, so a param placed past 16 GiB still needs a u64-addressed
+/// kernel. Unmaps and frees the reservation on drop; shared blocks' pages
+/// outlive this because the region holds their handles.
 pub struct VirtualArena {
     va: cu::CUdeviceptr,
     total: usize,

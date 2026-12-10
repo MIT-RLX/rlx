@@ -96,6 +96,15 @@ extern "C" __global__ void dequant_gguf(
 
     unsigned char* w_base = reinterpret_cast<unsigned char*>(arena) + w_byte_off;
 
+    // ── GGUF BF16 kept packed (`rlx_gpu_host::BF16_SCHEME_ID`): a "block" is
+    // one 2-byte element, the upper half of its f32, so the widen is exact.
+    if (scheme_id == 256u) {
+        unsigned long long off = (unsigned long long)gid * 2ull;
+        unsigned int bits = (unsigned int)w_base[off] | ((unsigned int)w_base[off + 1ull] << 8);
+        arena[dst_f32_off + gid] = __uint_as_float(bits << 16);
+        return;
+    }
+
     // ── 256-elem block schemes ──
     if (scheme_id != 6u && scheme_id != 10u && scheme_id != 11u
         && scheme_id != 19u && scheme_id != 20u
