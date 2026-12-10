@@ -174,6 +174,8 @@ pub mod env_catalog;
 pub mod env_registry;
 #[cfg(feature = "std")]
 pub mod equivalence;
+#[cfg(feature = "std")]
+pub mod exact_probe;
 pub mod fft;
 #[cfg(feature = "std")]
 pub mod filterbank;
