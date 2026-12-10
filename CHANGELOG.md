@@ -30,6 +30,11 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   `F32 -> FP16`), benchmark-tuned top-32 heuristic plan selection (`LtPlanKey`),
   and stream-capture / range-invalidation guards on `set_param*`
   (`crates/backends/rlx-rocm/src/hipblaslt.rs`, `backend/set.rs`).
+- **`rlx-ir` / `rlx-runtime`: zero-dependency Linux sysfs VRAM reader
+  (`vram_sysfs`).** Reads `mem_info_vram_total` and `mem_info_vram_used`
+  from `/sys/bus/pci/devices/<bdf>/` and computes physical free bytes,
+  cap fractions, and budgets via `PciBdf`, `read_vram_for_pci`,
+  `physical_free_bytes`, `compute_vram_cap_fraction`, and `compute_vram_budget_bytes`.
 - **`rlx-knn`: nearest-neighbour kernels and graphs** (dependency: Rayon only),
   ported from rinnd / PyNNDescent:
   - NEON (aarch64) and AVX2+FMA (x86_64, detected at run time) distance kernels:
@@ -209,6 +214,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- **`rlx-text` parallel long-prompt tokenization** (`encode_raw_parallel` /
+  `TokenizerHandle::encode` vs `encode_serial`, AMD Ryzen AI MAX+ 395 CPU,
+  `--release`, 1+3 warm floor, 100% bit-exact token IDs): splits prompts
+  `>= 6,000` chars at safe structural boundaries (`\n\n`, `\n`, whitespace)
+  with Rayon; `8.653 ms` → `1.959 ms` (`4.42×`) at 8K tokens,
+  `38.989 ms` → `4.250 ms` (`9.17×`) at 32K tokens, and
+  `154.637 ms` → `14.873 ms` (`10.40×`) at 131K tokens.
 - **MLX keeps F16 / BF16 matmul weights at half width.** The f32 execution
   rewrite (`prepare_f32_exec_graph`) widened every half param for MLX, though
   MLX's matmul promotes a half weight against f32 activations itself (same
