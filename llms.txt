@@ -14,7 +14,8 @@
 
 ## Start here
 
-- [README.md](README.md): overview, install, quickstart, status by area
+- [README.md](README.md): overview, supported hardware, install, quickstart, examples
+- [docs/status.md](docs/status.md): maturity of each backend and subsystem
 - [CONTRIBUTING.md](CONTRIBUTING.md): ground rules, PR expectations, vocabulary conventions
 - [docs/README.md](docs/README.md): documentation index
 - [CHANGELOG.md](CHANGELOG.md): per-release feature history

@@ -115,7 +115,7 @@ assert!(report.compile_ready);
 [`first_unsupported_op`](../rlx-runtime/src/device_ext.rs) use the same
 rewrite + legalization probe when a backend is registered.
 
-See also the overview in the [workspace README](../../../README.md#kernel-dispatch-and-transparency).
+See also the overview in [`docs/kernel-dispatch.md`](../../../docs/kernel-dispatch.md).
 ## License
 
 MIT OR Apache-2.0.
