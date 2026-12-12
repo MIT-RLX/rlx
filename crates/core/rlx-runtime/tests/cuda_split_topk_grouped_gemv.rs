@@ -14,6 +14,8 @@
 
 #![cfg(feature = "cuda")]
 
+mod common;
+
 use rlx_ir::quant::QuantScheme;
 use rlx_ir::{DType, Graph, Op, Shape};
 use rlx_runtime::{Device, Session};
@@ -54,6 +56,7 @@ fn topk_graph(rows: usize, cols: usize, k: usize) -> Graph {
 
 #[test]
 fn split_topk_matches_reference() {
+    let _gpu = common::serialize_gpu();
     if missing() {
         return;
     }
@@ -79,6 +82,7 @@ fn split_topk_matches_reference() {
 /// runs returned the other thread's top-k.
 #[test]
 fn split_topk_concurrent_executables() {
+    let _gpu = common::serialize_gpu();
     if missing() {
         return;
     }
@@ -155,6 +159,7 @@ fn grouped_rel_err(s: QuantScheme, m: usize, k: usize, n: usize, experts: usize)
 
 #[test]
 fn grouped_small_m_matches_host() {
+    let _gpu = common::serialize_gpu();
     if missing() {
         return;
     }
@@ -180,6 +185,7 @@ fn grouped_small_m_matches_host() {
 /// host-sorted path.
 #[test]
 fn grouped_odd_slab_bytes() {
+    let _gpu = common::serialize_gpu();
     if missing() {
         return;
     }
@@ -193,6 +199,7 @@ fn grouped_odd_slab_bytes() {
 /// executable first runs it with a valid expert, so stale output would show.
 #[test]
 fn grouped_small_m_out_of_range_expert_row_is_zero() {
+    let _gpu = common::serialize_gpu();
     if missing() {
         return;
     }

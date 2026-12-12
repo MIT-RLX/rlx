@@ -1493,6 +1493,7 @@ version = "0.2.20"
 dependencies = [
  "anyhow",
  "minijinja",
+ "rayon",
  "rlx-gguf",
  "rlx-runtime",
  "serde",

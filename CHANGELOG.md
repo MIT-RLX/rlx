@@ -913,6 +913,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- **`rlx-ir`: `conv_transpose2d_spatial_output` underflowed on a crop to
+  zero.** It subtracted `2·padding` before adding the trailing `+ 1`, so a
+  transposed conv whose padding crops the output to exactly zero rows
+  (input 4, kernel 3, stride 1, padding 3) panicked in debug builds
+  instead of inferring an empty axis
+  (`rlx-mlx/tests/full_coverage_parity.rs`).
+
 - **`rlx-mlx`: an executable that took its weights via `share_params_from`
   lost them** when copied (`clone_for_cache` → `missing param`) or when it fell
   back to Lazy, since sharing empties the host maps those paths read. The copy

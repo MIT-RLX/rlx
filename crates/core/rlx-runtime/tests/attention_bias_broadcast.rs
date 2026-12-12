@@ -15,6 +15,8 @@
 
 #![cfg(feature = "cpu")]
 
+mod common;
+
 use rlx_autodiff::grad_with_loss;
 use rlx_ir::op::MaskKind;
 use rlx_ir::{DType, Graph, Shape};
@@ -77,6 +79,7 @@ fn widen(bias: &[f32], dims: &[usize]) -> Vec<f32> {
 
 #[test]
 fn broadcast_bias_matches_the_materialized_bias() {
+    let _gpu = common::serialize_gpu();
     let n = B * S * H * D;
     let x: Vec<Vec<f32>> = (0..3)
         .map(|t| {

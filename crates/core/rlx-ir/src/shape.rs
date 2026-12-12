@@ -938,7 +938,10 @@ pub fn conv_transpose2d_spatial_output(
     output_padding: usize,
 ) -> usize {
     let dil_k = dilation.saturating_mul(kernel.saturating_sub(1));
-    (in_size - 1) * stride + output_padding + dil_k - 2 * padding + 1
+    // `+ 1` before the padding is subtracted: a crop to exactly zero
+    // (`2·padding == (in-1)·stride + op + d·(k-1) + 1`) is valid, and
+    // subtracting first underflowed `usize` one step early.
+    (in_size - 1) * stride + output_padding + dil_k + 1 - 2 * padding
 }
 
 /// Output shape for `conv2d` given NCHW `input` and weight `[C_out, C_in/g, kH, kW]`.
