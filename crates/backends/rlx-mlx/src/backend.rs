@@ -32,6 +32,10 @@ pub struct MlxExecutable {
     /// `params` map on every call. Invalidated per-name on
     /// `set_param`/`set_param_typed`/`copy_params_from`.
     gpu_params: HashMap<String, Array>,
+    /// Device-resident constant arrays (`Op::Constant`), materialized once and
+    /// reused across `run_compiled` calls so large autodiff constant tensors are
+    /// not re-decoded from bytes and re-uploaded every step.
+    gpu_constants: HashMap<NodeId, Array>,
     /// After each `run`, copy `outputs[idx]` into the named GPU handle.
     gpu_handle_feeds: HashMap<String, usize>,
     /// Row feeds for resident KV: [`feed_kv_row`] copies one output row into the handle.
@@ -251,6 +255,7 @@ impl MlxExecutable {
             handles: HashMap::new(),
             gpu_handles: HashMap::new(),
             gpu_params: HashMap::new(),
+            gpu_constants: HashMap::new(),
             gpu_handle_feeds: HashMap::new(),
             kv_row_feeds: HashMap::new(),
             last_outputs: Vec::new(),
@@ -649,9 +654,18 @@ impl MlxExecutable {
         let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         self.sync_pending_inner();
         self.maybe_disable_compile_for_graph_size();
-        let mut input_map: HashMap<String, Vec<f32>> = self.handles.clone();
+        let handles: HashMap<String, Vec<f32>> = if self.handles.is_empty() {
+            HashMap::new()
+        } else {
+            self.handles.clone()
+        };
+        let mut input_map: HashMap<String, &[f32]> =
+            HashMap::with_capacity(handles.len() + inputs.len());
+        for (name, data) in &handles {
+            input_map.insert(name.clone(), data.as_slice());
+        }
         for &(name, data) in inputs {
-            input_map.insert(name.to_string(), data.to_vec());
+            input_map.insert(name.to_string(), data);
         }
 
         // `Op::Lstm { carry }` overwrites `h0`/`c0` in place on the arena
@@ -798,7 +812,7 @@ impl MlxExecutable {
     /// `eval` (sync) or `async_eval` (no wait) before readback.
     fn run_compiled(
         &mut self,
-        input_map: &HashMap<String, Vec<f32>>,
+        input_map: &HashMap<String, &[f32]>,
     ) -> Result<Vec<Array>, MlxError> {
         if self.compiled.is_none() {
             match CompiledFn::compile(self.graph.clone()) {
@@ -863,7 +877,26 @@ impl MlxExecutable {
                         a
                     }
                 }
-                LeafKey::Input(_) | LeafKey::Param(_) | LeafKey::Constant => lower::build_leaf_for(
+                LeafKey::Constant if self.gpu_constants.contains_key(id) => self
+                    .gpu_constants
+                    .get(id)
+                    .expect("checked by the guard")
+                    .clone_handle()?,
+                LeafKey::Constant => {
+                    let a = lower::build_leaf_for(
+                        &self.graph,
+                        *id,
+                        &self.params,
+                        input_map,
+                        &self.params_typed,
+                        &self.inputs_typed,
+                        Some(&self.gpu_handles),
+                    )?;
+                    crate::array::eval(&[&a])?;
+                    self.gpu_constants.insert(*id, a.clone_handle()?);
+                    a
+                }
+                LeafKey::Input(_) | LeafKey::Param(_) => lower::build_leaf_for(
                     &self.graph,
                     *id,
                     &self.params,
@@ -918,10 +951,19 @@ impl MlxExecutable {
         // Build a name→data map by zipping positional inputs against
         // the captured input_names. Anything beyond what was supplied
         // falls through to handles.
-        let mut input_map: HashMap<String, Vec<f32>> = self.handles.clone();
+        let handles: HashMap<String, Vec<f32>> = if self.handles.is_empty() {
+            HashMap::new()
+        } else {
+            self.handles.clone()
+        };
+        let mut input_map: HashMap<String, &[f32]> =
+            HashMap::with_capacity(handles.len() + inputs.len());
+        for (name, data) in &handles {
+            input_map.insert(name.clone(), data.as_slice());
+        }
         for (i, &data) in inputs.iter().enumerate() {
             if let Some(name) = self.input_names.get(i) {
-                input_map.insert(name.clone(), data.to_vec());
+                input_map.insert(name.clone(), data);
             }
         }
 
@@ -978,9 +1020,18 @@ impl MlxExecutable {
         let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         // Drain any prior in-flight work so we don't accumulate.
         self.sync_pending_inner();
-        let mut input_map: HashMap<String, Vec<f32>> = self.handles.clone();
+        let handles: HashMap<String, Vec<f32>> = if self.handles.is_empty() {
+            HashMap::new()
+        } else {
+            self.handles.clone()
+        };
+        let mut input_map: HashMap<String, &[f32]> =
+            HashMap::with_capacity(handles.len() + inputs.len());
+        for (name, data) in &handles {
+            input_map.insert(name.clone(), data.as_slice());
+        }
         for &(name, data) in inputs {
-            input_map.insert(name.to_string(), data.to_vec());
+            input_map.insert(name.to_string(), data);
         }
 
         if self.use_compiled() {
@@ -1056,7 +1107,7 @@ impl MlxExecutable {
         // length so a GPU-resident K/V handle can bind without a static seq.
         let shape = self.input_shape_resolved(name, data.len())?;
         let data = lower::broadcast_leaf_data(name, data, &shape)?;
-        let arr = Array::from_f32_slice(&data, &shape, DType::F32)?;
+        let arr = Array::from_f32_slice(data.as_ref(), &shape, DType::F32)?;
         self.gpu_handles.insert(name.to_string(), arr);
         // A carried state (`GatedDeltaNet { carry_state }`) is updated in place
         // in its bound input buffer on the arena backends. MLX arrays are

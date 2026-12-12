@@ -363,7 +363,7 @@ pub fn is_fusable(op: &Op) -> bool {
 pub fn lower_and_run(
     graph: &Graph,
     params: &HashMap<String, Vec<f32>>,
-    inputs: &HashMap<String, Vec<f32>>,
+    inputs: &HashMap<String, &[f32]>,
     mode: MlxMode,
 ) -> Result<Vec<Array>, MlxError> {
     // PLAN L3: coarse Perfetto span around the whole MLX lower+eval
@@ -395,7 +395,7 @@ pub fn lower_and_run_typed(
     graph: &Graph,
     params: &HashMap<String, Vec<f32>>,
     params_typed: &HashMap<String, (Vec<u8>, DType)>,
-    inputs: &HashMap<String, Vec<f32>>,
+    inputs: &HashMap<String, &[f32]>,
     inputs_typed: &HashMap<String, (Vec<u8>, DType)>,
     mode: MlxMode,
 ) -> Result<Vec<Array>, MlxError> {
@@ -425,7 +425,7 @@ pub fn lower_and_run_typed_with_extent(
     graph: &Graph,
     params: &HashMap<String, Vec<f32>>,
     params_typed: &HashMap<String, (Vec<u8>, DType)>,
-    inputs: &HashMap<String, Vec<f32>>,
+    inputs: &HashMap<String, &[f32]>,
     inputs_typed: &HashMap<String, (Vec<u8>, DType)>,
     mode: MlxMode,
     active_extent: Option<(usize, usize)>,
@@ -460,7 +460,7 @@ pub fn lower_and_run_typed_with_extent_writeback(
     graph: &Graph,
     params: &HashMap<String, Vec<f32>>,
     params_typed: &HashMap<String, (Vec<u8>, DType)>,
-    inputs: &HashMap<String, Vec<f32>>,
+    inputs: &HashMap<String, &[f32]>,
     inputs_typed: &HashMap<String, (Vec<u8>, DType)>,
     mode: MlxMode,
     active_extent: Option<(usize, usize)>,
@@ -814,7 +814,7 @@ fn has_dynamic_dims(graph: &Graph) -> bool {
 /// need an externally-supplied DimBinding; out of scope today.
 fn collect_bindings(
     graph: &Graph,
-    inputs: &HashMap<String, Vec<f32>>,
+    inputs: &HashMap<String, &[f32]>,
     inputs_typed: &HashMap<String, (Vec<u8>, DType)>,
 ) -> Result<DimBinding, MlxError> {
     let mut binding = DimBinding::new();

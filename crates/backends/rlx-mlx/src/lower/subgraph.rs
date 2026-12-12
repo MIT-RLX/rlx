@@ -6,6 +6,7 @@
 
 #![allow(unused_imports)]
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use rlx_ir::RegionPrologue;
@@ -78,17 +79,17 @@ pub fn expand_leaf_env(
 
 /// Expand scalar host buffers to match a batched graph leaf when vmap
 /// left a shared `[1]` binding but the lifted node is `[B, …]`.
-pub(crate) fn broadcast_leaf_data(
+pub(crate) fn broadcast_leaf_data<'a>(
     name: &str,
-    data: &[f32],
+    data: &'a [f32],
     shape: &[usize],
-) -> Result<Vec<f32>, MlxError> {
+) -> Result<Cow<'a, [f32]>, MlxError> {
     let product: usize = shape.iter().product();
     if data.len() == product {
-        return Ok(data.to_vec());
+        return Ok(Cow::Borrowed(data));
     }
     if data.len() == 1 && product > 1 {
-        return Ok(vec![data[0]; product]);
+        return Ok(Cow::Owned(vec![data[0]; product]));
     }
     Err(MlxError(format!(
         "leaf '{name}': host len {} != shape {shape:?} product {product}",
@@ -104,7 +105,7 @@ pub fn build_leaf_for(
     graph: &Graph,
     id: NodeId,
     params: &HashMap<String, Vec<f32>>,
-    inputs: &HashMap<String, Vec<f32>>,
+    inputs: &HashMap<String, &[f32]>,
     params_typed: &HashMap<String, (Vec<u8>, DType)>,
     inputs_typed: &HashMap<String, (Vec<u8>, DType)>,
     gpu_inputs: Option<&HashMap<String, Array>>,
@@ -149,7 +150,7 @@ fn build_leaf_inner(
     shape: &[usize],
     dtype: DType,
     params: &HashMap<String, Vec<f32>>,
-    inputs: &HashMap<String, Vec<f32>>,
+    inputs: &HashMap<String, &[f32]>,
     params_typed: &HashMap<String, (Vec<u8>, DType)>,
     inputs_typed: &HashMap<String, (Vec<u8>, DType)>,
     gpu_inputs: Option<&HashMap<String, Array>>,
@@ -188,7 +189,7 @@ fn build_leaf_inner(
                 .get(name)
                 .ok_or_else(|| MlxError(format!("missing input '{name}'")))?;
             let data = broadcast_leaf_data(name, data, &shape)?;
-            Array::from_f32_slice(&data, &shape, dtype)
+            Array::from_f32_slice(data.as_ref(), &shape, dtype)
         }
         Op::Param { name } => {
             if let Some((bytes, dt)) = params_typed.get(name) {
@@ -242,7 +243,7 @@ fn build_leaf_inner(
                 return unsafe { Array::from_f32_slice_view(data, &shape) };
             }
             let data = broadcast_leaf_data(name, data, &shape)?;
-            Array::from_f32_slice(&data, &shape, dtype)
+            Array::from_f32_slice(data.as_ref(), &shape, dtype)
         }
         Op::Constant { data } => {
             // Constants are little-endian raw bytes in the node's
