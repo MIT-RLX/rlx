@@ -110,6 +110,17 @@ enum ProcessLockInner {
 
 static CACHED_LOCK_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 static CACHE_LOCK_FD: OnceLock<bool> = OnceLock::new();
+static NO_PROCESS_LOCK: OnceLock<bool> = OnceLock::new();
+
+/// Opt-in (`RLX_MLX_NO_PROCESS_LOCK` set and not `"0"`): skip the cross-process
+/// `flock` completely (keeping the in-process `MLX_RUNTIME_LOCK` mutex). Safe
+/// when only one process uses MLX on this machine; eliminates all lock syscalls.
+fn no_process_lock() -> bool {
+    *NO_PROCESS_LOCK.get_or_init(|| match std::env::var("RLX_MLX_NO_PROCESS_LOCK") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => false,
+    })
+}
 
 /// Opt-in (`RLX_MLX_CACHE_LOCK_FD` set and not `"0"`): reuse one lock fd
 /// for the process lifetime instead of open/flock/close per acquisition.
@@ -140,6 +151,9 @@ impl ProcessLock {
     fn acquire() -> Option<Self> {
         #[cfg(unix)]
         {
+            if no_process_lock() {
+                return None;
+            }
             use std::os::unix::io::AsRawFd;
             let path = std::env::temp_dir().join("rlx-mlx-runtime.lock");
             if cache_lock_fd() {
