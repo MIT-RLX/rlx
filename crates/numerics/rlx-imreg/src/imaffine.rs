@@ -136,6 +136,12 @@ pub fn center_of_mass(v: &[f64], shape: Shape, fortran: bool) -> [f64; 3] {
 
 /// `np.dot(A, v)` of a 4×4 matrix and a 4-vector.
 pub fn dot_mv(a: &Affine, v: [f64; 4]) -> [f64; 4] {
+    if !crate::fused() {
+        let a: [f64; 16] = std::array::from_fn(|k| a[k / 4][k % 4]);
+        let mut y = [0.0f64; 4];
+        assert!(rlx_cpu::numpy_openblas::dgemv(101, 111, 4, 4, &a, 4, &v, 1, &mut y, 1));
+        return y;
+    }
     std::array::from_fn(|i| {
         let even = a[i][2].mul_add(v[2], a[i][0] * v[0]);
         let odd = a[i][3].mul_add(v[3], a[i][1] * v[1]);

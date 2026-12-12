@@ -1057,6 +1057,9 @@ fn vjp(
         } => vjp_fake_quantize(node, upstream, upstream_shape, fwd_map, bwd),
         Op::Expand { .. } => vjp_expand(node, upstream, upstream_shape, fwd_map, bwd),
         Op::Interpolate3d { .. } => vjp_interpolate3d(node, upstream, upstream_shape, fwd_map, bwd),
+        // Each input pixel is copied to a 2×2 block, so its cotangent is
+        // the block's sum.
+        Op::ResizeNearest2x => vec![(0, bwd.pool2d(upstream, ReduceOp::Sum, [2, 2], [2, 2], [0, 0]))],
         Op::BatchNormInference { eps } => {
             vjp_batch_norm_inference(node, upstream, upstream_shape, fwd_map, bwd)
         }

@@ -37,6 +37,8 @@ rlx-gguf = { workspace = true }
 rlx-pkg = { workspace = true, features = ["write", "convert", "parallel", "zstd-native"] }
 rlx-mlx-io = { workspace = true, features = ["io"] }
 rlx-dduf = { workspace = true }
+# `rlx-bake shader`: the baked network as a WGSL compute shader.
+rlx-shader = { workspace = true }
 rlx-onnx-import = { workspace = true, optional = true }
 rlx-runtime = { path = "../../core/rlx-runtime", version = "0.2.20", optional = true, default-features = true }
 anyhow = "1"

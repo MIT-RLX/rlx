@@ -149,12 +149,25 @@ fn legalize_node(
 ///
 /// Split out from [`LegalizeBroadcast`] so Metal can run it alone — Metal's
 /// binary kernels are stride-aware and deliberately skip the rest of that pass.
+///
+/// A `MaskKind::Bias` mask gets the same treatment: the CPU and Metal forward
+/// and backward kernels read it as `[B, H, S_q, S_k]` at a hard-coded
+/// `((b · H + h) · S_q + q) · S_k + k`, so a bias shared over heads
+/// (`[B, 1, S_q, S_k]`, the usual additive window or padding bias) or over
+/// the batch gave every head above 0 another row's bias or bytes past the
+/// end of the tensor. It is widened to `[B, H, S_q, S_k]` once per mask.
 pub fn legalize_custom_attention_mask(graph: Graph) -> Graph {
     let needs = graph.nodes().iter().any(|n| {
         matches!(
             n.op,
             Op::Attention {
-                mask_kind: rlx_ir::op::MaskKind::Custom,
+                mask_kind: rlx_ir::op::MaskKind::Custom | rlx_ir::op::MaskKind::Bias,
+                ..
+            } | Op::AttentionBackward {
+                mask_kind: rlx_ir::op::MaskKind::Bias,
+                ..
+            } | Op::AttentionBackwardAll {
+                mask_kind: rlx_ir::op::MaskKind::Bias,
                 ..
             }
         )
@@ -164,9 +177,11 @@ pub fn legalize_custom_attention_mask(graph: Graph) -> Graph {
     }
     let mut out = Graph::new(&graph.name);
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
+    let mut widened: HashMap<(NodeId, [usize; 4]), NodeId> = HashMap::new();
     for node in graph.nodes() {
         let new_inputs: Vec<NodeId> = node.inputs.iter().map(|id| id_map[id]).collect();
         let new_id = widen_custom_mask(node, &graph, &new_inputs, &mut out)
+            .or_else(|| widen_bias_mask(node, &graph, &new_inputs, &mut out, &mut widened))
             .unwrap_or_else(|| out.add_node(node.op.clone(), new_inputs, node.shape.clone()));
         id_map.insert(node.id, new_id);
     }
@@ -223,6 +238,90 @@ fn widen_custom_mask(
     );
     let mut ins = new_inputs.to_vec();
     ins[3] = wide;
+    Some(out.add_node(node.op.clone(), ins, node.shape.clone()))
+}
+
+/// `Some(new_id)` when `node` is an attention (forward or backward) whose
+/// additive bias broadcasts over heads or batch and had to be widened to
+/// `[B, H, S_q, S_k]`; `None` to copy the node through unchanged.
+fn widen_bias_mask(
+    node: &Node,
+    fwd_graph: &Graph,
+    new_inputs: &[NodeId],
+    out: &mut Graph,
+    widened: &mut HashMap<(NodeId, [usize; 4]), NodeId>,
+) -> Option<NodeId> {
+    use rlx_ir::op::MaskKind;
+    let (num_heads, head_dim, at) = match &node.op {
+        Op::Attention {
+            num_heads,
+            head_dim,
+            mask_kind: MaskKind::Bias,
+            ..
+        } => (*num_heads, *head_dim, 3),
+        Op::AttentionBackward {
+            num_heads,
+            head_dim,
+            mask_kind: MaskKind::Bias,
+            ..
+        }
+        | Op::AttentionBackwardAll {
+            num_heads,
+            head_dim,
+            mask_kind: MaskKind::Bias,
+        } => (*num_heads, *head_dim, 4),
+        _ => return None,
+    };
+    if node.inputs.len() <= at {
+        return None;
+    }
+    let q_shape = &fwd_graph.node(node.inputs[0]).shape;
+    let k_shape = &fwd_graph.node(node.inputs[1]).shape;
+    let m_shape = &fwd_graph.node(node.inputs[at]).shape;
+    if q_shape.rank() < 3 || k_shape.rank() < 3 {
+        return None;
+    }
+    let geom = rlx_ir::attention_geom(q_shape, k_shape, num_heads, head_dim);
+    let full = [geom.batch, geom.heads, geom.seq_q, geom.seq_k];
+    let dims: Vec<usize> = m_shape
+        .dims()
+        .iter()
+        .map(|d| match d {
+            Dim::Static(n) => Some(*n),
+            Dim::Dynamic(_) => None,
+        })
+        .collect::<Option<_>>()?;
+    if dims.iter().product::<usize>() == full.iter().product::<usize>() {
+        return None;
+    }
+    // Right-aligned against [B, H, S_q, S_k], every axis full or 1.
+    if dims.len() > 4 {
+        return None;
+    }
+    let mut four = [1usize; 4];
+    four[4 - dims.len()..].copy_from_slice(&dims);
+    if four.iter().zip(&full).any(|(&d, &f)| d != f && d != 1) {
+        return None;
+    }
+    let src = new_inputs[at];
+    let wide = *widened.entry((src, full)).or_insert_with(|| {
+        let dt = m_shape.dtype();
+        let at4 = |d: &[usize]| d.iter().map(|&n| n as i64).collect::<Vec<i64>>();
+        let four_id = if dims.len() == 4 {
+            src
+        } else {
+            out.reshape(src, at4(&four), Shape::new(&four, dt))
+        };
+        out.add_node(
+            Op::Expand {
+                target_shape: at4(&full),
+            },
+            vec![four_id],
+            Shape::new(&full, dt),
+        )
+    });
+    let mut ins = new_inputs.to_vec();
+    ins[at] = wide;
     Some(out.add_node(node.op.clone(), ins, node.shape.clone()))
 }
 

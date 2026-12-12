@@ -240,9 +240,21 @@ pub fn energy_derivative(energy: &[f64]) -> f64 {
             })
         })
         .collect();
-    let b = rlx_linalg::numpy::dot_mv(rlx_linalg::numpy::View::c(&xt, 3, w), &y, 1);
-    let Ok(beta) = rlx_cpu::numpy_blas::dgesv_numpy(&xx, &b, 3) else {
-        return f64::NAN;
+    let beta = if crate::fused() {
+        let b = rlx_linalg::numpy::dot_mv(rlx_linalg::numpy::View::c(&xt, 3, w), &y, 1);
+        let Ok(beta) = rlx_cpu::numpy_blas::dgesv_numpy(&xx, &b, 3) else {
+            return f64::NAN;
+        };
+        beta
+    } else {
+        // the Linux wheels: OpenBLAS's `dgemv` and one-right-hand-side `dgesv`
+        let mut b = vec![0.0f64; 3];
+        assert!(rlx_cpu::numpy_openblas::dgemv(101, 111, 3, w, &xt, w, &y, 1, &mut b, 1));
+        let mut a_col: Vec<f64> = (0..9).map(|k| xx[(k % 3) * 3 + k / 3]).collect();
+        if rlx_cpu::numpy_openblas::dgesv(3, &mut a_col, &mut b) != Some(0) {
+            return f64::NAN;
+        }
+        b
     };
     let x0 = 0.5 * w as f64;
     2.0 * beta[0] * x0 + beta[1]

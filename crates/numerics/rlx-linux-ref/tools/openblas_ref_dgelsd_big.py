@@ -4,6 +4,7 @@
 
 # Reference for tests/fixtures/openblas_haswell_dgelsd_big.txt (blocked DGEBRD/DORMQR/DGEQRF, divide and conquer): run on the Linux reference
 # (msi: numpy 2.3.5, OpenBLAS 0.3.30 + its reference LAPACK): python -I tools/openblas_ref_dgelsd.py out.txt
+# (Also run on msi's numpy 2.5.5 / OpenBLAS 0.3.34 for tests/fixtures/openblas_0_3_34/.)
 # np.linalg.lstsq(A, B, rcond) → dgelsd. One line per case:
 # "m n nrhs kind rc | <x hex (row-major n×nrhs)> | rank | <s hex>"; kind 0 random, 1 rank-deficient
 # (column 0 duplicated into the last column), 2 Vandermonde (polyfit-shaped, column-scaled); rc 0 = default rcond, 1 = 1e-3.

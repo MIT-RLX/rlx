@@ -25,6 +25,23 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-shader`: export a forward graph and its weights as a standalone
+  WGSL compute shader**, to run a trained network in a renderer or browser
+  with no RLX at run time — one entry point per op in dispatch order, two
+  storage bindings (weights, and an arena shared by tensor lifetime), a JSON
+  manifest, or the weights inline for one self-contained file. Covers the
+  ops image networks use (2-D conv and transposed conv, pooling, nearest 2×
+  resize, activations and broadcasting binaries via `rlxsl`, concat,
+  transpose, reshape); anything else is an error naming the node.
+  `rlx-bake shader model.rlx -o net` writes `net.wgsl`, `net.json` and
+  `net.weights`. Matches the CPU backend on the GPU to ≤1.5e-7 relative
+  (`crates/io/rlx-shader/tests/parity.rs`).
+  `ExportOptions::dynamic_size` takes the image size from a uniform, so one
+  export runs at every resolution up to the exported one.
+- **`rlx-autodiff`: a VJP for `ResizeNearest2x`** (a 2×2 sum-pool of the
+  cotangent), checked against finite differences
+  (`tests/resize_nearest2x_vjp_fd.rs`). U-Net decoders that upsample with it
+  can now be trained.
 - **`rlx-cuda` / `rlx-gpu-kernels`: split-N `k=16` top-k, capture-safe
   grouped GGUF small-M GEMV (`dequant_matmul_gguf_gemv_rows_id` + NVFP4),
   and `[private | shared]` VMM layout.** Keeps activations below 16 GiB

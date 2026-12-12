@@ -879,16 +879,15 @@ fn compile_static_with(
             std::collections::HashMap::new();
         let mut slots: Vec<(usize, String)> = Vec::new();
         for (id, slot) in &plan.assignments {
-            let name = graph
-                .nodes()
-                .iter()
-                .find(|n| n.id == *id)
+            let node = graph.nodes().iter().find(|n| n.id == *id);
+            let name = node
                 .map(|n| format!("{:?}", n.op.kind()))
                 .unwrap_or_else(|| "?".into());
             let e = by_op.entry(name.clone()).or_insert((0, 0));
             e.0 += 1;
             e.1 += slot.size;
-            slots.push((slot.size, name));
+            let shape = node.map(|n| format!("{:?}", n.shape.dims())).unwrap_or_default();
+            slots.push((slot.size, format!("{name} {id:?} {shape} @{}", slot.offset)));
         }
         slots.sort_by_key(|s| std::cmp::Reverse(s.0));
         let mut agg: Vec<_> = by_op.into_iter().collect();
@@ -902,6 +901,10 @@ fn compile_static_with(
         );
         for (op, (n, bytes)) in agg.iter().take(8) {
             eprintln!("    {op:<22} {n:>4} slots  {:.2} GiB", gib(*bytes));
+        }
+        // and the tensors themselves: a too-big arena is usually a few of them
+        for (bytes, what) in slots.iter().take(12) {
+            eprintln!("    {:>9.1} MiB  {what}", *bytes as f64 / (1u64 << 20) as f64);
         }
     }
     let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);

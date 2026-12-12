@@ -38,9 +38,26 @@ let map = sdr.optimize(&stat.data, stat.shape, &moved, stat.shape, &stat.affine,
 The per-voxel loops (resampling, gradients, field composition and inversion, the
 cross-correlation step, the Gaussian lines) run on rayon. Each output voxel is computed
 alone and every reduction keeps dipy's voxel order, so threads change nothing but the
-time: MNE's TT_N27 → MNI152 registration takes ~64 s instead of ~127 s, with an identical
-result. The Parzen histogram passes stay serial (they are memory-bound; parallelising
-them measured no faster).
+time. The Parzen histograms are sums, so they split by histogram row instead: every bin
+is its own chain, each row's chains run on one thread over that row's voxels in voxel
+order, and the one chain that spans everything (`total_sum`) runs alongside them. The
+gradient pass leaves out voxels whose image gradient is exactly zero — a brain's
+background, which would otherwise serialise one row — since `fma(−v, ±0, acc)` is `acc`
+for every chain (they start at +0 and never reach −0). MNE's TT_N27 → MNI152
+registration went from ~127 s to ~50 s on a busy 14-core M4 Pro, bit-identical; what
+remains is mostly `total_sum` (one serial chain) and the already-parallel resampling.
 
-`tests/parity.rs` checks each stage against vectors from dipy 1.12.1 / SciPy 1.18.1
-(`tools/gen_vectors.py`); it runs on macOS arm64, the platform those vectors come from.
+Two builds are reproduced, chosen by `rlx_libm::platform` (the switch the other rlx ports
+use): the macOS arm64 wheels by default on macOS — clang-contracted, Accelerate's BLAS,
+Apple's libm — and the Linux x86-64 wheels on Linux, in wasm, or after
+`use_linux_reference()`: SSE2 builds with no FMA anywhere, glibc's `exp` / `log` /
+`sincos`, numpy's OpenBLAS 0.3.34 and SciPy's bundled 0.3.31 (whose `dtrtrs` threads even
+a 2-column solve, which decides how its `dgemm` kernel accumulates). That makes the Linux
+results specific to the reference machine's thread count, `rlx_linux_ref::openblas::
+REFERENCE_THREADS` (20, msi): the same wheel on another core count rounds its affine
+registration differently.
+
+`tests/parity.rs` (macOS arm64) and `tests/parity_linux.rs` (any host) check every stage
+against vectors from dipy 1.12.1 / SciPy 1.18.1 generated on each platform
+(`tools/gen_vectors.py`; the Linux set on msi) — the same nine cases, in
+`tests/common/cases.rs`.

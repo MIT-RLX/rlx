@@ -372,9 +372,42 @@ pub(crate) fn dlarf_left(
         return;
     }
     let lastc = iladlc(lastv, n, c, ldc);
+    if v34() {
+        // LAPACK 3.12.1's DLARF1F: v(1) = 1 implicit, its row applied apart
+        if lastc == 0 {
+            return;
+        }
+        if lastv == 1 {
+            ob::dscal(lastc, 1.0 - tau, c, ldc);
+            return;
+        }
+        let mut work = vec![0.0; lastc];
+        gemv(102, 112, lastv - 1, lastc, &c[1..], ldc, &v[incv..], incv, &mut work);
+        axpy(lastc, 1.0, c, ldc, &mut work, 1);
+        axpy(lastc, -tau, &work, 1, c, ldc);
+        ob::dger(lastv - 1, lastc, -tau, &v[incv..], incv, &work, 1, &mut c[1..], ldc);
+        return;
+    }
     let mut work = vec![0.0; lastc];
     gemv(102, 112, lastv, lastc, c, ldc, v, incv, &mut work);
     ob::dger(lastv, lastc, -tau, v, incv, &work, 1, c, ldc);
+}
+
+use crate::v34;
+
+/// `daxpy(n, a, x, incx, y, incy)`: the Haswell kernel at unit strides, else the C loop
+/// (`y += a·x`, unfused).
+fn axpy(n: usize, a: f64, x: &[f64], incx: usize, y: &mut [f64], incy: usize) {
+    if n == 0 || a == 0.0 {
+        return;
+    }
+    if incx == 1 && incy == 1 {
+        ob::daxpy_blas(n, a, x, y);
+        return;
+    }
+    for i in 0..n {
+        y[i * incy] += a * x[i * incx];
+    }
 }
 
 /// `DLARF('R', m, n, v, incv, tau, C, ldc)`: `C = C·(I - tau·v·vᵀ)`.
@@ -393,6 +426,21 @@ fn dlarf_right(m: usize, n: usize, v: &[f64], incv: usize, tau: f64, c: &mut [f6
         return;
     }
     let lastc = iladlr(m, lastv, c, ldc);
+    if v34() {
+        if lastc == 0 {
+            return;
+        }
+        if lastv == 1 {
+            ob::dscal(lastc, 1.0 - tau, c, 1);
+            return;
+        }
+        let mut work = vec![0.0; lastc];
+        gemv(102, 111, lastc, lastv - 1, &c[ldc..], ldc, &v[incv..], incv, &mut work);
+        axpy(lastc, 1.0, c, 1, &mut work, 1);
+        axpy(lastc, -tau, &work, 1, c, 1);
+        ob::dger(lastc, lastv - 1, -tau, &work, 1, &v[incv..], incv, &mut c[ldc..], ldc);
+        return;
+    }
     let mut work = vec![0.0; lastc];
     gemv(102, 111, lastc, lastv, c, ldc, v, incv, &mut work);
     ob::dger(lastc, lastv, -tau, &work, 1, v, incv, c, ldc);
@@ -2018,6 +2066,63 @@ fn gemv_into(
     scatter(y, 0, &yv, leny, incy);
 }
 
+/// `DLARFT_LVL2('F', storev, n, k, V, ldv, tau, T, ldt)` (LAPACK 3.12.1): column by column,
+/// `T(1:i-1, i) = −tau_i·(V(i,1:i-1) + V(i+1:j, 1:i-1)ᵀ·V(i+1:j, i))` (one `dgemv` with
+/// `beta = 1`, `j` the last nonzero of the reflector or the previous one's), then
+/// `T(1:i-1, i) = T(1:i-1, 1:i-1)·T(1:i-1, i)` (`dtrmv`).
+#[allow(clippy::too_many_arguments)]
+fn dlarft_lvl2(colwise: bool, n: usize, k: usize, v: &[f64], ldv: usize, tau: &[f64], t: &mut [f64], ldt: usize) {
+    let at = |i: usize, j: usize, ld: usize| (i - 1) + (j - 1) * ld;
+    let mut prevlastv = n;
+    for i in 1..=k {
+        prevlastv = prevlastv.max(i);
+        let ti = tau[i - 1];
+        if ti == 0.0 {
+            for j in 1..=i {
+                t[at(j, i, ldt)] = 0.0;
+            }
+            continue;
+        }
+        let vv = |r: usize, c: usize| if colwise { v[at(r, c, ldv)] } else { v[at(c, r, ldv)] };
+        // the last nonzero of reflector i (row index along it), or i
+        let mut lastv = n;
+        while lastv > i && vv(lastv, i) == 0.0 {
+            lastv -= 1;
+        }
+        for j in 1..i {
+            t[at(j, i, ldt)] = -ti * vv(i, j);
+        }
+        let j = lastv.min(prevlastv);
+        if j > i && i > 1 {
+            let mut y: Vec<f64> = (1..i).map(|r| t[at(r, i, ldt)]).collect();
+            let ok = if colwise {
+                ob::dgemv_ab(102, 112, j - i, i - 1, -ti, &v[at(i + 1, 1, ldv)..], ldv, &v[at(i + 1, i, ldv)..], 1, 1.0, &mut y, 1)
+            } else {
+                ob::dgemv_ab(102, 111, i - 1, j - i, -ti, &v[at(1, i + 1, ldv)..], ldv, &v[at(i, i + 1, ldv)..], ldv, 1.0, &mut y, 1)
+            };
+            assert!(ok, "dgemv above the threading threshold");
+            for (r, val) in y.into_iter().enumerate() {
+                t[at(r + 1, i, ldt)] = val;
+            }
+        }
+        // DTRMV('U', 'N', 'N', i-1, T, ldt, T(1, i), 1): trmv_U.c, one DTB_ENTRIES block
+        let mut b: Vec<f64> = (1..i).map(|r| t[at(r, i, ldt)]).collect();
+        for c in 0..i - 1 {
+            if c > 0 {
+                let col: Vec<f64> = (0..c).map(|r| t[r + c * ldt]).collect();
+                let bc = b[c];
+                ob::daxpy_unit(c, bc, &col, &mut b[..c]);
+            }
+            b[c] *= t[c + c * ldt];
+        }
+        for (r, val) in b.into_iter().enumerate() {
+            t[at(r + 1, i, ldt)] = val;
+        }
+        t[at(i, i, ldt)] = ti;
+        prevlastv = if i > 1 { prevlastv.max(lastv) } else { lastv };
+    }
+}
+
 /// `DLARFT('F', storev, n, k, V, ldv, tau, T, ldt)` (LAPACK 3.12, recursive).
 #[allow(clippy::too_many_arguments)]
 fn dlarft(
@@ -2035,6 +2140,11 @@ fn dlarft(
     }
     if n == 1 || k == 1 {
         t[0] = tau[0];
+        return;
+    }
+    // LAPACK 3.12.1: below ILAENV(3, 'DLARFT') = 64 the level-2 algorithm
+    if v34() && k < 64 {
+        dlarft_lvl2(colwise, n, k, v, ldv, tau, t, ldt);
         return;
     }
     let l = k / 2;
@@ -2299,10 +2409,12 @@ pub(crate) fn dormxx_left(
     }
     let nw = n.max(1) as i64;
     let mut nb: i64 = 32.min(NBMAX);
-    let lwkopt = nw * nb + TSIZE;
+    // LAPACK 3.12.1 sizes T by the block (LDT·NB) instead of TSIZE = LDT·NBMAX
+    const LDT: i64 = NBMAX + 1;
+    let lwkopt = if v34() { nw * nb + LDT * nb } else { nw * nb + TSIZE };
     let nbmin = 2;
     if nb > 1 && nb < k as i64 && lwork < lwkopt {
-        nb = (lwork - TSIZE) / nw;
+        nb = if v34() { lwork / (nw + LDT) } else { (lwork - TSIZE) / nw };
     }
     if nb < nbmin || nb >= k as i64 {
         if lq {

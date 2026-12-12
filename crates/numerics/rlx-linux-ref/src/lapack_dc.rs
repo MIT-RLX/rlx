@@ -1020,7 +1020,7 @@ fn dlasd7(
             if z[j - 1].abs() <= tol {
                 k2 -= 1;
                 idxp[k2 - 1] = j;
-            } else if (d[j - 1] - d[jprev - 1]).abs() <= tol {
+            } else if if crate::v34() { d[j - 1] - d[jprev - 1] } else { (d[j - 1] - d[jprev - 1]).abs() } <= tol {
                 let s0 = z[jprev - 1];
                 let c0 = z[j - 1];
                 let tau = dlapy2(c0, s0);
@@ -1044,7 +1044,14 @@ fn dlasd7(
                 rot1(vf, jprev - 1, j - 1, c, s);
                 rot1(vl, jprev - 1, j - 1, c, s);
                 k2 -= 1;
-                idxp[k2 - 1] = jprev;
+                if crate::v34() {
+                    // LAPACK 3.12.1: JPREV..J-1 laid out from K2 on, in reverse
+                    for jp in jprev..j {
+                        idxp[k2 + j - 1 - jp - 1] = jp;
+                    }
+                } else {
+                    idxp[k2 - 1] = jprev;
+                }
                 jprev = j;
             } else {
                 k += 1;

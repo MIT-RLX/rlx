@@ -394,7 +394,8 @@ pub fn dgelsd_scipy(
 
 /// `np.linalg.inv(a)` as NumPy calls it: `dgesv$NEWLAPACK$ILP64` on `a` (n×n, row-major, copied
 /// to Fortran order) with the identity as its `n` right-hand sides. Returns the row-major
-/// inverse or LAPACK's `info`. Without Accelerate each column goes through [`dgesv_numpy`].
+/// inverse or LAPACK's `info`. Without Accelerate: OpenBLAS's multi-right-hand-side `dgesv`
+/// where it is ported (n ∈ {1, 2, 4}), else each column through [`dgesv_numpy`] (not at parity).
 pub fn inv_numpy(a: &[f64], n: usize) -> Result<Vec<f64>, i64> {
     trace(|| format!("dgesv inv n={n}"));
     #[cfg(rlx_cpu_blas_accelerate)]
@@ -430,6 +431,20 @@ pub fn inv_numpy(a: &[f64], n: usize) -> Result<Vec<f64>, i64> {
         // Fortran column j of B is column j of the inverse
         return Ok((0..n * n).map(|k| b[(k / n) + (k % n) * n]).collect());
     }
+    {
+        // OpenBLAS's multi-right-hand-side `dgesv` (the Linux reference, n ∈ {1, 2, 4})
+        let mut a_col: Vec<f64> = (0..n * n).map(|k| a[(k % n) * n + k / n]).collect();
+        let mut b: Vec<f64> = (0..n * n)
+            .map(|k| f64::from(u8::from(k % n == k / n)))
+            .collect();
+        if let Some(info) = crate::numpy_openblas::dgesv_nrhs(n, &mut a_col, &mut b, n) {
+            if info != 0 {
+                return Err(info as i64);
+            }
+            return Ok((0..n * n).map(|k| b[(k / n) + (k % n) * n]).collect());
+        }
+    }
+    // other orders: one column at a time — NOT at parity
     let mut out = vec![0.0f64; n * n];
     for j in 0..n {
         let e: Vec<f64> = (0..n).map(|i| f64::from(u8::from(i == j))).collect();

@@ -1,0 +1,31 @@
+[package]
+name = "rlx-shader"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description = "Export an RLX forward graph and its weights as a standalone WGSL compute shader, to run inside a renderer with no RLX at run time"
+authors.workspace      = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+readme                 = "README.md"
+repository.workspace   = true
+
+[dependencies]
+rlx-ir = { workspace = true }
+# The activation and binary-op math, so the shader computes exactly what the
+# backends do (one source for every language).
+rlxsl = { workspace = true }
+
+[dev-dependencies]
+# The exported module is valid WGSL (naga's validator, as wgpu runs it).
+naga = { version = "30", features = ["wgsl-in"] }
+# Runs the exported shader and compares it with the CPU backend.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "dx12", "wgsl"] }
+pollster = "0.3"
+rlx-runtime = { workspace = true, features = ["cpu"] }
+# `examples/bench_module.rs` reads the manifest.
+serde_json = "1"
+
+[lints]
+workspace = true

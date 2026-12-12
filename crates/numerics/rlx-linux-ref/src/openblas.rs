@@ -14,7 +14,9 @@
 //! `ddot_microk_haswell-2.c`, `driver/others/blas_l1_thread.c`).
 
 /// OpenBLAS's thread count on the reference machine (`num_cpu_avail` = 20 cores on
-/// msi): it decides how a level-1 call above its threshold is split, so the bits.
+/// msi): it decides how a level-1 call above its threshold, a large `dgemm` / `dgemv`, and
+/// (SciPy's 0.3.31) every multi-column `dtrtrs` are split, so the bits. A reference
+/// produced on another core count rounds those calls differently.
 pub const REFERENCE_THREADS: usize = 20;
 
 /// `ddot_kernel_8`: four 4-lane AVX2 accumulators over `n` (a multiple of 16)
@@ -388,6 +390,58 @@ pub fn dgesv(n: usize, a: &mut [f64], b: &mut [f64]) -> Option<usize> {
     Some(0)
 }
 
+/// `dgesv_` with `nrhs > 1` right-hand sides (`np.linalg.inv` passes the identity) as
+/// OpenBLAS 0.3.30–0.3.34 Haswell computes it for `n ∈ {1, 2, 4}`: `getf2`, `laswp`, then
+/// `getrs_single`'s `TRSM_LNLU` / `TRSM_LNUN` (`driver/level3/trsm_L.c`). At those orders
+/// each triangle is one block of the generic `trsm_kernel_LT` / `_LN`, so only their
+/// scalar `solve` runs: no FMA (measured against numpy 2.5.5 on 300 inverses; fused
+/// variants miss 71–253), and the upper diagonal applied as the reciprocal the packing
+/// routine stores (`INV(a) = ONE / a`), not a division. `a` is `n×n` column-major, `b`
+/// `n×nrhs` column-major. `None` for other `n`, where a further row block first takes a
+/// Haswell `dgemm` kernel update (not modelled); `nrhs == 1` is [`dgesv`]'s `trsv` path.
+pub fn dgesv_nrhs(n: usize, a: &mut [f64], b: &mut [f64], nrhs: usize) -> Option<usize> {
+    if nrhs == 1 {
+        return dgesv(n, a, b);
+    }
+    if !matches!(n, 1 | 2 | 4) {
+        return None;
+    }
+    let lda = n;
+    let mut ipiv = vec![0usize; n];
+    let info = getf2(n, n, a, lda, &mut ipiv);
+    if info != 0 {
+        return Some(info);
+    }
+    for j in 0..nrhs {
+        for (i, &p) in ipiv.iter().enumerate() {
+            if p - 1 != i {
+                b.swap(i + j * n, p - 1 + j * n);
+            }
+        }
+    }
+    // TRSM_LNLU: unit lower, forward (the packed diagonal is ONE)
+    for i in 0..n {
+        for j in 0..nrhs {
+            let bb = b[i + j * n];
+            for k in i + 1..n {
+                b[k + j * n] -= bb * a[k + i * lda];
+            }
+        }
+    }
+    // TRSM_LNUN: upper, backward, times the packed reciprocal
+    for i in (0..n).rev() {
+        let inv = 1.0 / a[i + i * lda];
+        for j in 0..nrhs {
+            let bb = b[i + j * n] * inv;
+            b[i + j * n] = bb;
+            for k in 0..i {
+                b[k + j * n] -= bb * a[k + i * lda];
+            }
+        }
+    }
+    Some(0)
+}
+
 /// How OpenBLAS threads a column-major `m×n×k` product: the row ranges of the
 /// `nthreads_m` thread rows (4-row kernel tiles start at each range's first row) and
 /// the column sub-parts (`(start, width)`, one kernel call each), or `None` when it
@@ -461,11 +515,20 @@ pub fn gemm_threads(m: usize, n: usize, k: usize) -> Option<GemmThreads> {
     if tm * tn <= 1 {
         return None;
     }
+    // `round_up(remainder, width, GEMM_PREFERRED_SIZE)`: 0.3.34's DYNAMIC_ARCH reads the
+    // Haswell table's single-precision 8; 0.3.30 compiled it out (1)
+    let pref = match crate::numpy_openblas() {
+        crate::OpenBlas::V0_3_30 => 1,
+        crate::OpenBlas::V0_3_34 => 8,
+    };
+    let round_up = |remainder: usize, width: usize| {
+        if pref > remainder || width <= pref { width } else { width.div_ceil(pref) * pref }
+    };
     let mut rows = vec![];
     let (mut start, mut left, mut parts) = (0usize, m, 0usize);
     while left > 0 {
         let w = (left + tm - parts - 1) / (tm - parts);
-        let w = w.min(left);
+        let w = round_up(left, w).min(left);
         rows.push((start, w));
         start += w;
         left -= w;
@@ -477,7 +540,7 @@ pub fn gemm_threads(m: usize, n: usize, k: usize) -> Option<GemmThreads> {
         let mut wn = (left + tn - j - 1) / (tn - j);
         left -= wn;
         for i in 0..tm {
-            let w = ((wn + tm - i - 1) / (tm - i)).max(SWITCH).min(wn);
+            let w = round_up(wn, ((wn + tm - i - 1) / (tm - i)).max(SWITCH)).min(wn);
             wn -= w;
             if w > 0 {
                 let div_n = w.div_ceil(2);
@@ -1056,6 +1119,197 @@ pub fn dtrmm(
 }
 
 // ── the level-2/3 symmetric kernels `DSYTRD` calls ───────────────────────────
+
+// ── the BLAS / LAPACK SciPy's own extensions call (L-BFGS-B) ────────────────
+
+/// `daxpy` through the interface with unit strides: nothing when `n == 0` or
+/// `alpha == 0`, else the Haswell `daxpy_k`.
+pub fn daxpy_blas(n: usize, alpha: f64, x: &[f64], y: &mut [f64]) {
+    if n == 0 || alpha == 0.0 {
+        return;
+    }
+    daxpy(n, alpha, x, y);
+}
+
+/// `dpotrf('U', n, a, lda)` as OpenBLAS 0.3.30–0.3.31 Haswell computes it for
+/// `n ≤ DTB_ENTRIES / 2 = 32` (`potrf_U_single` → `lapack/potf2/potf2_U.c`): per column
+/// `ajj = a[j,j] − ddot_k(j, a[:j,j], a[:j,j])`, `sqrt`, then the row right of the
+/// diagonal updated by the transposed `dgemv_t` kernel (`alpha = −1`, `y` at stride
+/// `lda`) and scaled by `dscal(1 / ajj)`. Returns LAPACK's `info`, or `None` for larger
+/// `n` (the blocked recursive path is not modelled).
+pub fn dpotrf_upper(n: usize, a: &mut [f64], lda: usize) -> Option<i32> {
+    if n > 32 {
+        return None;
+    }
+    for j in 0..n {
+        let col = &a[j * lda..j * lda + j];
+        let ajj = a[j + j * lda] - ddot(j, col, 1, col, 1);
+        if ajj <= 0.0 || ajj.is_nan() {
+            a[j + j * lda] = ajj;
+            return Some(j as i32 + 1);
+        }
+        let ajj = ajj.sqrt();
+        a[j + j * lda] = ajj;
+        let i = n - j - 1;
+        if i > 0 {
+            // y = a[j, j+1..] (stride lda), A = a[0..j, j+1..], x = a[0..j, j]
+            // (`y` keeps its stride: the kernel adds a strided `y` with an fma)
+            let x: Vec<f64> = a[j * lda..j * lda + j].to_vec();
+            let am: Vec<f64> = a[(j + 1) * lda..].to_vec();
+            dgemv_t(j, i, -1.0, &am, lda, &x, &mut a[j + (j + 1) * lda..], lda);
+            dscal(i, 1.0 / ajj, &mut a[j + (j + 1) * lda..], lda);
+        }
+    }
+    Some(0)
+}
+
+/// `dtrtrs('U', trans, 'N', n, 1, a, lda, b, n)` (OpenBLAS `interface/lapack/trtrs.c`):
+/// `info = i + 1` at the first zero diagonal, else `trtrs_single`'s `trsv` for one
+/// right-hand side, `n ≤ DTB_ENTRIES = 64` (one block): `dtrsv_NUN` (`trsv_U.c`) from the
+/// bottom, `b[i] /= a[i,i]` then the Haswell `daxpy_k` up the column; `dtrsv_TUN`
+/// (`trsv_L.c` transposed) from the top, `b[i] −= ddot_k(i, a[:i,i], b[:i])` then the
+/// division. `None` for larger `n`.
+pub fn dtrtrs_upper(transpose: bool, n: usize, a: &[f64], lda: usize, b: &mut [f64]) -> Option<i32> {
+    if n > 64 {
+        return None;
+    }
+    for i in 0..n {
+        if a[i + i * lda] == 0.0 {
+            return Some(i as i32 + 1);
+        }
+    }
+    if transpose {
+        for i in 0..n {
+            if i > 0 {
+                let d = ddot(i, &a[i * lda..i * lda + i], 1, &b[..i], 1);
+                b[i] -= d;
+            }
+            b[i] /= a[i + i * lda];
+        }
+    } else {
+        for i in (0..n).rev() {
+            b[i] /= a[i + i * lda];
+            if i > 0 {
+                let bi = b[i];
+                let (lo, _) = b.split_at_mut(i);
+                daxpy(i, -bi, &a[i * lda..i * lda + i], lo);
+            }
+        }
+    }
+    Some(0)
+}
+
+/// `dtrtrs('U', 'T', 'N', n, nrhs, a, lda, b, ldb)` with `nrhs > 1` (L-BFGS-B's `formk`) as
+/// SciPy's bundled OpenBLAS (0.3.30–0.3.31) runs it on the reference machine: `trtrs.c`
+/// there threads every call (`num_cpu_avail`; 0.3.34 added a single-thread guard below
+/// m = 64), so `trtrs_parallel`'s `gemm_thread_n` gives each of [`REFERENCE_THREADS`]
+/// threads `⌈left / threads left⌉` columns, and each range runs `TRSM_LTUN`
+/// (`driver/level3/trsm_L.c`, forward, `n ≤ GEMM_Q`): columns to `trsm_kernel_LT` in
+/// chunks of 24 (else 8, else the rest); inside, column blocks of 8 then 4 / 2 / 1, row
+/// blocks of 4 then 2 / 1. A row block past the first is first updated by the Haswell
+/// `dgemm` kernel with `alpha = −1` (`C + (−acc)`: `acc` the k-chain from its first plain
+/// product, or — a width-1 call on a 4-row tile — four accumulators by `k mod 4` over the
+/// first `8⌊k/8⌋`, the rest into the first, `(r0+r1)+(r2+r3)`), then the generic `solve`:
+/// `bb = c · (1 / a_ii)` (the reciprocal the packing stores), `c_k −= bb · a_ik` unfused.
+/// Traced through SciPy 1.18.1's library (its `gotoblas` table patched to log the kernel
+/// calls). `a` upper, column-major. `info` at the first zero diagonal; `None` when
+/// `n > 256`.
+pub fn dtrtrs_upper_t_nrhs(n: usize, nrhs: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) -> Option<i32> {
+    if n > 256 {
+        return None;
+    }
+    for i in 0..n {
+        if a[i + i * lda] == 0.0 {
+            return Some(i as i32 + 1);
+        }
+    }
+    // L = Uᵀ: L(k, i) = U(i, k)
+    let l = |k: usize, i: usize| a[i + k * lda];
+    let inv: Vec<f64> = (0..n).map(|i| 1.0 / a[i + i * lda]).collect();
+    // the row blocks of `trsm_kernel_LT`: 4s, then 2, then 1
+    let mut rows = Vec::new();
+    let mut r = 0;
+    while r + 4 <= n {
+        rows.push((r, 4));
+        r += 4;
+    }
+    for w in [2, 1] {
+        if n & w != 0 {
+            rows.push((r, w));
+            r += w;
+        }
+    }
+    // the kernel calls' column blocks: per thread range, trsm_L.c's chunks, each in 8s
+    // then 4 / 2 / 1
+    let mut cols = Vec::new();
+    let (mut start, mut left) = (0, nrhs);
+    let mut threads = REFERENCE_THREADS;
+    while left > 0 {
+        let width = left.div_ceil(threads);
+        let mut js = start;
+        while js < start + width {
+            let rest = start + width - js;
+            // (any multiple-of-8 chunk gives the same tiles: the kernel blocks by 8)
+            let chunk = if rest >= 24 { 24 } else if rest > 8 { 8 } else { rest };
+            let mut c = js;
+            while c + 8 <= js + chunk {
+                cols.push((c, 8));
+                c += 8;
+            }
+            for w in [4, 2, 1] {
+                if chunk & w != 0 {
+                    cols.push((c, w));
+                    c += w;
+                }
+            }
+            js += chunk;
+        }
+        start += width;
+        left -= width;
+        threads -= 1;
+    }
+    for &(c0, nw) in &cols {
+        for &(r0, mw) in &rows {
+            if r0 > 0 {
+                let rotated = nw == 1 && mw == 4;
+                for k in r0..r0 + mw {
+                    for j in c0..c0 + nw {
+                        let x = |q: usize| b[q + j * ldb];
+                        let acc = if rotated {
+                            let mut rr = [0.0f64; 4];
+                            let full = r0 / 8 * 8;
+                            for q in 0..full {
+                                rr[q % 4] = fmadd(l(k, q), x(q), rr[q % 4]);
+                            }
+                            for q in full..r0 {
+                                rr[0] = fmadd(l(k, q), x(q), rr[0]);
+                            }
+                            (rr[0] + rr[1]) + (rr[2] + rr[3])
+                        } else {
+                            let mut acc = l(k, 0) * x(0);
+                            for q in 1..r0 {
+                                acc = fmadd(l(k, q), x(q), acc);
+                            }
+                            acc
+                        };
+                        // the kernel's `C + alpha·acc` with alpha = −1 (exact)
+                        b[k + j * ldb] += -acc;
+                    }
+                }
+            }
+            for i in r0..r0 + mw {
+                for j in c0..c0 + nw {
+                    let bb = b[i + j * ldb] * inv[i];
+                    b[i + j * ldb] = bb;
+                    for k in i + 1..r0 + mw {
+                        b[k + j * ldb] -= bb * l(k, i);
+                    }
+                }
+            }
+        }
+    }
+    Some(0)
+}
 
 /// `y += alpha·x` with the Haswell `daxpy_k` (unit strides), for the crate's LAPACK.
 pub(crate) fn daxpy_unit(n: usize, alpha: f64, x: &[f64], y: &mut [f64]) {

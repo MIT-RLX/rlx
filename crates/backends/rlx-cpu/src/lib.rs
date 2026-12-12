@@ -54,6 +54,8 @@ pub mod scipy_blas;
 pub use expand::{NO_THUNK_ARM, expand_cpu_nop_fused, prepare_graph_for_thunks};
 pub use rlx_linux_ref::lapack as numpy_lapack;
 pub use rlx_linux_ref::openblas as numpy_openblas;
+/// Which numpy OpenBLAS release [`numpy_openblas`] reproduces (process-wide).
+pub use rlx_linux_ref::{OpenBlas, use_numpy_openblas};
 pub mod gdn;
 pub mod gguf_matmul;
 pub(crate) mod gguf_route;

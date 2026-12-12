@@ -680,6 +680,8 @@ fn dlaed2(
     let imax = ob_idamax(&z[..n]);
     let jmax = ob_idamax(&d[..n]);
     let eps = EPS;
+    // (LAPACK 3.12.1's EIGHT*EIGHT*EPS is not in numpy 2.5.5's 0.3.34 snapshot: its
+    // compiled dlaed2 still multiplies by 8.0)
     let tol = 8.0 * eps * d[jmax].abs().max(z[imax].abs());
     if *rho * z[imax].abs() <= tol {
         // every eigenpair deflates: reorder by INDX
@@ -1102,11 +1104,24 @@ fn dlaed4(n: usize, i: usize, d: &[f64], z: &[f64], delta: &mut [f64], rho: f64)
         }
         let temp = tau + eta;
         if temp > dltub || temp < dltlb {
-            eta = if w < 0.0 {
-                (dltub - tau) / TWO
+            if crate::v34() {
+                // LAPACK 3.12.1: the geometric mean of the Newton and bisection steps when
+                // the Newton step stays inside the bracket
+                let eta1 = -w / (dpsi + dphi);
+                let temp1 = tau + eta1;
+                let eta2 = if w < 0.0 { (dltub - tau) / TWO } else { (dltlb - tau) / TWO };
+                eta = if dltlb <= temp1 && temp1 <= dltub {
+                    1.0f64.copysign(eta1) * eta1.abs().sqrt() * eta2.abs().sqrt()
+                } else {
+                    eta2
+                };
             } else {
-                (dltlb - tau) / TWO
-            };
+                eta = if w < 0.0 {
+                    (dltub - tau) / TWO
+                } else {
+                    (dltlb - tau) / TWO
+                };
+            }
         }
         for j in 1..=n {
             delta[j - 1] -= eta;
@@ -1447,11 +1462,24 @@ fn dlaed4(n: usize, i: usize, d: &[f64], z: &[f64], delta: &mut [f64], rho: f64)
         }
         let temp = tau + eta;
         if temp > dltub || temp < dltlb {
-            eta = if w < 0.0 {
-                (dltub - tau) / TWO
+            if crate::v34() {
+                // LAPACK 3.12.1: the geometric mean of the Newton and bisection steps when
+                // the Newton step stays inside the bracket
+                let eta1 = -w / dw;
+                let temp1 = tau + eta1;
+                let eta2 = if w < 0.0 { (dltub - tau) / TWO } else { (dltlb - tau) / TWO };
+                eta = if dltlb <= temp1 && temp1 <= dltub {
+                    1.0f64.copysign(eta1) * eta1.abs().sqrt() * eta2.abs().sqrt()
+                } else {
+                    eta2
+                };
             } else {
-                (dltlb - tau) / TWO
-            };
+                eta = if w < 0.0 {
+                    (dltub - tau) / TWO
+                } else {
+                    (dltlb - tau) / TWO
+                };
+            }
         }
         for j in 1..=n {
             delta[j - 1] -= eta;

@@ -5193,6 +5193,7 @@ dependencies = [
  "rlx-onnx-import",
  "rlx-pkg",
  "rlx-runtime",
+ "rlx-shader",
  "safetensors",
  "serde",
  "serde_json",
@@ -5696,6 +5697,7 @@ name = "rlx-lbfgsb"
 version = "0.2.20"
 dependencies = [
  "rlx-cpu",
+ "rlx-libm",
  "serde_json",
 ]
 
@@ -6153,6 +6155,19 @@ dependencies = [
 [[package]]
 name = "rlx-search"
 version = "0.2.20"
+
+[[package]]
+name = "rlx-shader"
+version = "0.2.20"
+dependencies = [
+ "naga 30.0.1",
+ "pollster",
+ "rlx-ir",
+ "rlx-runtime",
+ "rlxsl",
+ "serde_json",
+ "wgpu",
+]
 
 [[package]]
 name = "rlx-signal"

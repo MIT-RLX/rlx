@@ -46,4 +46,4 @@ pub use prepare_ad::{
     prepare_module_for_ad,
 };
 pub use split_vjp::{SAVED_PARAM_PREFIX, SavedActivation, SplitVjp, SplitVjpError, split_vjp};
-pub use vmap::vmap;
+pub use vmap::{vmap, vmap_params};

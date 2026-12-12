@@ -7,6 +7,8 @@ outputs on macOS arm64, each as an FNV-1a hash of its float bit patterns (plus a
 in hex for diagnosis). Inputs come from the LCG of rlx-pocketfft's generator.
 
     /Users/Shared/universal-brain-ref/venv/bin/python -I tools/gen_vectors.py
+    msi (Linux x86-64, dipy beside the venv, not in it):
+    PYTHONPATH=~/dipy-overlay ~/universal-brain-ref/venv/bin/python gen_vectors.py
 """
 import json, pathlib, sys
 import numpy as np, scipy, scipy.ndimage as ndi
@@ -206,6 +208,8 @@ sdr_cases.append({"sigma_diff": 1.5, "radius": 3, "level_iters": [3, 3, 2], "gri
                   "disp_world2grid": [float(v).hex() for v in m.disp_world2grid.ravel()], "disp_shape": [int(v) for v in m.disp_shape],
                   "points_inverse": [float(v).hex() for v in m.transform_points_inverse(pts).ravel()]})
 out["sdr"] = {"fnv_moving_on_static": fnv(mv_on_s), "cases": sdr_cases}
-dst = pathlib.Path(__file__).resolve().parent.parent / "tests" / "vectors" / "vectors.json"
+sub = () if sys.platform == "darwin" else ("linux-x86_64",)
+dst = pathlib.Path(__file__).resolve().parent.parent.joinpath("tests", "vectors", *sub, "vectors.json")
+dst.parent.mkdir(exist_ok=True)
 dst.write_text(json.dumps(out, indent=1))
 print("wrote", dst)

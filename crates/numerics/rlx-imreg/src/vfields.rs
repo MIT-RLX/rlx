@@ -8,6 +8,7 @@
 
 use rayon::prelude::*;
 
+use crate::Fmadd;
 use crate::Shape;
 
 /// `(k, i, j)` of flat voxel `v`.
@@ -50,9 +51,9 @@ impl Voxel for f32 {
 #[inline(always)]
 pub fn apply_affine(a: &Affine, x0: f64, x1: f64, x2: f64, h: f64) -> [f64; 3] {
     std::array::from_fn(|i| {
-        let t = a[i][0].mul_add(x0, a[i][1] * x1);
-        let t = a[i][2].mul_add(x2, t);
-        h.mul_add(a[i][3], t)
+        let t = a[i][0].fmadd(x0, a[i][1] * x1);
+        let t = a[i][2].fmadd(x2, t);
+        h.fmadd(a[i][3], t)
     })
 }
 
@@ -89,7 +90,7 @@ pub fn interpolate_scalar<T: Voxel>(
     let mut inside = 0;
     let mut out;
     // `out += w * v`: the product fused into the sum, in double, then stored in T
-    let add = |out: T, w: f64, v: f64| T::of(w.mul_add(v, out.f()));
+    let add = |out: T, w: f64, v: f64| T::of(w.fmadd(v, out.f()));
     if ii >= 0 && jj >= 0 && kk >= 0 {
         out = T::of(alpha * beta * gamma * at(kk, ii, jj));
         inside += 1;
@@ -248,7 +249,7 @@ pub fn interpolate_vector<T: Voxel>(
     };
     let add = |out: &mut [T; 3], w: f64, k: i64, i: i64, j: i64| {
         for (t, o) in out.iter_mut().enumerate() {
-            *o = T::of(w.mul_add(at(k, i, j, t), o.f()));
+            *o = T::of(w.fmadd(at(k, i, j, t), o.f()));
         }
     };
     if ii >= 0 && jj >= 0 && kk >= 0 {
@@ -322,9 +323,9 @@ fn compose_one<T: Voxel>(
     );
     if inside {
         [
-            T::of(t.mul_add(w[0].f(), dkk)),
-            T::of(t.mul_add(w[1].f(), dii)),
-            T::of(t.mul_add(w[2].f(), djj)),
+            T::of(t.fmadd(w[0].f(), dkk)),
+            T::of(t.fmadd(w[1].f(), dii)),
+            T::of(t.fmadd(w[2].f(), djj)),
         ]
     } else {
         [T::of(0.0); 3]
@@ -424,7 +425,7 @@ pub fn invert_fixed_point<T: Voxel>(
                     epsilon
                 };
                 for t in 0..3 {
-                    pv[t] = T::of((-step).mul_add(qv[t].f(), pv[t].f()));
+                    pv[t] = T::of((-step).fmadd(qv[t].f(), pv[t].f()));
                 }
             });
         error /= n as f64;

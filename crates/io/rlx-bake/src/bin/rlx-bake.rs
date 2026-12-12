@@ -40,6 +40,7 @@ fn usage(argv0: &str) -> String {
              \t\t[--weights path] [--weights-policy f32|packed|auto] \\\n\
              {opt_help}\n\
              \t{argv0} convert <in.rlx> -o <out.rlxp>\n\
+             \t{argv0} shader <in.rlx> -o <out-prefix> [--inline] [--fast-math] [--dynamic] [--f16] [--workgroup N]\n\
              \t{argv0} import-onnx <in.onnx> -o <out.rlxp> [--no-graph] [--container flat|zip|dir]\n\
              \t{argv0} decrypt <encrypted.rlx> -o <plain.rlx> \\\n\
              \t\t--password SECRET | --password-env VAR\n\n\
@@ -69,6 +70,7 @@ fn usage(argv0: &str) -> String {
              \t\t[--weights path] [--weights-policy f32|packed|auto] \\\n\
              {opt_help}\n\
              \t{argv0} convert <in.rlx> -o <out.rlxp>\n\
+             \t{argv0} shader <in.rlx> -o <out-prefix> [--inline] [--fast-math] [--dynamic] [--f16] [--workgroup N]\n\
              \t{argv0} import-onnx <in.onnx> -o <out.rlxp> [--no-graph]  (needs `--features onnx`)\n\
              \t(encryption: rebuild with `--features encrypt`)\n\n\
              profiles (--opt):\n\
@@ -135,6 +137,10 @@ fn run() -> Result<()> {
 
     if args[1] == "convert" {
         return run_convert(argv0, &args[2..]);
+    }
+
+    if args[1] == "shader" {
+        return run_shader(argv0, &args[2..]);
     }
 
     if args[1] == "import-onnx" {
@@ -443,6 +449,96 @@ fn run_convert(argv0: &str, args: &[String]) -> Result<()> {
     let output = output.with_context(|| format!("missing -o <out.rlxp>\n{}", usage(argv0)))?;
     convert_rlx_to_rlxp(&input, &output, None)?;
     eprintln!("converted {} → {}", input.display(), output.display());
+    Ok(())
+}
+
+/// `shader`: the baked network as a standalone WGSL compute shader
+/// (`rlx_shader`), for a renderer or browser to run without RLX. Writes
+/// `<prefix>.wgsl`, the dispatch manifest `<prefix>.json` and, unless
+/// `--inline`, the weights `<prefix>.weights` (f32, little-endian).
+fn run_shader(argv0: &str, args: &[String]) -> Result<()> {
+    use rlx_shader::{ExportOptions, WeightStorage, export_wgsl};
+    let mut input: Option<PathBuf> = None;
+    let mut prefix: Option<PathBuf> = None;
+    let mut opts = ExportOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .with_context(|| format!("{} requires a path", args[i - 1]))?;
+                prefix = Some(PathBuf::from(p));
+            }
+            "--inline" => opts.weights = WeightStorage::Inline,
+            "--fast-math" => opts.fast_math = true,
+            "--dynamic" => opts.dynamic_size = true,
+            "--f16" => opts.f16 = true,
+            "--workgroup" => {
+                i += 1;
+                let v = args.get(i).context("--workgroup requires a size")?;
+                opts.workgroup_size = v.parse().with_context(|| format!("--workgroup {v}"))?;
+            }
+            other if other.starts_with('-') => {
+                bail!("unknown flag {other}\n{}", usage(argv0));
+            }
+            other => {
+                if input.is_some() {
+                    bail!("unexpected argument {other}\n{}", usage(argv0));
+                }
+                input = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+    let input = input.with_context(|| format!("missing .rlx input\n{}", usage(argv0)))?;
+    let prefix = prefix.with_context(|| format!("missing -o <out-prefix>\n{}", usage(argv0)))?;
+    let mut file = rlx_bake::read_rlx(&input)?;
+    // A compact bake keeps the bytes in the table: put them back in the graph.
+    file.materialize_weights()?;
+    // Parameters left unbaked take their values from the table, by name.
+    let mut values: Vec<(String, Vec<f32>)> = Vec::new();
+    for w in &file.weights {
+        if w.encoding != "f32" {
+            bail!(
+                "weight {} is {}: the shader reads f32 (bake with `--opt merge` or `--opt exact`, not `size`)",
+                w.name,
+                w.encoding
+            );
+        }
+        let v = w
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        values.push((w.name.clone(), v));
+    }
+    let params: Vec<(&str, &[f32])> = values
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_slice()))
+        .collect();
+    let m = export_wgsl(&file.graph, &params, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let with = |ext: &str| {
+        let mut p = prefix.clone().into_os_string();
+        p.push(ext);
+        PathBuf::from(p)
+    };
+    std::fs::write(with(".wgsl"), &m.wgsl)?;
+    std::fs::write(with(".json"), m.manifest_json())?;
+    if !m.weights.is_empty() {
+        std::fs::write(with(".weights"), m.weights_le_bytes())?;
+    }
+    eprintln!(
+        "{} → {}.wgsl: {} passes, {} weights, arena {} floats",
+        input.display(),
+        prefix.display(),
+        m.passes.len(),
+        m.weights.len(),
+        m.arena_len
+    );
     Ok(())
 }
 

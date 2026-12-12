@@ -60,6 +60,7 @@ members = [
     # GPU/accelerator backends (future, ranked by hardware-coverage gap)
     # "rlx-directml",  # Windows NPUs (Copilot+ / Hexagon / Intel-AMD NPU) via DirectML
 
+    "crates/io/rlx-shader",      # Forward graph + weights → standalone WGSL compute shader
     "crates/io/rlx-gguf",        # GGUF parser + dequant + quant encoders + writer
     "crates/io/rlx-gguf-convert", # safetensors / ONNX → GGUF conversion with per-tensor quant
     "crates/io/rlx-bake",        # Offline weight bake: graph + weights → optimized *.rlx
@@ -313,6 +314,7 @@ rlx-wgpu = { path = "crates/backends/rlx-wgpu", version = "0.2.20" }
 rlx-xdna = { path = "crates/backends/rlx-xdna", version = "0.2.20" }
 rlx-egpu = { path = "crates/backends/rlx-egpu", version = "0.2.20" }
 rlxsl = { path = "crates/tooling/rlxsl", version = "0.2.20" }
+rlx-shader = { path = "crates/io/rlx-shader", version = "0.2.20" }
 
 [workspace.lints.rust]
 unused = { level = "warn" }

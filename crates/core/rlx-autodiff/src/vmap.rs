@@ -23,6 +23,7 @@
 //! Pairs naturally with `Op::BatchedDenseSolve` for batched implicit
 //! solves.
 
+use rlx_ir::op::BinaryOp;
 use rlx_ir::shape::Dim;
 use rlx_ir::*;
 use std::collections::{HashMap, HashSet};
@@ -44,6 +45,31 @@ use std::collections::{HashMap, HashSet};
 /// # Panics
 /// Panics on any op without a vmap rule. Add rules incrementally.
 pub fn vmap(forward: &Graph, batched_input_names: &[&str], batch_size: usize) -> Graph {
+    vmap_params(forward, batched_input_names, &[], batch_size)
+}
+
+/// [`vmap`] that also batches the `Op::Param`s named in
+/// `batched_param_names`: each gains a leading `[batch_size, ...]` axis,
+/// so member `i` of the batch runs with its own slice of those params.
+///
+/// With every trainable param batched this stacks `batch_size`
+/// independent models (an ensemble, or one model per seed) into one
+/// graph: each matmul becomes a batched matmul, each op runs once for
+/// all members. Summing the batched loss over axis 0 and differentiating
+/// gives each member's slice the gradient of its own loss.
+///
+/// Rules that differ from shared params: a batched weight of rank 2
+/// turns `x · W` into one batched matmul over the flattened rows; a
+/// batched LayerNorm/RmsNorm scale and shift are applied after the norm;
+/// a batched attention folds the member axis into its batch axis; and a
+/// batched operand of lower rank gets size-1 axes after the member axis,
+/// so broadcasting still aligns it to the right.
+pub fn vmap_params(
+    forward: &Graph,
+    batched_input_names: &[&str],
+    batched_param_names: &[&str],
+    batch_size: usize,
+) -> Graph {
     // DiT modulation fused ops have no batch rule; expand to LN/Mul/Add first.
     let forward_owned;
     let forward = if forward
@@ -58,6 +84,7 @@ pub fn vmap(forward: &Graph, batched_input_names: &[&str], batch_size: usize) ->
     };
 
     let batched_set: HashSet<&str> = batched_input_names.iter().copied().collect();
+    let batched_params: HashSet<&str> = batched_param_names.iter().copied().collect();
     let mut out = Graph::new(format!("{}_vmap", forward.name));
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
     // Set of node IDs (in the OUTPUT graph) that carry a leading batch
@@ -79,11 +106,15 @@ pub fn vmap(forward: &Graph, batched_input_names: &[&str], batch_size: usize) ->
                     out.input(name.clone(), node.shape.clone())
                 }
             }
-            Op::Param { name } => {
-                // Params are always shared in the MVP. Convert to
-                // Input if you need batched params.
-                out.param(name.clone(), node.shape.clone())
+            Op::Param { name } if batched_params.contains(name.as_str()) => {
+                let mut dims: Vec<Dim> = vec![Dim::Static(batch_size)];
+                dims.extend(node.shape.dims().iter().copied());
+                let s = Shape::from_dims(&dims, node.shape.dtype());
+                let id = out.param(name.clone(), s);
+                batched.insert(id);
+                id
             }
+            Op::Param { name } => out.param(name.clone(), node.shape.clone()),
             Op::Constant { data } => out.add_node(
                 Op::Constant { data: data.clone() },
                 vec![],
@@ -132,13 +163,20 @@ fn vmap_op(
     match &node.op {
         // ── Pure elementwise — broadcast unbatched inputs, apply op ──
         Op::Binary(_) | Op::Activation(_) | Op::Where | Op::Compare(_) | Op::Cast { .. } => {
+            // Operands broadcast against each other right-aligned, so a
+            // lower-rank batched operand needs size-1 axes after its
+            // member axis ([B, N] next to [B, S, N] → [B, 1, N]).
+            let rank = orig_shape.rank() + 1;
             let lifted: Vec<NodeId> = new_inputs
                 .iter()
-                .map(|&id| lift_to_batched(out, id, batched, batch_size))
+                .map(|&id| {
+                    let id = lift_to_batched(out, id, batched, batch_size);
+                    batched.insert(id);
+                    let id = align_batched_rank(out, id, rank);
+                    batched.insert(id);
+                    id
+                })
                 .collect();
-            for &id in &lifted {
-                batched.insert(id);
-            }
             out.add_node(node.op.clone(), lifted, batched_shape())
         }
 
@@ -172,6 +210,10 @@ fn vmap_op(
         Op::Expand { target_shape } => {
             let lifted = lift_to_batched(out, new_inputs[0], batched, batch_size);
             batched.insert(lifted);
+            // [B, N] expanding to [B, S, N]: line N up with the target's
+            // last axis first.
+            let lifted = align_batched_rank(out, lifted, target_shape.len() + 1);
+            batched.insert(lifted);
             let mut bsh: Vec<i64> = vec![batch_size as i64];
             bsh.extend(target_shape.iter().copied());
             out.add_node(
@@ -202,8 +244,41 @@ fn vmap_op(
         // [B, M, K] @ [B, K, N] → [B, M, N], and [B, M, K] @ [K, N]
         // also works via broadcasting.
         Op::MatMul => {
-            let a = lift_to_batched(out, new_inputs[0], batched, batch_size);
-            let b = lift_to_batched(out, new_inputs[1], batched, batch_size);
+            let (a_in, b_in) = (new_inputs[0], new_inputs[1]);
+            let a_rank = node_rank(out, a_in, batched);
+            let b_rank = node_rank(out, b_in, batched);
+            if batched.contains(&b_in) && b_rank == 2 {
+                // A per-member weight [B, K, N]: flatten x's rows to
+                // [B, M, K] and run one batched matmul.
+                let a = lift_to_batched(out, a_in, batched, batch_size);
+                batched.insert(a);
+                let a_dims = static_dims(&out.node(a).shape);
+                let k = *a_dims.last().expect("matmul operand has rank ≥ 1");
+                let m: usize = a_dims[1..a_dims.len() - 1].iter().product();
+                let flat = reshape_static(out, a, &[batch_size, m, k]);
+                let n_out = static_dims(&out.node(b_in).shape)[2];
+                let mm = out.matmul(
+                    flat,
+                    b_in,
+                    Shape::new(&[batch_size, m, n_out], dtype),
+                );
+                let id = reshape_static(out, mm, &static_dims(&batched_shape()));
+                batched.insert(mm);
+                return id;
+            }
+            if !batched.contains(&b_in) && b_rank <= a_rank {
+                // Shared weight: matmul broadcasts it over [B, ...] as is.
+                let a = lift_to_batched(out, a_in, batched, batch_size);
+                batched.insert(a);
+                return out.matmul(a, b_in, batched_shape());
+            }
+            let rank = a_rank.max(b_rank) + 1;
+            let a = lift_to_batched(out, a_in, batched, batch_size);
+            batched.insert(a);
+            let a = align_batched_rank(out, a, rank);
+            let b = lift_to_batched(out, b_in, batched, batch_size);
+            batched.insert(b);
+            let b = align_batched_rank(out, b, rank);
             batched.insert(a);
             batched.insert(b);
             out.matmul(a, b, batched_shape())
@@ -379,7 +454,7 @@ fn vmap_op(
             let lifted = lift_to_batched(out, new_inputs[0], batched, batch_size);
             batched.insert(lifted);
             out.add_node(
-                Op::Softmax { axis: *axis + 1 },
+                Op::Softmax { axis: shift_axis(*axis) },
                 vec![lifted],
                 batched_shape(),
             )
@@ -391,7 +466,7 @@ fn vmap_op(
             batched.insert(lifted);
             out.add_node(
                 Op::Cumsum {
-                    axis: *axis + 1,
+                    axis: shift_axis(*axis),
                     exclusive: *exclusive,
                 },
                 vec![lifted],
@@ -407,28 +482,22 @@ fn vmap_op(
         Op::LayerNorm { axis, eps } => {
             let x = lift_to_batched(out, new_inputs[0], batched, batch_size);
             batched.insert(x);
-            out.add_node(
-                Op::LayerNorm {
-                    axis: *axis + 1,
-                    eps: *eps,
-                },
-                vec![x, new_inputs[1], new_inputs[2]],
-                batched_shape(),
-            )
+            let op = Op::LayerNorm {
+                axis: shift_axis(*axis),
+                eps: *eps,
+            };
+            norm_with_batched_affine(out, op, x, new_inputs, batched, batched_shape())
         }
 
         // ── RmsNorm: shift axis by 1 ──
         Op::RmsNorm { axis, eps } => {
             let x = lift_to_batched(out, new_inputs[0], batched, batch_size);
             batched.insert(x);
-            out.add_node(
-                Op::RmsNorm {
-                    axis: *axis + 1,
-                    eps: *eps,
-                },
-                vec![x, new_inputs[1], new_inputs[2]],
-                batched_shape(),
-            )
+            let op = Op::RmsNorm {
+                axis: shift_axis(*axis),
+                eps: *eps,
+            };
+            norm_with_batched_affine(out, op, x, new_inputs, batched, batched_shape())
         }
 
         // ── Gather: shift axis by 1; both table and indices lift ──
@@ -1175,8 +1244,40 @@ fn vmap_op(
         // engineering before vmap can support them. Panic with a
         // pointer to the right follow-up rather than silently lifting
         // and producing wrong shapes.
-        Op::Attention { .. }
-        | Op::FusedAttentionBlock { .. }
+        Op::Attention { .. } => {
+            // Attention is independent per batch row: fold the member
+            // axis into it ([B, N, ...] → [B·N, ...]), attend, unfold.
+            let q = lift_to_batched(out, new_inputs[0], batched, batch_size);
+            batched.insert(q);
+            let rows = static_dims(&out.node(q).shape)[1];
+            let folded: Vec<NodeId> = new_inputs
+                .iter()
+                .map(|&id| {
+                    let id = lift_to_batched(out, id, batched, batch_size);
+                    batched.insert(id);
+                    let mut dims = static_dims(&out.node(id).shape);
+                    let id = if dims[1] != rows {
+                        // A mask shared across rows ([B, 1, ...]).
+                        assert_eq!(dims[1], 1, "vmap attention: operand rows");
+                        dims[1] = rows;
+                        let t: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
+                        let s = Shape::new(&dims, out.node(id).shape.dtype());
+                        out.add_node(Op::Expand { target_shape: t }, vec![id], s)
+                    } else {
+                        id
+                    };
+                    let mut f = vec![batch_size * rows];
+                    f.extend_from_slice(&dims[2..]);
+                    reshape_static(out, id, &f)
+                })
+                .collect();
+            let mut f = vec![batch_size * rows];
+            f.extend_from_slice(&static_dims(orig_shape)[1..]);
+            let a = out.add_node(node.op.clone(), folded, Shape::new(&f, dtype));
+            reshape_static(out, a, &static_dims(&batched_shape()))
+        }
+
+        Op::FusedAttentionBlock { .. }
         | Op::FusedTransformerLayer { .. }
         | Op::Rope { .. } => panic!(
             "vmap: {:?} kernels expect a fixed input rank — extra batch \
@@ -1611,10 +1712,93 @@ fn lift_to_batched(
     )
 }
 
+/// A signed axis after a leading axis is added: negative axes count
+/// from the end and stay put.
+fn shift_axis(axis: i32) -> i32 {
+    if axis < 0 { axis } else { axis + 1 }
+}
+
+/// Rank of `id` without its member axis.
+fn node_rank(out: &Graph, id: NodeId, batched: &HashSet<NodeId>) -> usize {
+    out.node(id).shape.rank() - usize::from(batched.contains(&id))
+}
+
+fn static_dims(s: &Shape) -> Vec<usize> {
+    s.dims()
+        .iter()
+        .map(|d| match d {
+            Dim::Static(n) => *n,
+            Dim::Dynamic(_) => panic!("vmap: this rule needs static shapes"),
+        })
+        .collect()
+}
+
+fn reshape_static(out: &mut Graph, id: NodeId, dims: &[usize]) -> NodeId {
+    let s = Shape::new(dims, out.node(id).shape.dtype());
+    let new_shape = dims.iter().map(|&d| d as i64).collect();
+    out.add_node(Op::Reshape { new_shape }, vec![id], s)
+}
+
+/// A batched `[B, *s]` with `rank(s) + 1 < rank` → `[B, 1, ..., 1, *s]`.
+fn align_batched_rank(out: &mut Graph, id: NodeId, rank: usize) -> NodeId {
+    let dims = static_dims(&out.node(id).shape);
+    if dims.len() >= rank {
+        return id;
+    }
+    let mut d = vec![dims[0]];
+    d.extend(std::iter::repeat_n(1, rank - dims.len()));
+    d.extend_from_slice(&dims[1..]);
+    reshape_static(out, id, &d)
+}
+
+/// `LayerNorm` / `RmsNorm` of a batched `x` (`op` already has the
+/// shifted axis). Shared scale and shift stay on the kernel; batched
+/// ones are applied after a unit-scale, zero-shift norm.
+fn norm_with_batched_affine(
+    out: &mut Graph,
+    op: Op,
+    x: NodeId,
+    new_inputs: &[NodeId],
+    batched: &mut HashSet<NodeId>,
+    shape: Shape,
+) -> NodeId {
+    let (gamma, beta) = (new_inputs[1], new_inputs[2]);
+    if !batched.contains(&gamma) && !batched.contains(&beta) {
+        return out.add_node(op, vec![x, gamma, beta], shape);
+    }
+    let rank = shape.rank();
+    let unit = |out: &mut Graph, id: NodeId, v: f32| -> NodeId {
+        let s = out.node(id).shape.clone();
+        let s = if batched.contains(&id) {
+            Shape::from_dims(&s.dims()[1..], s.dtype())
+        } else {
+            s
+        };
+        assert_eq!(s.dtype(), DType::F32, "vmap: batched norm affine is f32 only");
+        let n = s.num_elements().expect("static norm affine");
+        let data = (0..n).flat_map(|_| v.to_le_bytes()).collect();
+        out.add_node(Op::Constant { data }, vec![], s)
+    };
+    let one = unit(out, gamma, 1.0);
+    let zero = unit(out, beta, 0.0);
+    let y = out.add_node(op, vec![x, one, zero], shape.clone());
+    batched.insert(y);
+    let affine = |out: &mut Graph, y: NodeId, p: NodeId, b: BinaryOp| -> NodeId {
+        let p = if batched.contains(&p) {
+            align_batched_rank(out, p, rank)
+        } else {
+            p
+        };
+        out.binary(b, y, p, shape.clone())
+    };
+    let y = affine(out, y, gamma, BinaryOp::Mul);
+    affine(out, y, beta, BinaryOp::Add)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rlx_ir::op::{BinaryOp, ReduceOp};
+    use rlx_ir::op::ReduceOp;
 
     /// Smallest possible vmap: elementwise scaling. f(x) = 2·x.
     /// vmap(f) over batch=4 should produce a graph with:

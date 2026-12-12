@@ -13,7 +13,7 @@ use crate::vfields::Voxel;
 pub fn gaussian_kernel1d(sigma: f64, radius: usize) -> Vec<f64> {
     let c = -0.5 / (sigma * sigma);
     let r = radius as i64;
-    let phi: Vec<f64> = (-r..=r).map(|x| (c * (x * x) as f64).exp()).collect();
+    let phi: Vec<f64> = (-r..=r).map(|x| rlx_libm::reference::exp(c * (x * x) as f64)).collect();
     let s = rlx_numpy::pairwise_sum(&phi);
     phi.iter().map(|v| v / s).collect()
 }
@@ -88,6 +88,10 @@ pub fn correlate1d_reflect<T: Voxel>(data: &mut [T], shape: Shape, axis: usize, 
     let stride: usize = shape[axis + 1..].iter().product();
     let n_lines = data.len() / length.max(1);
     let fw = |j: isize| weights[(size1 as isize + j) as usize];
+    // the macOS arm64 wheel is clang-contracted; the Linux x86-64 one is an SSE2 gcc build
+    // without FMA, whose loops add each product in source order
+    let fused = crate::fused();
+    let fma = |a: f64, b: f64, c: f64| if fused { a.mul_add(b, c) } else { a * b + c };
     // the l-th line along `axis` (C order over the other axes) starts here
     let base = |l: usize| (l / stride) * length * stride + l % stride;
     // lines are independent: filter them in parallel, then write them back
@@ -112,24 +116,24 @@ pub fn correlate1d_reflect<T: Voxel>(data: &mut [T], shape: Shape, axis: usize, 
                     // `size1 & !7` taps (outermost first) as plain 2-lane products added in
                     // order, the rest as scalar `fmadd`; a shorter kernel is all `fmadd`
                     acc = at(0) * fw(0);
-                    let plain = if size1 >= 10 { size1 & !7 } else { 0 };
+                    let plain = if !fused { size1 } else if size1 >= 10 { size1 & !7 } else { 0 };
                     for (k, jj) in (-(size1 as isize)..0).enumerate() {
                         let pair = at(jj) + at(-jj);
                         acc = if k < plain {
                             acc + pair * fw(jj)
                         } else {
-                            pair.mul_add(fw(jj), acc)
+                            fma(pair, fw(jj), acc)
                         };
                     }
                 } else if symmetric < 0 {
                     acc = at(0) * fw(0);
                     for jj in -(size1 as isize)..0 {
-                        acc = (at(jj) - at(-jj)).mul_add(fw(jj), acc);
+                        acc = fma(at(jj) - at(-jj), fw(jj), acc);
                     }
                 } else {
                     acc = at(size2 as isize) * fw(size2 as isize);
                     for jj in -(size1 as isize)..size2 as isize {
-                        acc = at(jj).mul_add(fw(jj), acc);
+                        acc = fma(at(jj), fw(jj), acc);
                     }
                 }
                 *o = acc;

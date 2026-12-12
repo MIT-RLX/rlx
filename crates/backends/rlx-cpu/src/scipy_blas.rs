@@ -4,10 +4,14 @@
 
 //! The BLAS / LAPACK routines SciPy's compiled extensions call, by the symbols they link: on
 //! macOS the Accelerate `…$NEWLAPACK` Fortran interface with 32-bit integers (`nm -u
-//! scipy/optimize/_lbfgsb*.so`). Their results are vendor properties — Accelerate's `daxpy`
-//! fuses, its `ddot` / `dnrm2` pick their own summation — so a port of SciPy code reaches
-//! bit parity only through these. Without Accelerate each falls back to the reference-BLAS
-//! loop (NOT at parity).
+//! scipy/optimize/_lbfgsb*.so`), on Linux x86-64 the wheel's bundled OpenBLAS (0.3.31,
+//! Haswell kernels; `scipy_ddot_` & co). Their results are vendor properties — Accelerate's
+//! `daxpy` fuses, its `ddot` / `dnrm2` pick their own summation, OpenBLAS's `dnrm2` sums
+//! in x87 — so a port of SciPy code reaches bit parity only through these. Accelerate is
+//! called while the Apple reference is selected ([`rlx_libm::platform::apple_reference`],
+//! not portable); otherwise the `rlx-linux-ref` OpenBLAS ports run, at parity with the
+//! Linux wheel (`dpotrf` up to n = 32; `dtrtrs` up to 64 with one right-hand side, up to
+//! 256 transposed with several; past those, unblocked loops that are NOT).
 //!
 //! Strides are `1` and matrices column-major with a leading dimension, as the callers pass.
 
@@ -52,10 +56,14 @@ unsafe extern "C" {
 }
 
 fn accelerate() -> bool {
-    cfg!(rlx_cpu_blas_accelerate) && !crate::config::portable()
+    cfg!(rlx_cpu_blas_accelerate)
+        && !crate::config::portable()
+        && rlx_libm::platform::apple_reference()
 }
 
-/// Whether these calls go to Accelerate (else the reference loops, not at parity).
+use crate::numpy_openblas as ob;
+
+/// Whether these calls go to Accelerate (else the OpenBLAS ports).
 pub fn uses_accelerate() -> bool {
     accelerate()
 }
@@ -67,8 +75,7 @@ pub fn ddot(n: usize, x: &[f64], y: &[f64]) -> f64 {
         let (nn, one) = (n as i32, 1i32);
         return unsafe { sp_ddot(&nn, x.as_ptr(), &one, y.as_ptr(), &one) };
     }
-    let _ = accelerate;
-    (0..n).fold(0.0, |s, i| s + x[i] * y[i])
+    ob::ddot(n, x, 1, y, 1)
 }
 
 /// `dnrm2(n, x, 1)`.
@@ -78,7 +85,7 @@ pub fn dnrm2(n: usize, x: &[f64]) -> f64 {
         let (nn, one) = (n as i32, 1i32);
         return unsafe { sp_dnrm2(&nn, x.as_ptr(), &one) };
     }
-    x[..n].iter().map(|v| v * v).sum::<f64>().sqrt()
+    ob::dnrm2(n, x, 1)
 }
 
 /// `y += a x` (`daxpy(n, a, x, 1, y, 1)`).
@@ -89,9 +96,7 @@ pub fn daxpy(n: usize, a: f64, x: &[f64], y: &mut [f64]) {
         unsafe { sp_daxpy(&nn, &a, x.as_ptr(), &one, y.as_mut_ptr(), &one) };
         return;
     }
-    for i in 0..n {
-        y[i] += a * x[i];
-    }
+    ob::daxpy_blas(n, a, x, y);
 }
 
 /// `x *= a` (`dscal(n, a, x, 1)`).
@@ -102,8 +107,8 @@ pub fn dscal(n: usize, a: f64, x: &mut [f64]) {
         unsafe { sp_dscal(&nn, &a, x.as_mut_ptr(), &one) };
         return;
     }
-    for v in &mut x[..n] {
-        *v *= a;
+    if a != 1.0 {
+        ob::dscal(n, a, x, 1);
     }
 }
 
@@ -115,7 +120,10 @@ pub fn dpotrf_upper(n: usize, a: &mut [f64], lda: usize) -> i32 {
         unsafe { sp_dpotrf(b"U".as_ptr(), &nn, a.as_mut_ptr(), &ld, &mut info) };
         return info;
     }
-    // unblocked dpotf2 (upper)
+    if let Some(info) = ob::dpotrf_upper(n, a, lda) {
+        return info;
+    }
+    // n > 32: unblocked dpotf2 (upper) — NOT at parity
     for j in 0..n {
         let mut ajj = a[j + j * lda];
         for k in 0..j {
@@ -169,6 +177,16 @@ pub fn dtrtrs_upper(
         };
         return info;
     }
+    if nrhs == 1 {
+        if let Some(info) = ob::dtrtrs_upper(transpose, n, a, lda, &mut b[..n]) {
+            return info;
+        }
+    } else if transpose {
+        if let Some(info) = ob::dtrtrs_upper_t_nrhs(n, nrhs, a, lda, b, ldb) {
+            return info;
+        }
+    }
+    // other shapes: the reference loops — NOT at parity
     for i in 0..n {
         if a[i + i * lda] == 0.0 {
             return i as i32 + 1;

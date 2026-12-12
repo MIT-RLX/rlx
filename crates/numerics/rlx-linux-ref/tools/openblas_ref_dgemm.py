@@ -4,6 +4,7 @@
 
 # Reference for tests/fixtures/openblas_haswell_dgemm.txt: run on the Linux reference
 # (msi: numpy 2.3.5, OpenBLAS 0.3.30 Haswell): python -I tools/openblas_ref_dgemm.py out.txt
+# (Also run on msi's numpy 2.5.5 / OpenBLAS 0.3.34 for tests/fixtures/openblas_0_3_34/.)
 # NumPy routes a 2-D @ 2-D product (m, n > 1, distinct buffers) to cblas_dgemm(RowMajor, …);
 # a transposed view is passed as Trans. One line per case: "m n k ta tb <C hex, row-major>".
 import numpy as np, struct, sys

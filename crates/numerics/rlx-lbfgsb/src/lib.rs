@@ -57,10 +57,12 @@ impl std::ops::DerefMut for Buf {
     }
 }
 
-/// `fmuladd(a, b, c)` where clang contracts `a*b + c`.
+/// `a*b + c` where clang contracts it in the macOS arm64 build (`fmuladd`); the Linux
+/// x86-64 wheel is SSE2 without FMA, so there it rounds twice (selected by
+/// [`rlx_libm::platform::apple_reference`], as the BLAS calls are).
 #[inline]
 fn fma(a: f64, b: f64, c: f64) -> f64 {
-    a.mul_add(b, c)
+    if rlx_libm::platform::apple_reference() { a.mul_add(b, c) } else { a * b + c }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

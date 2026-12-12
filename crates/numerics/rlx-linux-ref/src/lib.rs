@@ -10,7 +10,9 @@
 //!
 //! * [`openblas`] — OpenBLAS 0.3.30's Haswell kernels and level-2/3 drivers
 //!   (`ddot`, `dnrm2`, `drot`, `dger`, `dgemv`, `dgemm` incl. its thread
-//!   partitioning, `dsyrk`, `dtrmm`, `dgesv`);
+//!   partitioning, `dsyrk`, `dtrmm`, `dgesv` with one and with several right-hand
+//!   sides), and the LAPACK SciPy 1.18's own extensions call through the wheel's
+//!   bundled 0.3.31 (`daxpy`, `dpotrf`, `dtrtrs` — threaded even for two columns);
 //! * [`lapack`] — the reference LAPACK 3.12 OpenBLAS bundles (gfortran, no FMA):
 //!   `dgelsd` with blocked `dgebrd`/`dgeqrf`/`dormqr`/`dormlq` and the divide-and-
 //!   conquer `dlalsd`; `dsyevr` (`scipy.linalg.eigh`) with blocked `dsytrd`,
@@ -21,6 +23,15 @@
 //!
 //! Every module is checked against the reference in `tests/` (fixtures generated
 //! on the reference by `tools/`), zero tolerance.
+//!
+//! numpy's OpenBLAS release is selectable process-wide ([`use_numpy_openblas`]): 0.3.30
+//! (numpy 2.3, the default) or 0.3.34 (numpy 2.5.5's snapshot `0.3.34.237.2`), whose
+//! `dgemm` rounds thread ranges to 8 and whose LAPACK takes 3.12.1's `DLARF1F`,
+//! `DLARFT_LVL2` (below `NX = 64`), `DORMQR`/`DORMLQ` block sizes, `DLAED4` step and
+//! `DLASD7` deflation — but not its `DLAED2` tolerance (the compiled routine still
+//! multiplies by 8). `DBDSQR`'s changed `DLASQ1` return is not modelled (no caller here
+//! takes that path). `tests/openblas_0_3_34.rs` checks the same cases against fixtures
+//! regenerated on msi (`tests/fixtures/openblas_0_3_34/` for the routines that moved).
 
 // Deliberate in a line-for-line port of reference LAPACK / OpenBLAS (flagged
 // by clippy 1.99). The control flow mirrors the Fortran/C source so the port
@@ -43,6 +54,38 @@
     clippy::assign_op_pattern,
     clippy::manual_div_ceil
 )]
+
+/// Which OpenBLAS release numpy's wheel bundles on the reference machine. Releases round
+/// differently: 0.3.34 (numpy 2.5) rounds `dgemm`'s thread ranges to `preferred_size = 8`
+/// and bundles reference LAPACK 3.12.1, whose Householder updates differ from 3.12's.
+/// Process-wide, like `rlx_libm::platform`; the default is 0.3.30 (numpy 2.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenBlas {
+    /// numpy 2.3 (scipy-openblas 0.3.30, LAPACK 3.12).
+    V0_3_30,
+    /// numpy 2.5 (scipy-openblas 0.3.34, LAPACK 3.12.1).
+    V0_3_34,
+}
+
+static OPENBLAS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// From now on, in this process, reproduce numpy's OpenBLAS `v`.
+pub fn use_numpy_openblas(v: OpenBlas) {
+    OPENBLAS.store(v as u8, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reproducing numpy's 0.3.34 (LAPACK 3.12.1).
+pub(crate) fn v34() -> bool {
+    numpy_openblas() == OpenBlas::V0_3_34
+}
+
+/// The numpy OpenBLAS release being reproduced ([`use_numpy_openblas`]).
+pub fn numpy_openblas() -> OpenBlas {
+    match OPENBLAS.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => OpenBlas::V0_3_30,
+        _ => OpenBlas::V0_3_34,
+    }
+}
 
 pub mod lapack;
 mod lapack_dc;

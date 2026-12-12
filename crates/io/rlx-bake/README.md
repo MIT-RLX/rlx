@@ -33,6 +33,7 @@ inspectability. Convert or bake with `--format rlxp`:
 cargo run -p rlx-bake -- graph.json -o model.rlxp --format rlxp --weights w.safetensors
 cargo run -p rlx-bake -- graph.json -o model.rlxp --weights mlx-dir --weights-policy auto --opt merge
 cargo run -p rlx-bake -- convert model.rlx -o model.rlxp
+cargo run -p rlx-bake -- shader model.rlx -o net   # net.wgsl + net.json + net.weights (rlx-shader)
 ```
 
 ### `--weights-policy` (f32-first go / no-go)

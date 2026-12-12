@@ -5,6 +5,7 @@
 # Reference for tests/fixtures/openblas_haswell_dsyevd.txt: run on the Linux reference
 # (msi: numpy 2.3.5 / scipy 1.17.1, both scipy-openblas 0.3.30 = OpenBLAS + its reference LAPACK):
 #   python -I tools/openblas_ref_dsyevd.py out.txt
+# (Also run on msi's numpy 2.5.5 / OpenBLAS 0.3.34 for tests/fixtures/openblas_0_3_34/.)
 # numpy.linalg.eigh(A) → LAPACK dsyevd('V', 'L') with numpy's workspace query (lwork = LOPT);
 # scipy.linalg.lapack.dstevd(d, e) → dstedc('I') alone, on A's own tridiagonal form (dsytrd lower).
 # One line per case: "n kind | <w> | <v col-major> | <d> | <e> | <dstevd w> | <dstevd z col-major>"

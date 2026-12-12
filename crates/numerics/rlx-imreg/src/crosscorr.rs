@@ -4,6 +4,7 @@
 
 //! `dipy.align.crosscorr` (3-D, float32) and `dipy.align.metrics.CCMetric`'s use of it.
 
+use crate::Fmadd;
 use crate::Shape;
 
 /// `numpy.gradient(img)` of a float32 volume: per axis, `(f[i+1] - f[i-1]) / 2` inside and
@@ -64,17 +65,17 @@ pub fn precompute_factors(stat: &[f32], moving: &[f32], shape: Shape, radius: us
             }
             -1 => {
                 temp[b] -= sval;
-                temp[b + 1] = (-sval).mul_add(sval, temp[b + 1]);
+                temp[b + 1] = (-sval).fmadd(sval, temp[b + 1]);
                 temp[b + 2] -= mval;
-                temp[b + 3] = (-mval).mul_add(mval, temp[b + 3]);
-                temp[b + 4] = (-sval).mul_add(mval, temp[b + 4]);
+                temp[b + 3] = (-mval).fmadd(mval, temp[b + 3]);
+                temp[b + 4] = (-sval).fmadd(mval, temp[b + 4]);
             }
             _ => {
                 temp[b] += sval;
-                temp[b + 1] = sval.mul_add(sval, temp[b + 1]);
+                temp[b + 1] = sval.fmadd(sval, temp[b + 1]);
                 temp[b + 2] += mval;
-                temp[b + 3] = mval.mul_add(mval, temp[b + 3]);
-                temp[b + 4] = sval.mul_add(mval, temp[b + 4]);
+                temp[b + 3] = mval.fmadd(mval, temp[b + 3]);
+                temp[b + 4] = sval.fmadd(mval, temp[b + 4]);
             }
         }
     };
@@ -166,11 +167,11 @@ pub fn precompute_factors(stat: &[f32], moving: &[f32], shape: Shape, radius: us
                     let imean = t(0) / cnt;
                     let jmean = t(2) / cnt;
                     let ij = (cnt * jmean)
-                        .mul_add(imean, (-imean).mul_add(t(2), (-jmean).mul_add(t(0), t(4))));
+                        .fmadd(imean, (-imean).fmadd(t(2), (-jmean).fmadd(t(0), t(4))));
                     let isq = (cnt * imean)
-                        .mul_add(imean, (-imean).mul_add(t(0), (-imean).mul_add(t(0), t(1))));
+                        .fmadd(imean, (-imean).fmadd(t(0), (-imean).fmadd(t(0), t(1))));
                     let jsq = (cnt * jmean)
-                        .mul_add(jmean, (-jmean).mul_add(t(2), (-jmean).mul_add(t(2), t(3))));
+                        .fmadd(jmean, (-jmean).fmadd(t(2), (-jmean).fmadd(t(2), t(3))));
                     let v = ((ss * nr + rr) * nc + cc) as usize;
                     let f = &mut factors[5 * v..5 * v + 5];
                     f[0] = (f64::from(stat[v]) - imean) as f32;
@@ -240,12 +241,12 @@ pub fn cc_step_energy(
                 lc = sfm * sfm / (sff * smm);
             }
             let temp = if forward {
-                2.0 * sfm / (sff * smm) * (-(sfm / sff)).mul_add(ii, ji)
+                2.0 * sfm / (sff * smm) * (-(sfm / sff)).fmadd(ii, ji)
             } else {
-                2.0 * sfm / (sff * smm) * (-(sfm / smm)).mul_add(ji, ii)
+                2.0 * sfm / (sff * smm) * (-(sfm / smm)).fmadd(ji, ii)
             };
             for t in 0..3 {
-                o[t] = (-temp).mul_add(f64::from(grad[3 * v + t]), f64::from(o[t])) as f32;
+                o[t] = (-temp).fmadd(f64::from(grad[3 * v + t]), f64::from(o[t])) as f32;
             }
             (lc < 1.0).then_some(lc)
         })

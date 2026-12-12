@@ -13,6 +13,12 @@ on three things:
   `dpotrf`, `dtrtrs`, whose rounding is the vendor's (`rlx_cpu::scipy_blas`). Accelerate's
   `ddot` even sums differently by the 16-byte alignment of its second vector, so the work
   array keeps SciPy's offsets;
+* **the same platform**: the arithmetic and BLAS above are the macOS arm64 wheel's. Under
+  `rlx_libm::platform::use_linux_reference()` (and on Linux / wasm) the Linux x86-64
+  wheel's instead: no FMA (an SSE2 build) and its bundled OpenBLAS 0.3.31 Haswell kernels
+  (`rlx-linux-ref`), including the threaded `dtrtrs` `formk` calls (split over the reference
+  machine's 20 threads — immaterial up to `maxcor = 11`, where `formk`'s triangles stay
+  below the 12 rows at which the split changes the rounding);
 * **the same control flow**: `setulb`'s reverse-communication tasks, the driver's
   `maxiter` / `maxfun` stops and `ScalarFunction`'s evaluation cache (`nfev` matches).
 
@@ -28,6 +34,7 @@ println!("{:?} after {} iterations ({})", res.x, res.nit, res.message);
 `maxls`) with SciPy's defaults; `bounds` are per variable, `±inf` for none. The result
 carries `x`, `fun`, `jac`, `nit`, `nfev`, `status` (`warnflag`) and `message`.
 
-`tests/scipy_parity.rs` compares 300 generated problems (bounded and unbounded, converged and
+`tests/scipy_parity.rs` (macOS arm64) and `tests/scipy_parity_linux.rs` (any host, the Linux
+wheel's results) each compare 300 generated problems (`tests/vectors/`) (bounded and unbounded, converged and
 stopped by `maxiter`, three `maxcor`s) with SciPy's output: `x`, `fun`, `nit`, `nfev` and
 `status` all identical. The fixture comes from `parity/models/scipy/lbfgsb_fixture.py` in exg.

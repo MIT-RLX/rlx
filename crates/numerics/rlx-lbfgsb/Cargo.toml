@@ -19,6 +19,7 @@ path = "src/lib.rs"
 [dependencies]
 # SciPy's BLAS / LAPACK symbols (Accelerate `$NEWLAPACK` on macOS)
 rlx-cpu = { workspace = true }
+rlx-libm = { workspace = true }
 
 [lints]
 workspace = true

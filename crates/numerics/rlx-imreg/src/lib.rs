@@ -23,6 +23,28 @@ pub mod parzen;
 pub mod transforms;
 pub mod vfields;
 
+/// Whether the reference reproduced is the clang-contracted macOS arm64 build (`a*b + c`
+/// fused where one expression has it) rather than the Linux x86-64 wheels (SSE2, no FMA):
+/// [`rlx_libm::platform::apple_reference`], so Linux, wasm and a process that called
+/// `use_linux_reference()` take the Linux arm.
+#[inline]
+pub(crate) fn fused() -> bool {
+    rlx_libm::platform::apple_reference()
+}
+
+/// `a*b + c` as the reproduced build computes a product added in one C expression: fused
+/// (clang's contraction on macOS arm64) or rounded twice (the SSE2 Linux wheels).
+pub(crate) trait Fmadd {
+    fn fmadd(self, b: f64, c: f64) -> f64;
+}
+
+impl Fmadd for f64 {
+    #[inline(always)]
+    fn fmadd(self, b: f64, c: f64) -> f64 {
+        if fused() { self.mul_add(b, c) } else { self * b + c }
+    }
+}
+
 /// A volume's `(nslices, nrows, ncols)`.
 pub type Shape = [usize; 3];
 
