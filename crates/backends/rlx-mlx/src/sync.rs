@@ -23,6 +23,16 @@
 //! On Unix the outer acquisition also takes an advisory `flock` so
 //! concurrent `cargo test` binaries (separate processes sharing one GPU)
 //! serialize the same way.
+//!
+//! Opt-in cached lock fd (`RLX_MLX_CACHE_LOCK_FD=1`): the lock file is
+//! opened once and the `File` kept in a static `Mutex<Option<File>>`; the
+//! mutex guard is held for the whole outer acquisition and only the
+//! `flock`/`LOCK_UN` syscalls are paid per op instead of
+//! open/flock/unlock/close. Holding the cached mutex across the guard is
+//! required for correctness: flock state belongs to the open file
+//! description, so two threads flocking one shared fd could otherwise
+//! unlock each other's lock. Default (unset or `0`): open/flock/close per
+//! acquisition, as before.
 
 use std::cell::Cell;
 use std::fs::File;
@@ -86,8 +96,45 @@ pub(crate) fn runtime_guard() -> RuntimeGuard {
 }
 
 /// Advisory flock held for the lifetime of an outer [`RuntimeGuard`].
-/// Closing the fd releases the lock.
-struct ProcessLock(File);
+/// Closing the fd (owned variant) or unlocking it (cached variant)
+/// releases the lock.
+struct ProcessLock(ProcessLockInner);
+
+enum ProcessLockInner {
+    /// Freshly opened per acquisition; closing releases the flock.
+    Owned(File),
+    /// The cached-fd static's guard, held for the whole acquisition so no
+    /// other thread in this process touches the shared fd meanwhile.
+    Cached(std::sync::MutexGuard<'static, Option<File>>),
+}
+
+static CACHED_LOCK_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+static CACHE_LOCK_FD: OnceLock<bool> = OnceLock::new();
+
+/// Opt-in (`RLX_MLX_CACHE_LOCK_FD` set and not `"0"`): reuse one lock fd
+/// for the process lifetime instead of open/flock/close per acquisition.
+fn cache_lock_fd() -> bool {
+    *CACHE_LOCK_FD.get_or_init(|| match std::env::var("RLX_MLX_CACHE_LOCK_FD") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => false,
+    })
+}
+
+#[cfg(unix)]
+fn flock_ex(fd: std::os::unix::io::RawFd) -> bool {
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        eprintln!("rlx-mlx: warning: flock failed: {err}");
+        return false;
+    }
+}
 
 impl ProcessLock {
     fn acquire() -> Option<Self> {
@@ -95,6 +142,35 @@ impl ProcessLock {
         {
             use std::os::unix::io::AsRawFd;
             let path = std::env::temp_dir().join("rlx-mlx-runtime.lock");
+            if cache_lock_fd() {
+                let mutex = CACHED_LOCK_FILE.get_or_init(|| Mutex::new(None));
+                let mut guard = match mutex.lock() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        eprintln!("rlx-mlx: warning: cached lock mutex poisoned: {e}");
+                        return None;
+                    }
+                };
+                if guard.is_none() {
+                    // No truncate: other processes may hold the flock via
+                    // their own fds; we only need one stable fd to flock.
+                    match std::fs::OpenOptions::new().read(true).write(true).create(true).open(&path) {
+                        Ok(f) => *guard = Some(f),
+                        Err(e) => {
+                            eprintln!("rlx-mlx: warning: could not open process lock {path:?}: {e}");
+                            return None;
+                        }
+                    }
+                }
+                let fd = match &*guard {
+                    Some(f) => f.as_raw_fd(),
+                    None => unreachable!("cached lock file just opened"),
+                };
+                if !flock_ex(fd) {
+                    return None;
+                }
+                return Some(ProcessLock(ProcessLockInner::Cached(guard)));
+            }
             let file = match File::create(&path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -102,20 +178,10 @@ impl ProcessLock {
                     return None;
                 }
             };
-            let fd = file.as_raw_fd();
-            loop {
-                let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-                if rc == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                eprintln!("rlx-mlx: warning: flock failed on {path:?}: {err}");
+            if !flock_ex(file.as_raw_fd()) {
                 return None;
             }
-            Some(ProcessLock(file))
+            Some(ProcessLock(ProcessLockInner::Owned(file)))
         }
         #[cfg(not(unix))]
         {
@@ -129,7 +195,15 @@ impl Drop for ProcessLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let fd = self.0.as_raw_fd();
+            // Unlock before the cached guard (if any) drops and releases
+            // the mutex, so the fd lock and mutex nest like acquire.
+            let fd = match &self.0 {
+                ProcessLockInner::Owned(f) => f.as_raw_fd(),
+                ProcessLockInner::Cached(g) => match &**g {
+                    Some(f) => f.as_raw_fd(),
+                    None => return,
+                },
+            };
             unsafe {
                 libc::flock(fd, libc::LOCK_UN);
             }
