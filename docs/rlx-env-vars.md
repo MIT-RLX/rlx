@@ -13,7 +13,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 873  
+**Registered names:** 875  
 **Unregistered mentions (migration leftovers):** 147
 
 ## Groups
@@ -30,7 +30,7 @@ semantics. Curated Public list: `just env-catalog`.
 - [gpu-host](#gpu-host) — 1
 - [metal](#metal) — 232
 - [misc](#misc) — 117
-- [mlx](#mlx) — 30
+- [mlx](#mlx) — 32
 - [oneapi](#oneapi) — 5
 - [onnx](#onnx) — 6
 - [qnn](#qnn) — 1
@@ -692,6 +692,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Name | Stability | Kind | Layer | Summary |
 |------|-----------|------|-------|---------|
 | `RLX_MLX_CACHE_LIMIT` | Bisect | U64 | Backend(mlx) | Cap MLX's allocator cache of freed buffers (bytes; default = memory limit) |
+| `RLX_MLX_CACHE_LOCK_FD` | Bisect | Bool | Backend(mlx) | Open the cross-process MLX lock file once and reuse its fd (only flock/unlock per acquisition) |
 | `RLX_MLX_CCACHE` | Bisect | String | Backend(mlx) | Compiler cache for the MLX build: sccache, ccache, a path, or off; default: sccache, else ccache |
 | `RLX_MLX_COMPILE_MAX_NODES` | Bisect | U64 | Backend(mlx) | Max graph nodes MLX will compile as one Compiled unit (default 5000; 0 = no limit) |
 | `RLX_MLX_CUDA` | Internal | Bool | Tooling | Build vendored MLX with CUDA (build time; default follows the `cuda` feature) |
@@ -712,6 +713,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_MLX_MEM_TRACE` | Bisect | Bool | Backend(mlx) | Print MLX active/cache/peak memory after each run |
 | `RLX_MLX_MODE` | Public | Enum | Backend(mlx) | eager | lazy | compiled execution mode |
 | `RLX_MLX_NO_CCACHE` | Bisect | Bool | Backend(mlx) | Build MLX without a compiler cache (same as RLX_MLX_CCACHE=off) |
+| `RLX_MLX_NO_PROCESS_LOCK` | Bisect | Bool | Backend(mlx) | Skip the cross-process MLX flock (in-process mutex kept); safe when one process uses MLX |
 | `RLX_MLX_PARAM_VIEW` | Bisect | Bool | Backend(mlx) | Hold MLX parameters as views rather than owned arrays |
 | `RLX_MLX_PROFILE` | Bisect | Bool | Backend(mlx) | Dump the per-op-kind wall-time breakdown once |
 | `RLX_MLX_Q1_HOST` | Bisect | Bool | Backend(mlx) | Dequantize Q1 weights on the host instead of through MLX |

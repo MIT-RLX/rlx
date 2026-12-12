@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Fused multi-scale deformable attention on Metal (host delegate, unified
 //! memory — reads the GPU buffers in place and runs the shared `rlx_cpu` math).

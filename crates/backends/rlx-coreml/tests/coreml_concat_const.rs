@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! CoreML folds a rank ≥ 3 concat of compile-time values wrongly (the first
 //! rows, then zeros), so such a concat is lowered at rank 2. These shapes all

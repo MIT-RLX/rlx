@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-backend agreement guard: the LSTM / GRU / Elman-RNN family
 //! (`carry = false`) must produce matching output on CPU, MLX (Metal), and

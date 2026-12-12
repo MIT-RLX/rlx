@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! # rlx-imreg — dipy.align's volume registration, bit for bit
@@ -41,7 +41,11 @@ pub(crate) trait Fmadd {
 impl Fmadd for f64 {
     #[inline(always)]
     fn fmadd(self, b: f64, c: f64) -> f64 {
-        if fused() { self.mul_add(b, c) } else { self * b + c }
+        if fused() {
+            self.mul_add(b, c)
+        } else {
+            self * b + c
+        }
     }
 }
 

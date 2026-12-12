@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Regenerate `src/onnx.rs` from `onnx.proto` with the pure-Rust parser.
@@ -7,7 +7,7 @@
 use std::path::Path;
 
 const HEADER: &str = "// RLX — versatile ML compiler + runtime.\n\
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.\n\
+// Copyright (C) 2026 The RLX Contributors.\n\
 // SPDX-License-Identifier: MIT OR Apache-2.0\n";
 
 fn main() {

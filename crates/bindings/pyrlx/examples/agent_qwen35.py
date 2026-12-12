@@ -1,5 +1,5 @@
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """LoRA on Qwen3.5 0.8B with the agent optimizer: next-token training on
 text, judged by the loss on a test set the agent never sees.

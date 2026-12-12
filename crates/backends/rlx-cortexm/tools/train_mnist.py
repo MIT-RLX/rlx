@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Train TinyConv-MNIST and export INT8 weights as a Rust source file.
 

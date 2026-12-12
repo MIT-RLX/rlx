@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Stand-in for `qnn-net-run`, used by the SDK-free harness self-test
 # (`validate.py harness-test`). It reads the SAME `input_list.txt` + raw

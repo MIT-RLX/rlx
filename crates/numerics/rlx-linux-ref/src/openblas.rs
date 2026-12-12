@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The BLAS kernels NumPy and SciPy run on the Linux reference — OpenBLAS 0.3.30's
@@ -522,7 +522,11 @@ pub fn gemm_threads(m: usize, n: usize, k: usize) -> Option<GemmThreads> {
         crate::OpenBlas::V0_3_34 => 8,
     };
     let round_up = |remainder: usize, width: usize| {
-        if pref > remainder || width <= pref { width } else { width.div_ceil(pref) * pref }
+        if pref > remainder || width <= pref {
+            width
+        } else {
+            width.div_ceil(pref) * pref
+        }
     };
     let mut rows = vec![];
     let (mut start, mut left, mut parts) = (0usize, m, 0usize);
@@ -1169,7 +1173,13 @@ pub fn dpotrf_upper(n: usize, a: &mut [f64], lda: usize) -> Option<i32> {
 /// bottom, `b[i] /= a[i,i]` then the Haswell `daxpy_k` up the column; `dtrsv_TUN`
 /// (`trsv_L.c` transposed) from the top, `b[i] −= ddot_k(i, a[:i,i], b[:i])` then the
 /// division. `None` for larger `n`.
-pub fn dtrtrs_upper(transpose: bool, n: usize, a: &[f64], lda: usize, b: &mut [f64]) -> Option<i32> {
+pub fn dtrtrs_upper(
+    transpose: bool,
+    n: usize,
+    a: &[f64],
+    lda: usize,
+    b: &mut [f64],
+) -> Option<i32> {
     if n > 64 {
         return None;
     }
@@ -1214,7 +1224,14 @@ pub fn dtrtrs_upper(transpose: bool, n: usize, a: &[f64], lda: usize, b: &mut [f
 /// Traced through SciPy 1.18.1's library (its `gotoblas` table patched to log the kernel
 /// calls). `a` upper, column-major. `info` at the first zero diagonal; `None` when
 /// `n > 256`.
-pub fn dtrtrs_upper_t_nrhs(n: usize, nrhs: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) -> Option<i32> {
+pub fn dtrtrs_upper_t_nrhs(
+    n: usize,
+    nrhs: usize,
+    a: &[f64],
+    lda: usize,
+    b: &mut [f64],
+    ldb: usize,
+) -> Option<i32> {
     if n > 256 {
         return None;
     }
@@ -1250,7 +1267,13 @@ pub fn dtrtrs_upper_t_nrhs(n: usize, nrhs: usize, a: &[f64], lda: usize, b: &mut
         while js < start + width {
             let rest = start + width - js;
             // (any multiple-of-8 chunk gives the same tiles: the kernel blocks by 8)
-            let chunk = if rest >= 24 { 24 } else if rest > 8 { 8 } else { rest };
+            let chunk = if rest >= 24 {
+                24
+            } else if rest > 8 {
+                8
+            } else {
+                rest
+            };
             let mut c = js;
             while c + 8 <= js + chunk {
                 cols.push((c, 8));

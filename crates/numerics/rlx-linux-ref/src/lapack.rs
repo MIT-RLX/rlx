@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The LAPACK NumPy and SciPy run on the Linux reference: reference LAPACK 3.12 as
@@ -382,10 +382,30 @@ pub(crate) fn dlarf_left(
             return;
         }
         let mut work = vec![0.0; lastc];
-        gemv(102, 112, lastv - 1, lastc, &c[1..], ldc, &v[incv..], incv, &mut work);
+        gemv(
+            102,
+            112,
+            lastv - 1,
+            lastc,
+            &c[1..],
+            ldc,
+            &v[incv..],
+            incv,
+            &mut work,
+        );
         axpy(lastc, 1.0, c, ldc, &mut work, 1);
         axpy(lastc, -tau, &work, 1, c, ldc);
-        ob::dger(lastv - 1, lastc, -tau, &v[incv..], incv, &work, 1, &mut c[1..], ldc);
+        ob::dger(
+            lastv - 1,
+            lastc,
+            -tau,
+            &v[incv..],
+            incv,
+            &work,
+            1,
+            &mut c[1..],
+            ldc,
+        );
         return;
     }
     let mut work = vec![0.0; lastc];
@@ -435,10 +455,30 @@ fn dlarf_right(m: usize, n: usize, v: &[f64], incv: usize, tau: f64, c: &mut [f6
             return;
         }
         let mut work = vec![0.0; lastc];
-        gemv(102, 111, lastc, lastv - 1, &c[ldc..], ldc, &v[incv..], incv, &mut work);
+        gemv(
+            102,
+            111,
+            lastc,
+            lastv - 1,
+            &c[ldc..],
+            ldc,
+            &v[incv..],
+            incv,
+            &mut work,
+        );
         axpy(lastc, 1.0, c, 1, &mut work, 1);
         axpy(lastc, -tau, &work, 1, c, 1);
-        ob::dger(lastc, lastv - 1, -tau, &work, 1, &v[incv..], incv, &mut c[ldc..], ldc);
+        ob::dger(
+            lastc,
+            lastv - 1,
+            -tau,
+            &work,
+            1,
+            &v[incv..],
+            incv,
+            &mut c[ldc..],
+            ldc,
+        );
         return;
     }
     let mut work = vec![0.0; lastc];
@@ -2071,7 +2111,16 @@ fn gemv_into(
 /// `beta = 1`, `j` the last nonzero of the reflector or the previous one's), then
 /// `T(1:i-1, i) = T(1:i-1, 1:i-1)·T(1:i-1, i)` (`dtrmv`).
 #[allow(clippy::too_many_arguments)]
-fn dlarft_lvl2(colwise: bool, n: usize, k: usize, v: &[f64], ldv: usize, tau: &[f64], t: &mut [f64], ldt: usize) {
+fn dlarft_lvl2(
+    colwise: bool,
+    n: usize,
+    k: usize,
+    v: &[f64],
+    ldv: usize,
+    tau: &[f64],
+    t: &mut [f64],
+    ldt: usize,
+) {
     let at = |i: usize, j: usize, ld: usize| (i - 1) + (j - 1) * ld;
     let mut prevlastv = n;
     for i in 1..=k {
@@ -2083,7 +2132,13 @@ fn dlarft_lvl2(colwise: bool, n: usize, k: usize, v: &[f64], ldv: usize, tau: &[
             }
             continue;
         }
-        let vv = |r: usize, c: usize| if colwise { v[at(r, c, ldv)] } else { v[at(c, r, ldv)] };
+        let vv = |r: usize, c: usize| {
+            if colwise {
+                v[at(r, c, ldv)]
+            } else {
+                v[at(c, r, ldv)]
+            }
+        };
         // the last nonzero of reflector i (row index along it), or i
         let mut lastv = n;
         while lastv > i && vv(lastv, i) == 0.0 {
@@ -2096,9 +2151,35 @@ fn dlarft_lvl2(colwise: bool, n: usize, k: usize, v: &[f64], ldv: usize, tau: &[
         if j > i && i > 1 {
             let mut y: Vec<f64> = (1..i).map(|r| t[at(r, i, ldt)]).collect();
             let ok = if colwise {
-                ob::dgemv_ab(102, 112, j - i, i - 1, -ti, &v[at(i + 1, 1, ldv)..], ldv, &v[at(i + 1, i, ldv)..], 1, 1.0, &mut y, 1)
+                ob::dgemv_ab(
+                    102,
+                    112,
+                    j - i,
+                    i - 1,
+                    -ti,
+                    &v[at(i + 1, 1, ldv)..],
+                    ldv,
+                    &v[at(i + 1, i, ldv)..],
+                    1,
+                    1.0,
+                    &mut y,
+                    1,
+                )
             } else {
-                ob::dgemv_ab(102, 111, i - 1, j - i, -ti, &v[at(1, i + 1, ldv)..], ldv, &v[at(i, i + 1, ldv)..], ldv, 1.0, &mut y, 1)
+                ob::dgemv_ab(
+                    102,
+                    111,
+                    i - 1,
+                    j - i,
+                    -ti,
+                    &v[at(1, i + 1, ldv)..],
+                    ldv,
+                    &v[at(i, i + 1, ldv)..],
+                    ldv,
+                    1.0,
+                    &mut y,
+                    1,
+                )
             };
             assert!(ok, "dgemv above the threading threshold");
             for (r, val) in y.into_iter().enumerate() {
@@ -2411,10 +2492,18 @@ pub(crate) fn dormxx_left(
     let mut nb: i64 = 32.min(NBMAX);
     // LAPACK 3.12.1 sizes T by the block (LDT·NB) instead of TSIZE = LDT·NBMAX
     const LDT: i64 = NBMAX + 1;
-    let lwkopt = if v34() { nw * nb + LDT * nb } else { nw * nb + TSIZE };
+    let lwkopt = if v34() {
+        nw * nb + LDT * nb
+    } else {
+        nw * nb + TSIZE
+    };
     let nbmin = 2;
     if nb > 1 && nb < k as i64 && lwork < lwkopt {
-        nb = if v34() { lwork / (nw + LDT) } else { (lwork - TSIZE) / nw };
+        nb = if v34() {
+            lwork / (nw + LDT)
+        } else {
+            (lwork - TSIZE) / nw
+        };
     }
     if nb < nbmin || nb >= k as i64 {
         if lq {

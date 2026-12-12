@@ -23,7 +23,22 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ## [Unreleased]
 
+## [0.2.20] — 2026-12-11
+
 ### Added
+
+- **`rlx-mlx`: opt-in `release-host-params` feature** drops each param's host
+  copy once the compiled path has made it device-resident, so weights are held
+  once (on device) instead of twice. Lazy/eager paths and the compiled path's
+  fallbacks read released params back on demand; `share_params_from` /
+  `copy_params_from` compare host layouts, so sharing still works across
+  executables whose host bytes are gone. `MlxExecutable::host_param_bytes()`
+  reports what is still held, and `RLX_MLX_MEM_TRACE` now counts f32 params as
+  well as typed ones (`tests/host_param_release.rs`).
+- **`rlx-mlx`: opt-in process-lock options** (#28). `RLX_MLX_NO_PROCESS_LOCK=1`
+  skips the cross-process `flock` (keeping the in-process mutex) when only one
+  process uses MLX; `RLX_MLX_CACHE_LOCK_FD=1` opens the lock file once and pays
+  only `flock`/`LOCK_UN` per acquisition.
 
 - **`rlx-shader`: export a forward graph and its weights as a standalone
   WGSL compute shader**, to run a trained network in a renderer or browser
@@ -38,6 +53,17 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   (`crates/io/rlx-shader/tests/parity.rs`).
   `ExportOptions::dynamic_size` takes the image size from a uniform, so one
   export runs at every resolution up to the exported one.
+  Fast enough to run per frame: same-size convolutions go through tiles of
+  workgroup memory, each invocation computing two pixels so a weight load
+  serves both (`ExportOptions::tiled_conv`, on by default); a bias and an
+  activation fold into the convolution before them; concat and nearest
+  resize are read in place rather than copied; arena space is reused from a
+  tensor's last read. A learned anti-aliasing network at 960×540 went from
+  118 ms to 6.8 ms on an M4 Pro, and its scratch from 210 to 115 MiB.
+  `ExportOptions::f16` (`rlx-bake shader --f16`) runs the tiled
+  convolutions in 16-bit floats where the device has `shader-f16`; within
+  1.1e-3 of f32, but 7% slower on an M4 Pro. `examples/bench_module.rs`
+  times each pass of an export with GPU timestamps.
 - **`rlx-autodiff`: a VJP for `ResizeNearest2x`** (a 2×2 sum-pool of the
   cotangent), checked against finite differences
   (`tests/resize_nearest2x_vjp_fd.rs`). U-Net decoders that upsample with it
@@ -165,203 +191,6 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   - **Speed:** on an M4 Pro, one thread, 10×256×768 takes 6.0 µs against 14 µs for
     `SDOT` alone. 480×64×192 takes 21 µs against 53 µs.
 
-### Changed
-
-- **`rlx-cpu`: one routing decision for packed GGUF matmuls (`gguf_route.rs`).**
-  `gguf_route::plan` picks cached BLAS vs the packed kernel and whether the
-  activation may be rounded to int8, as a pure function of the shape, scheme and
-  a `RouteInputs` snapshot (cache thrashing, reproducible, legacy, threads,
-  opt-ins). Int8 kernels need an `Int8Grant` only that module can create, and its
-  tests enumerate every combination of run-time inputs: with nothing opted in,
-  only the Q2_0 decode GEMV rounds its activation. Opt-ins are unchanged —
-  `RLX_Q4K_FUSED_MIN_N`, the `int8-gemv` feature — and `RLX_Q4K_EXACT_GEMV=1`
-  now only matters on the `RLX_Q4K_FUSED_MIN_N` crossover. A Q4_K decode GEMV that
-  reaches the packed kernel without opting in (a thrashing dequant cache, a
-  BLAS-less build, a MoE expert) uses the f32-activation kernel, which is slower
-  than the Q8_K one it used to get. No public API change.
-
-### Fixed
-
-- **`rlx-cpu`: Q4_K decode drifted once the dequant cache started thrashing.**
-  The packed Q4_K GEMV that a thrashing cache (or a BLAS-less build, or the MoE
-  expert path) falls back to quantized the activation to Q8_K by default, so CPU
-  decode numerics depended on how much of the f32 cache fit. On Qwen4-35B-A3B
-  (Ora 2.6bpw GGUF, 64 GB Mac) the logits drifted from 1e-6 to 3e-2 relative to
-  the transformers reference within 36 tokens, from a step that depended on how
-  many layers were loaded; now 1.7e-5 at every position, matching Metal. See
-  *Changed* for the routing that keeps it that way.
-
-- **`rlx-rocm`: grouped-GGUF graph capture guard and `u32` reach audit (`backend/step.rs`).**
-  Marks `Step::DequantGroupedMatmulGguf` and `Step::DequantGroupedMatmulMlxHost`
-  as non-capture-safe (`graph_capture_safe`) because the host sorting path
-  syncs the stream and reads D2H, and adds `Compare`,
-  `DequantGroupedMatmulGguf`, and `DequantMatmulGguf` to
-  `Step::offsets_reach_16_gib`.
-- **`rlx-rocm`: ROCm 7.2.4 `hipBLAS` / `hipBLASLt` ABI enums, 24-byte algo struct, and `libhipblaslt.so.1` fallback.**
-  Updates `HipblasComputeType` (`2, 4, 5, 6`), `HipblasLtEpilogue`,
-  `hipblasltMatmulDescAttributes_t` / `hipblasltMatmulPreferenceAttributes_t` /
-  `hipblasltMatrixLayoutAttribute_t` IDs, `OP_T_LT` / `OP_N_LT`, and
-  `HipblasLtMatmulHeuristicResult.algo` (`[u8; 24]`) to match
-  `/opt/rocm/include/hipblaslt/hipblaslt.h` and `hipblas-common.h`, adds
-  `libhipblaslt.so.1` SONAME fallback, and serializes `HipKernel`
-  load/unload under `device_lock()`.
-- **rlx-metal: nested weight concats lost the inner weights.** The weight-pack
-  pass turns a concat of weight params into one pack param; for
-  `Concat(router, Concat(shared_gate, shared_up))` the inner pack's parts kept
-  writing a pack nothing read, so the shared expert's columns of the fused
-  matmul stayed zero — at f32/f16, every MoE layer of the DeepSeek-OCR family
-  (Unlimited-OCR/-SVG, jina-ocr) on Metal. Inner packs on the same axis now
-  compose into the outer one (`backend/weight_packs.rs`, two new tests).
-
-- **rlx-cpu: wrong values from an f32 `Add` whose operands both broadcast
-  across a rank difference** (`[1, T, 1, c] + [s, c]` → `[1, T, s, c]`),
-  silently. The `BiasAdd` fast path checked that the rhs was a trailing bias
-  of the output but not that the lhs *was* the output's shape, and read the
-  broadcasting lhs as `out_len` contiguous values. It now also requires
-  `lhs_len == out_len`; anything else takes the general broadcast kernel.
-  Same-rank spellings (`[1, 1, s, c]`) were never affected, nor were Metal,
-  MLX or wgpu. Found porting Cohere Transcribe 2's word boundary head (0.88
-  relative error). `rlx-runtime/tests/binary_broadcast_rank_mismatch.rs`
-  checks ten shape pairs against a NumPy-style reference on CPU, Metal, MLX,
-  wgpu and CUDA.
-- **`rlx_umap::pairwise_euclidean_graph` produced NaN on the diagonal** (21 of
-  64 on CPU, 10 on Metal, n = 64): `‖x‖² + ‖x‖² − 2 x·x` rounds slightly
-  negative and was passed to `sqrt` unclamped. It is now clamped at 0 like
-  `euclidean_pairwise_reference`. `max_pairwise_error` dropped those NaNs
-  (`f32::max` ignores them); a NaN on one side now counts as infinite. The
-  diagonal, `sqrt` of rounding noise (~1e-3, which failed
-  `metal_euclidean_pairwise_vs_cpu` at 1e-4), is now exactly 0: the graph
-  multiplies by `clamp(|i − j|, 0, 1)` built from an index vector (no `[n, n]`
-  constant; Metal's `Compare` cannot broadcast `[n, 1]` against `[1, n]`).
-- **`rlx_umap::nn_descent` returned near-random neighbours** (recall@15 of 0.077
-  at 20k × 50 and 0.017 at 100k × 50), took `O(n²)` to initialise, ignored the
-  metric (cosine fits ran euclidean NN-Descent) and applied updates on one
-  thread. It is now `rlx_knn::nn_descent`: recall 0.998 in 0.09 s (was 2.8 s)
-  and 0.966 in 0.60 s (was 78 s), under the fit's metric
-  (`cargo run --release -p rlx-umap --example bench_nn_descent -- 100000 50 15`).
-- **UMAP CPU fit picks exact k-NN or NN-Descent by work, not row count.**
-  Exact costs `n² d`, so a fixed 10k-row cut was too early for narrow rows and
-  too late for wide ones; the CPU path now stays exact while `n² d ≤ 6e9`
-  (`EXACT_KNN_WORK`; measured crossovers ≈ 17k rows at d = 16, 11k at 50, 7.5k
-  at 128, 5k at 784). Device paths keep the 10k-row cut. BLAS dot products
-  start at d = 256 (`GEMM_MIN_DIM`; at 128 they lost below 20k rows).
-- **UMAP CPU fit k-NN no longer builds an `[n, n]` matrix** below the NN-Descent
-  threshold: `build_knn_edges` uses the fused `rlx_knn::exact_knn` (same
-  neighbours, `O(n·k)` memory; 4.3× faster at 20k × 64). `knn_indices_cpu`
-  stays the pairwise reference for parity tests.
-
-- **ROCm: executables used from several threads compute what they compute
-  alone.** Every `RocmExecutable` shares one HIP context and stream. Their host-side
-  calls (compile, `set_param*`, `run*`) could interleave, and on a Radeon 780M that
-  gave wrong numbers: a `dpdfnet` stream stepped one hop per call while another
-  thread built and ran other models came out at 25–77 dB where alone it reaches
-  122–136, and a network built during the overlap stayed wrong. A re-entrant
-  process-wide `device_lock` now serializes those calls and buffer frees. The GPU
-  already ran sessions one at a time on the shared stream, so this costs no GPU
-  overlap. Locking `run` alone was not enough; which HIP call races was not
-  isolated. Check: the `rlx-dpdfnet` parity suite run with its tests in parallel.
-- **CUDA / ROCm: an `I8` / `U8` param cast to a float reads its values.**
-  Both backends upload such params as raw bytes, but the cast aliased the slot as
-  an identity relabel, so the f32 reader got the packed bytes as f32 bits (NaN in
-  the `Op::DynQuantMatMul` lowering). The shared `unary` kernel gains selectors
-  107 / 108 that unpack i8 / u8 bytes, used for a float cast of an I8 / U8 `Param`
-  (`packed_param_cast` in each backend's `arena.rs`). Checked by
-  `dyn_quant_matmul::every_available_backend_matches` on an RTX GPU and a
-  Radeon 780M.
-- **A `Scan` that a backend runs on the host reads int8 body inputs as their
-  values.** `run_scan_packed_f32` writes every input to the body's arena as f32.
-  MLX uses it for long scans. A body input the CPU keeps as bytes (I8 / U8) was
-  therefore read as f32 bits; it is now written as bytes. Test
-  `scan::tests::packed_scan_writes_int8_inputs_as_bytes`.
-- **Ops a backend gets by decomposition now run inside `Op::Scan` / `While` / `If`
-  bodies.** The backend rewrite (`rewrite_for_backend_with_config`) only looked at
-  the outer graph, so a body's `Op::Clamp`, strided `Op::Slice` and other ops the
-  CPU lowers rather than implements reached its thunks unlowered and read zeros. It
-  now rewrites every control-flow body first (`rlx-compile`; test
-  `cpu_control_flow::scan_body_lowers_decomposed_ops`).
-- **Two `Op::Param` nodes with one name are one tensor.** Each got its own arena
-  slot and `set_param` filled one; the rest stayed zero. The rewrite now merges
-  same-name, same-shape params (`merge_duplicate_params`; test
-  `duplicate_param_names`).
-- **wgpu: an `I8` / `U8` param cast to a float reads its values.** The arena keeps
-  such params as raw bytes for the quantized kernels; `cast.wgsl` read them as
-  f32s. Casts from them now unpack the bytes (test `wgpu_int8_param_cast`).
-- **rlx-pkg: held `i8` and `bf16` tensors keep their dtype.**
-  `dtype_for_weight_scheme` returned `U8` for `i8` (MLX then refused the bind
-  against an `I8` param) and `F16` for `bf16`.
-
-- **rlx-libm: `exp2`, `powf` and `hypotf` no longer panic on some negative
-  inputs in debug builds.** With `rust-libm`, `f64::exp2`, `f32::powf` and
-  `f32::hypot` aborted. Release output is unchanged.
-- **CUDA (`rlx-cuda`): mark `DequantGroupedMatmulGguf` and
-  `DequantGroupedMatmulMlxHost` non-capture-safe and retain uploaded GPU handle
-  residency.** Prevents `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` when segmented
-  CUDA graph capture runs around host-synced grouped GGUF MoE steps, and
-  inserts staged handle names into `gpu_handle_resident` inside
-  `stage_gpu_handle_inputs` so Chunk 0 does not re-upload already-bound KV
-  handles (`~49 ms` / `302 MiB` saved on multi-chunk prefill).
-
-### Performance
-
-- **`rlx-text` tail-seeded streaming detokenizer** (`DetokenizerState` vs
-  full-prefix `incremental_emit`, AMD Ryzen AI MAX+ 395 CPU, `--release`, 1+3
-  warm floor, 100% character-for-character delta parity): first-delta latency
-  drops from `0.330 ms` → `0.003 ms` (`115.2×`) at 2K tokens up to
-  `24.346 ms` → `0.003 ms` (`7,853.5×`) at 131K tokens; 128-token stream
-  drops from `21.871 ms` → `0.396 ms` (`55.3×`) at 2K up to
-  `1,782.897 ms` → `0.389 ms` (`4,582.7×`) at 131K.
-- **`rlx-text` parallel long-prompt tokenization** (`encode_raw_parallel` /
-  `TokenizerHandle::encode` vs `encode_serial`, AMD Ryzen AI MAX+ 395 CPU,
-  `--release`, 1+3 warm floor, 100% bit-exact token IDs): splits prompts
-  `>= 6,000` chars at safe structural boundaries (`\n\n`, `\n`, whitespace)
-  with Rayon; `8.653 ms` → `1.959 ms` (`4.42×`) at 8K tokens,
-  `38.989 ms` → `4.250 ms` (`9.17×`) at 32K tokens, and
-  `154.637 ms` → `14.873 ms` (`10.40×`) at 131K tokens.
-- **MLX keeps F16 / BF16 matmul weights at half width.** The f32 execution
-  rewrite (`prepare_f32_exec_graph`) widened every half param for MLX, though
-  MLX's matmul promotes a half weight against f32 activations itself (same
-  products). MLX now uses
-  `prepare_f32_exec_graph_keeping_half_matmul_weights_mlx`: a param read only
-  as the weight of a `MatMul` or a `FusedMatMulBiasAct` stays half (that
-  op's bias, and a weight with any other reader, still promote). In Cohere
-  Transcribe 2's encoder (`rlx-models` `rlx-cohere-asr`) all 298 weights
-  stay BF16, tokens identical. The resident arrays halve; the peak footprint
-  of a run barely moves (11.5 → 11.3 GB there), because MLX allocates the
-  promoted f32 copies while it runs.
-- **HNSW (`rlx-runtime::hnsw`) search and build, Apple M4 Pro, 64-dim Gaussian
-  mixture (1024 overlapping centres), 1000 queries, k = 10.** Same recall at each
-  `ef`; queries 4.9–6.6× faster, inserts 4.4–5.5× faster:
-
-  | n, metric | build (insert) | `Hnsw::build` | ef=16 QPS | ef=64 QPS |
-  |---|---|---|---|---|
-  | 20k, dot | 12.3 s → 2.8 s | 0.62 s | 18.8k → 102k | 4.7k → 31k |
-  | 20k, L2 | 10.5 s → 2.5 s | 0.68 s | 18.5k → 107k | 5.1k → 29k |
-  | 100k, L2 | 71.8 s → 13.0 s | — | 14.7k → 73k | 4.3k → 27k |
-
-  Old and new run back to back under the same background load (load average
-  30–40 on 14 cores, so absolute times are pessimistic; 1000 held-out
-  queries; recall@10 / single-thread QPS at `ef = 64`):
-
-  | data | old HNSW | insert | `Hnsw::build` |
-  |---|---|---|---|
-  | 100k × 64 mixture, L2 | 108.8 s; 0.987 @ 3.1k | 23.6 s; 0.987 @ 17.5k | 5.5 s; 0.991 @ 24.4k |
-  | 61.6k × 32 embeddings, dot | 19.8 s; 0.993 @ 6.7k | 7.2 s; 0.993 @ 27.9k | 2.8 s; 0.999 @ 73.9k |
-  | same, cosine | 25.9 s; 0.991 @ 14.3k | 4.9 s; 0.993 @ 42.5k | 1.7 s; 0.998 @ 68.4k |
-  | MNIST 60k × 784, L2 | 307 s; 0.998 @ 1.5k | 37.3 s; 0.998 @ 4.4k | 12.1 s; 0.999 @ 5.0k |
-
-  At `ef = 16` the bulk build's recall on the embeddings is 0.988 (dot) and
-  0.991 (cosine), against 0.903 / 0.959 for the old index. Reproduce with
-  `cargo run --release -p rlx-runtime --example hnsw_bench -- 100000 64 l2 1`
-  (or `-- 60000 784 l2 1 mnist.fvecs`).
-
-- **CUDA (`rlx-cuda`): hoist GGUF weights above the 16 GiB 32-bit element index
-  reach.** `gguf_weight_params`, `place_gguf_params_high`, and `u32_reach_ok`
-  pack eligible `>= 64 MiB` GGUF params above the activation arena and enforce
-  the 32-bit element ceiling on all remaining slots, fitting `18.645 GiB` arenas
-  (e.g. Qwen4-35B-A3B `UD-IQ4_XS` with 20 GiB weights + KV) on 24 GiB GPUs.
-
-### Added
-
 - **Metal: native NVFP4 GEMMs and an opt-in grouped MoE prefill GEMM.** NVFP4
   matmuls at `m = 2..=8` take a small-M simdgroup tile (`nvfp4_mm_f32_tm4` /
   `tm8`, 64-thread groups) and above 8 rows a 64×64 `simdgroup_float8x8` tile
@@ -487,349 +316,6 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   build for wasm64 (Memory64) with simd128. They import through a
   `wasm_arch` alias: `core::arch::wasm32`, or `core::arch::wasm64` on wasm64,
   which needs nightly's `simd_wasm64`.
-
-### Changed
-
-- GGUF `NVFP4` (type 40) is now ggml's exact `block_nvfp4` (64 values / 36
-  bytes, four UE4M3 scales first, sub-block halves interleaved) and `MXFP4`
-  (type 39) ggml's halves nibble order, on every backend; the old layout pin in
-  `rlx-gguf` is gone. Decoders are checked against transcribed ggml code.
-
-- `Op::Conv` means one thing on every backend: `kernel_size[i]` / `stride[i]` /
-  `padding[i]` / `dilation[i]` apply to spatial axis `i`, whatever the input's
-  shape (`.rlxmodel` **opset 2**). rlx-cpu, Metal (thunks and MPSGraph), MLX,
-  CoreML and wgpu used to read a `[k, 1]` kernel over a one-row input
-  `[N, C, 1, W]` as a 1-D conv along W — the layout the ONNX importer once
-  emitted — so a genuine conv of that shape (an audio fingerprinter whose mel
-  axis had shrunk to one row: max error 3.1) was wrong there and right on
-  CUDA / ROCm / Vulkan. Graphs from before are migrated on load
-  (`rlx_ir::conv_layout::migrate_legacy_conv1d`): opset-1 `.rlxmodel` text,
-  bincode packages and `*.rlx` v1/v2 (now v3) have each such conv rewritten
-  to the plain `[1, k]` conv that computes what rlx-cpu computed for it, so
-  they now give that answer on every backend. `LIR_BIN_VERSION` is 3 (stale
-  AOT caches recompile). A `[1, k]` conv along W still takes the 1-D kernels
-  (CPU, Metal, wgpu `conv1d_tiled`) through an exact relabel. Tests:
-  `rlx-runtime/tests/conv_axis_semantics.rs` on every available device,
-  `rlx-ir/tests/rlxmodel_every_op.rs::opset_1_legacy_convs_are_migrated`.
-
-### Fixed
-
-- Metal ICB: an indirect command binds with a 32-bit buffer offset, so a thunk
-  whose operand sits at or past 4 GiB now falls back to the per-op encoder
-  (which passes `ulong` offsets) instead of silently reading the wrong bytes.
-  The guard covers every arm that binds a nonzero offset, including `Gather`'s
-  index and destination views.
-- Metal concurrent dispatch: hazard detection compares byte ranges rather than
-  base offsets, so a view (`Narrow`, `SplitLastAxis`) or a reused grouped-MoE
-  destination that starts inside another thunk's range now forces its barrier.
-  Extents are exact where the thunk's shapes give them and base-only elsewhere,
-  which is never less conservative than the offset test it replaces.
-- Metal ICB: `IcbSegment` declares the device buffers its commands bind besides
-  the arena and constants (`useResource:`) — the shared routing buffer of the
-  grouped MoE GEMM among them — so the GPU does not read or write nothing when
-  a segment executes.
-- Vulkan, wgpu: an exclusive `CumMax` started from `-f32::MAX`, not `-inf` as
-  the CPU and CUDA do, so its first element differed.
-- wgpu on a discrete Vulkan / DX12 GPU: every f32 graph kept the f16 shadow
-  arena that only the opt-in CoopF16Vk matmul reads, so each input was
-  converted to f16 and uploaded twice (bispectrum SO3: 0.56 → 0.26 ms).
-- CUDA: a replay of a captured graph (`RLX_CUDA_EXEC_MODE=graph`
-  `RLX_CUDA_WHOLE_GRAPH_CAPTURE=1`) returned the previous run's outputs: it
-  read the page-locked staging before the asynchronous device→host copy
-  finished (test `replay_output_readback`). Captured timings measured before
-  this fix left that copy out. Inputs over 16 KiB now upload from the
-  caller's slice and smaller ones through cacheable pinned memory; the
-  write-combined staging took ~57 µs in `cuMemcpyHtoDAsync` for an 8 KB input.
-- `rlx-compile` (number formats): a fused `Op::Attention`'s mask / additive
-  bias (operands 3+) now stays in f32 like a softmax's inputs. An in-graph bias
-  (relative-position scores plus a `-1e9` key mask) was block-scaled to 8 bits
-  and its real entries flushed to zero: DeBERTa-v2 under `f8` gave cosine ≈ 0
-  against f32, now 0.97. Q, K and V are still rounded
-  (`emulate_format::softmax_feeds`, test
-  `attention_bias_stays_f32_but_qkv_round`).
-- CUDA: a multi-stream run gives the shared cuBLAS / cuDNN handles back to the
-  default stream.
-- ROCm: `ExecMode::MultiStream` (`RLX_ROCM_EXEC=msN`, opt-in) gave wrong results:
-  it ignored overwrites, reused slots and all but a tensor's last writer, and left
-  the shared hipBLAS handle on a stream it then destroyed. Steps are now ordered by
-  the bytes they touch. Slower than before on some graphs.
-- CUDA, ROCm: the half-precision GEMM over F16 / BF16 weights covered only the
-  first batch; with a weight per batch the others came out zero. Those go to the
-  f32 GEMM.
-- ROCm: setting an F16 / BF16 weight dropped the bits of those set before it. Where
-  hipBLAS declines that GEMM (3.1 on a Radeon 780M does) the f32 weights were used,
-  and still are; the half copy is no longer kept there.
-- ROCm: a cloned executable had no parameters, row feeds or f16-convolution
-  setting, and an empty resident cache: it computed on zeros, silently. CUDA,
-  Metal and wgpu: a clone lost a resident cache; on wgpu its row feeds too.
-- CUDA, ROCm: the static weight-pack skip marked steps by position and then
-  merged `Binary`+`Unary` pairs, which moves the steps after a pair: from the
-  second run on, the wrong steps were skipped, silently. The marks now follow.
-- CUDA, ROCm: a static weight pack could take bytes of a buffer that dies before
-  the pack is built, and the next run wrote that buffer over it. Packs now have
-  slots of their own.
-- ROCm: reading back a resident cache after `feed_kv_row` gave an empty vector,
-  so a rewind, growth, snapshot or batch continued from zeros. It reads the
-  device.
-- ROCm: dense solves and eigendecompositions crashed (SIGSEGV) where rocSOLVER
-  loads but holds no kernels for the GPU, as Ubuntu's does on gfx1103. They run
-  on the host there, with one message.
-
-- `with_param_sharing_scope` is serialized process-wide: two models compiled
-  on different threads could map each other's weights, silently.
-- The unbound-param warning reported weights a sharing scope already held as
-  "never set — they read zeros" (`param_already_set` is now consulted).
-- MLX GGUF `DequantGroupedMatMul` copied every expert bank off the device per
-  call (`to_bytes`, sized 8 bytes per element); it reads the host bytes in place.
-- wgpu grouped `GgufBF16` returned zeros; Metal grouped MXFP8 read f32 scales
-  as bytes; CoreML grouped NVFP4 / K-quant scale shapes; new GPU scheme ids were
-  missing from the dequant kernels' super-block exclusion lists.
-
-- `rlx-cpu`: the thunk-level attention fusion (`FusedAttnBlock`, which fires
-  when `batch · seq ≤ 64`) took one `has_bias` from the QKV projection for both
-  projections. A bias-free QKV feeding a biased output projection — timm EVA /
-  DINOv3 blocks (`qkv_bias=False`, `proj` biased) — silently dropped the output
-  bias, and the reverse read a bias from arena offset 0. Small inputs were
-  wrong while larger ones were right (a 29-token DINOv3 block was 6.0 off at
-  output scale 60). Mixed chains now stay unfused; regression test
-  `attn_chain_with_bias_only_on_out_projection_keeps_the_bias`.
-- `rlx-pkg`'s `remote` range reader uses reqwest over rustls with the
-  pure-Rust RustCrypto provider instead of ureq (ring: C and assembly). HTTPS
-  ranges of a Hugging Face file match `curl -r` (`tests/remote_range.rs`,
-  `--ignored`).
-
-- `rlx-pkg`'s `zstd-native` (used by rlx-bake) no longer links libzstd (C): it
-  is zstd-pure-rs, a Rust translation of libzstd, driven the way
-  `zstd::encode_all` drove libzstd, so warm/cold blobs are byte-for-byte what
-  a libzstd bake wrote (`codec_interop.rs::zstd_native_writes_libzstds_bytes`,
-  checked against libzstd itself as a test-only reference). Decoding keeps
-  its output cap, and a truncated frame is an error.
-
-- `Op::TopK` on Metal returned all-zero indices for rows longer than 1024:
-  its kernel kept the row in a fixed 1024-entry array and wrote nothing past
-  that. It is now one threadgroup per row with no length limit, and ties go to
-  the lower index as on the CPU (`tests/metal_topk_parity.rs`, which fails on
-  the old kernel at a 4096-entry row).
-- `Op::TopK` on wgpu ran one thread per row and rescanned its earlier picks
-  for every element: ~0.5 s for k = 50 over 4096 values, now 1.2 ms (one
-  workgroup per row; `tests/topk_parity.rs`, CPU-identical at 155 776-entry
-  rows, k = 1025 and 70 000 short rows).
-
-- `rlx-autodiff`: the decomposed conv weight gradient (`Conv2dBackwardWeight`,
-  `Conv3dBackwardWeight`, used by every backend that legalizes them: WebGL,
-  and others through `rewrite_for_backend`) was wrong at batch > 1. It
-  reshaped `dy` `[N, Cout, …]` straight to `[Cout, N·…]`, which is that matrix
-  only when N = 1; the batch axis now moves behind the channels first
-  (`channel_major`). Measured against rlx-cpu's native kernel at batch 2:
-  dw[0] −23.92 vs 1.16 before, equal now. The `K×1` fast path was batch-1 only
-  as well and now applies only there. (`conv3d_backward_via_decomposition`
-  used batch 1, so it never saw this.) Test: `rlx-webgl/tests/conv2d_backward.rs`.
-- `rlx-autodiff`: that decomposition built im2col one element at a time (a
-  scalar `Gather` and its index `Constant` per patch entry): EEGNet's training
-  graph legalized to 4.8 M nodes and planned on WebGL to 7,381,103 steps,
-  30 GB RSS (killed at a 107 GB footprint). It is now one gather over the
-  input plus a trailing zero (`gather_patches`, the same f32 index form; the
-  per-entry form only past 2^24 elements): 753 steps, 540 MB, and EEGNet and
-  ShallowConvNet train on WebGL2 in Chrome (ShallowConvNet 3.2× the CPU).
-  `conv2d_backward_plan_is_not_per_element` bounds the plan (the per-entry
-  form fails it at 17,700 steps).
-- `rlx-wgpu` builds for shared-memory (atomics) wasm: the WebGPU device is
-  pinned to the thread that initialised it (`device::on_gpu_thread`;
-  `wgpu_device()` is `None` elsewhere), which makes the kernel statics sound
-  there (`Kernel: Send + Sync` on that target only). A page can run rlx-cpu
-  on a rayon pool of workers and WebGPU in the same instance.
-- `rlx-runtime`: `is_available(Device::OpenGl)` in the browser makes the
-  thread's WebGL2 context instead of answering `true` for any build with the
-  backend, so a fallback chain can skip a browser without WebGL2.
-
-- rlx-mlx: a sliding-window attention on `[B, S, H, D]` inputs built its mask
-  from the head count instead of the sequence length (`len - 2` is the
-  sequence only in `[B, H, S, D]`), so it failed to lower (`[broadcast_shapes]
-  (1,1,16,16) and (1,16,288,288)`) whenever the window was shorter than the
-  sequence. The Fish/Audio8 codec's post transformer hits it past 128 frames
-  (~6 s of audio); a 261-frame round trip now matches the CPU's sample for
-  sample. `tests/basic.rs::sliding_window_attention_in_bshd_layout` fails on
-  the old code.
-
-- rlx-rocm: the mixed-precision matmul's activation cast (`cast_f32_to_half`,
-  shared with CUDA) included `cuda_fp16.h` / `cuda_bf16.h`, which hipRTC does
-  not have, so any graph with bf16 or f16 weights panicked on ROCm at its first
-  such matmul (`hipRTC compile failed for cast_f32_to_half`). Under HIP it now
-  includes `hip/hip_fp16.h` and rounds f32 to bf16 itself (nearest even, NaN
-  kept quiet); CUDA is unchanged. Found on gfx1103 running Audio8-TTS
-  (rlx-models `rlx-fish`), which then matched its reference.
-
-- `Graph::interpolate1d(.., InterpMode::Nearest)` is now a gather along the
-  last axis. It used to be a matmul with a one-hot [L_in, L_out] constant,
-  which is quadratic in length. For U-Sleep's 61440-sample input, the top
-  decoder level's constant was 30720 × 61440 floats (7.03 GiB), so wgpu
-  panicked past its 4 GiB buffer cap after 40 s and 18 GB. In the browser the
-  embed never finished. That model now embeds in 0.2 s and 50 MB. The values
-  are the matmul's, except that a gather copies -0, ±inf and NaN as they are
-  (the one-hot product made NaN of a neighbouring inf, 0·inf), which is what
-  torch's nearest does. Linear mode keeps the matrix. Pinned by
-  `cpu_exg_kernels.rs` (bits on a rank-3 input with -0/inf/NaN; the
-  constants are O(L) at 30720 → 61440) and by `gpu_exg_parity.rs`
-  (`interpolate1d_nearest`, exact against the CPU). Both CPU tests fail with
-  the old lowering. exg's U-Sleep and U-Time torch-parity numbers are
-  identical under both lowerings.
-- `rlx_libm::reference::*` now honours `platform::use_linux_reference()`.
-  Before, on Apple targets with the `libm` feature it chose Apple's libm at
-  compile time, so the runtime switch never reached it. A browser/native
-  comparison showed the cost: exgb's native `portable` build on macOS computed
-  Apple's `logf` on 55 of 12288 probe inputs, against the browser's glibc
-  values. The Apple arms (`apple_or!`, `erfc`, `cexp`, `csqrt`) now take the
-  system libm only while `apple_reference()` holds; `sincos` and
-  `sincosf_merged` only while `macos_reference()` holds. Pinned by
-  `tests/linux_reference_switch.rs`, which fails with the switch ignored.
-- `flt32.rs`: `zeroinfnan` and `powf`'s special-case tests double `u32` bit
-  patterns as glibc does, relying on wrapping. Debug builds panicked on every
-  negative input. They now use `wrapping_mul`, which computes what release
-  builds already did. The same pattern in `dbl64.rs` (line 256) still panics
-  in debug builds.
-- `rlx-onnx-import` now decodes BFLOAT16 initializers. The vendored schema has
-  no BFLOAT16 variant, so `data_type` read as `UNDEFINED`, the
-  `FLOAT | UNDEFINED` arm in `tensor_to_f32` matched first, and the BF16 arm
-  below it never ran — every BF16 weight failed the import. The arm now runs
-  first on the raw ONNX number. Pinned by
-  `bfloat16_initializer_survives_parse_and_decodes`.
-
-### Security
-
-- `rlx-onnx-proto` / `rlx-onnx-import`: `protobuf` 1.7.5 → 3.7.2, fixing
-  CVE-2019-15544 (GHSA-mh6h-f25p-98f8, uncontrolled memory consumption) and
-  CVE-2025-53605 (GHSA-2gh3-rmm4-6rq5, crash from uncontrolled recursion);
-  both are reachable by parsing an untrusted `.onnx` file. `src/onnx.rs` is
-  regenerated from `onnx.proto`, recovered from the 1.x bindings' embedded
-  descriptor, so the schema is unchanged; `regen/` reproduces it byte-for-byte
-  with the pure-Rust parser (no `protoc`). The 3.x API replaces `get_*`
-  getters with public fields and plain getters (`ModelProto::ir_version()`),
-  and nested types move into modules (`tensor_proto::DataType`).
-  `prepare_onnx_file` output is identical before and after on 17 real models,
-  external-data ones included.
-
-### Performance
-
-- **ROCm: zero-spawn `gcnArchName` detection, `hipMemset` buffer zeroing, and
-  schedule `.hsaco` / rocBLAS pre-warming (`rlx-rocm`).**
-  `HipRuntime::device_gcn_arch_name` resolves `gcnArchName` via
-  `hipGetDevicePropertiesR0600` (falling back to `rocm_agent_enumerator` /
-  `rocminfo` only when unavailable), `HipBuffer::alloc_zeros` uses `hipMemset`
-  via `HipRuntime::memset_zero` instead of allocating a host zero vector and
-  copying H2D, and `RocmExecutable::compile_with_rng` pre-warms scheduled
-  `.hsaco` modules and once-per-context `hipblasSgemm` state before the first
-  forward (`RLX_ROCM_DISABLE_PREWARM=1` disables pre-warming).
-
-- Vulkan: a reduction over a long range with few outputs runs one workgroup
-  per output (`reduce_tree.comp`) instead of one thread: `[66848, 16]`
-  summed over axis 0, 18.7 → 0.68 ms (now the input upload); test
-  `long_reduce_parity` on every GPU backend. Softmax over long rows likewise
-  (`softmax_tree.comp`): `[16, 65536]` 31.8 → 1.6 ms, `[64, 8192]` 5.1 → 0.48 ms.
-  Plain last-axis LayerNorm / RmsNorm with rows of 128+ take the fused
-  residual norm's workgroup-per-row kernel (no residual): one 4096-wide row
-  2.46 → 0.046 ms, `[64, 4096]` 3.81 → 0.34 ms. CumSum / CumProd / CumMax
-  over rows of 512+ likewise (`cumscan_row.comp`): one 80 000-wide row
-  11.2 → 1.5 ms, `[16, 16384]` 3.1 → 0.76 ms.
-- Vulkan: softmax cross-entropy (soft targets and integer labels) and its
-  backward over rows of 512+ run a workgroup per row (`sce_row.comp`,
-  `sce_backward_row.comp`): `[64, 32000]` 13.7 → 1.3 ms forward, 20.7 →
-  1.5 ms backward.
-- Vulkan: LayerNorm backward w.r.t. the input over rows of 128+ likewise
-  (`layer_norm_backward_input_row.comp`): one 4096-wide row 2.97 → 0.062 ms,
-  `[2048, 768]` 8.9 → 2.8 ms.
-- Vulkan, CUDA: cumsum backward (a suffix sum) over rows of 512+ runs the
-  row scan from the end (`cumscan_row`'s `reverse`): one 80 000-wide row
-  13.5 → 1.7 ms on Vulkan, 3.0 → 1.05 ms on CUDA.
-- Vulkan: GroupNorm backward w.r.t. the input runs a workgroup per
-  (batch, group) (`group_norm_backward_input_row.comp`), one invocation having
-  walked the whole group four times: `[8, 256, 64, 64]` / 32 groups 49.9 →
-  22.5 ms, level with CUDA (both now the copies).
-- CUDA: `Op::WelchPeaks` runs a block per row (`welch_peaks_row`): the PSD
-  in shared memory, each peak a block-wide argmax. One thread per row, its
-  PSD in local memory, took 10.4 ms for 64 rows of 1022-point spectra × 8
-  segments; now 0.46 ms, the same peaks.
-- CUDA, wgpu: `Op::Sample` runs a block per row (`sample_row`). The thread-per-row
-  kernel rescanned the row once per kept token: top-k 50 over a 152k
-  vocabulary 201 → 2.3 ms, top-p 0.9 (thousands kept) minutes → 3.7 ms. The
-  kept set comes from a binary search over the probability bits, ties by
-  index as before; same tokens as the old kernel (test `gpu_sample_row`;
-  `RLX_CUDA_SAMPLE_SERIAL=1` / `RLX_WGPU_SAMPLE_SERIAL=1` run the old one).
-  wgpu: top-k 50 over 152k, 302 → 3.2 ms.
-- CUDA (and the ROCm source it shares): the same row-parallel scan,
-  `cumscan_row` in `cum_scan.cu`, in double as `cumsum` was: one 80 000-wide
-  row 8.6 → 1.05 ms, `[16, 16384]` 2.56 → 0.48 ms.
-- `rlx-bispectrum`: SO3's second spherical-harmonic stage is one Transpose
-  and a batched product against pre-transposed matrices (was a Transpose on
-  either side): 11 kernels on CUDA and Vulkan.
-
-- `rlx-cpu` (x86 AVX2, wasm/riscv mirror, scalar): `exp` returns exactly 0
-  below its −87.3 clamp instead of ≈1.2e-38. Softmax over masked scores used to
-  normalize that into subnormal probabilities, and P·V on subnormals runs in
-  x86 microcode. The attention ops of a 64-row bucket with 48 masked keys:
-  25 ms → under 1.3 ms in total. A 16-token DeBERTa-v2 forward on x86:
-  20.9 → 8.9 ms (31M), 59.8 → 18.3 ms (61M). Results move by ≤ 1.2e-38
-  absolute; NEON unchanged (Apple / Neoverse cores take subnormals at full
-  speed). Test `masked_softmax_rows_have_no_subnormals`.
-- `rlx-cuda`: the Tensor-Core attention kernels are rewritten in the
-  FlashAttention-2 layout: `mma.sync` (m16n8k16 as two m16n8k8, so the
-  portable sm_75 target still builds), with scores, the output accumulator
-  and the row max / sum in registers instead of shared memory, and P reused
-  as the P·V operand without a round trip. They take every mask kind the
-  scalar kernel does (binary key mask, sliding window, additive bias), where
-  they took only none or causal, and skip key tiles a causal or sliding
-  window hides from the whole block (about 2× on causal prefill). New split
-  variants (`attention_mma_precise`, `_d128`; `RLX_CUDA_ATTENTION=precise`)
-  carry each operand as f16 hi + f16 lo (`lo = (x − hi)·2¹¹`) and form
-  `hi·hi + (hi·lo + lo·hi)/2¹¹`, which keeps the f32 scalar kernel's
-  accuracy (synthetic: ≤ 1.1e-5 vs a host f64 reference, the scalar kernel
-  ≤ 7.6e-6; f16 operands ≤ 9.2e-4). `auto` now runs prefill of ≥ 32 queries
-  that it used to send to the f32 scalar kernel on the split kernel instead
-  (unless a tuned dispatch entry pins scalar / row). Above
-  `batch·heads·queries` = 12288 it keeps the f16 kernel, as before. Causal
-  attention at 8 heads × 2048 tokens: f32 scalar 7.2 ms, split 0.80 ms, f16
-  0.32 ms at head_dim 64; 10.7 / 1.92 / 1.24 ms at 128. A DeBERTa-v2 layer
-  with a `[1, 6, 2048, 2048]` bias: 6.2 ms → 1.0 ms. Tests
-  `attention_wmma_masks` (every mask kind at head dims 40 / 64 / 80 / 128,
-  plus 80 queries over 300 keys for the position offset and the tile skips;
-  each kernel against a host f64 reference).
-- ROCm: a half-precision GEMM type that hipBLAS refuses is asked for once, when a
-  weight is set, not at every matmul, and the half copy (2 B a value) is not made. Radeon 780M, 24 f16 matmuls: 0.96 → 0.90 ms (8×256), 5.13 → 5.05 ms
-  (64×1024).
-- Metal, Inkling-2-Mini `UD-Q4_K_M` (16.6 GB, 128-expert MoE) decode:
-  ~3 s → 0.11 s per token on an M-series Mac — weights shared by the prefill
-  and decode executables (footprint 45 → 26 GB, second executable built in
-  2.5 s instead of 60 s), routed MoE GEMVs (no command-buffer flush per expert
-  matmul; zero per decode step), fused NVFP4 GEMV (1.19 → 0.76 s/token alone).
-- MLX GGUF expert matmuls on the same model's first 6 layers: 2.35 s → 0.24 s
-  per token.
-
-- `TopK` on CUDA / ROCm (shared `topk.cu`) and Vulkan: one 256-thread block /
-  workgroup per row, `k` passes of a block-wide argmax in (value desc, index
-  asc) order — the Metal and wgpu kernels' layout. The CUDA/HIP kernel ran one
-  thread per row and re-read every previous pick for each element; Vulkan
-  one invocation per row. 10 rows × 1.2 M scores, k = 10: CUDA 4.45 s → 19.5 ms,
-  Vulkan (NVIDIA) 1.59 s → 23 ms. Vulkan dispatches rows in 2-D, so more than
-  65535 rows work. `rlx-runtime/tests/topk_order_parity.rs` adds long rows
-  (5003, 300 001), few rows and 70 000 rows.
-
-- `rlx-wgpu`: attention over many query rows runs a tiled kernel
-  (`attention_tiled.wgsl`): a 64-thread workgroup takes 64 rows of one
-  (batch, head), stages each K / V tile in workgroup memory once for all of
-  them, and keeps `q` and the output in registers of exactly `head_dim`
-  (constant-bounded `vec4` arrays; built per head width 16–128). The per-row
-  kernel it replaces kept them in 512-wide private arrays that spilled, and
-  read every key from device memory per thread. M4 Pro, 6 heads × 64: 3680 ×
-  3685 went from 125 to 13 ms of GPU time, 3680 × 58885 from 2.06 to 0.51 s;
-  a 20-frame 720p Depth Pro 2 video from 211 to 70 s. The q·k dot product
-  accumulates in the CPU's order, so it stays as close to the CPU as before
-  (≤ 3.2e-6 relative over 13 mask / GQA / soft-cap / tail cases,
-  `tests/attention_tiled_parity.rs`), and closer at long key lengths (its
-  softmax rescales per tile, not per key). Used from 32 query rows per head;
-  `RLX_WGPU_ATTENTION_UNTILED=1` restores the per-row kernels.
-
-## [0.2.20] — 2026-11-02
-
-### Added
 
 - `rlx_libm::aarch64::{expf, exp2, exp10, cbrt, hypot}`: glibc 2.43 as built
   for Linux aarch64, the five functions where it rounds differently from the
@@ -1359,6 +845,48 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- **`rlx-mlx`: fewer host copies per run** (#28 and follow-ups). `Op::Constant`
+  arrays are materialized on device once and reused across compiled runs;
+  run inputs are borrowed instead of copied; persistent handles are `Arc`
+  shared, so a run (and `clone_for_cache`) no longer deep-copies them; the
+  compiled trace's private graph copy drops top-level constant bytes it never
+  reads.
+
+- **`rlx-cpu`: one routing decision for packed GGUF matmuls (`gguf_route.rs`).**
+  `gguf_route::plan` picks cached BLAS vs the packed kernel and whether the
+  activation may be rounded to int8, as a pure function of the shape, scheme and
+  a `RouteInputs` snapshot (cache thrashing, reproducible, legacy, threads,
+  opt-ins). Int8 kernels need an `Int8Grant` only that module can create, and its
+  tests enumerate every combination of run-time inputs: with nothing opted in,
+  only the Q2_0 decode GEMV rounds its activation. Opt-ins are unchanged —
+  `RLX_Q4K_FUSED_MIN_N`, the `int8-gemv` feature — and `RLX_Q4K_EXACT_GEMV=1`
+  now only matters on the `RLX_Q4K_FUSED_MIN_N` crossover. A Q4_K decode GEMV that
+  reaches the packed kernel without opting in (a thrashing dequant cache, a
+  BLAS-less build, a MoE expert) uses the f32-activation kernel, which is slower
+  than the Q8_K one it used to get. No public API change.
+
+- GGUF `NVFP4` (type 40) is now ggml's exact `block_nvfp4` (64 values / 36
+  bytes, four UE4M3 scales first, sub-block halves interleaved) and `MXFP4`
+  (type 39) ggml's halves nibble order, on every backend; the old layout pin in
+  `rlx-gguf` is gone. Decoders are checked against transcribed ggml code.
+
+- `Op::Conv` means one thing on every backend: `kernel_size[i]` / `stride[i]` /
+  `padding[i]` / `dilation[i]` apply to spatial axis `i`, whatever the input's
+  shape (`.rlxmodel` **opset 2**). rlx-cpu, Metal (thunks and MPSGraph), MLX,
+  CoreML and wgpu used to read a `[k, 1]` kernel over a one-row input
+  `[N, C, 1, W]` as a 1-D conv along W — the layout the ONNX importer once
+  emitted — so a genuine conv of that shape (an audio fingerprinter whose mel
+  axis had shrunk to one row: max error 3.1) was wrong there and right on
+  CUDA / ROCm / Vulkan. Graphs from before are migrated on load
+  (`rlx_ir::conv_layout::migrate_legacy_conv1d`): opset-1 `.rlxmodel` text,
+  bincode packages and `*.rlx` v1/v2 (now v3) have each such conv rewritten
+  to the plain `[1, k]` conv that computes what rlx-cpu computed for it, so
+  they now give that answer on every backend. `LIR_BIN_VERSION` is 3 (stale
+  AOT caches recompile). A `[1, k]` conv along W still takes the 1-D kernels
+  (CPU, Metal, wgpu `conv1d_tiled`) through an exact relabel. Tests:
+  `rlx-runtime/tests/conv_axis_semantics.rs` on every available device,
+  `rlx-ir/tests/rlxmodel_every_op.rs::opset_1_legacy_convs_are_migrated`.
+
 - rlx-wgpu on Windows uses DX12 only. It used to ask wgpu for DX12 or
   Vulkan, so wgpu could pick a Vulkan adapter: a second GPU API with its own
   drivers and numerics. Set `WGPU_BACKEND=vulkan` or use `Device::Vulkan` to
@@ -1384,6 +912,311 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   rounding flipped a near-tied greedy token in a split Qwen3 decode.
 
 ### Fixed
+
+- **`rlx-mlx`: an executable that took its weights via `share_params_from`
+  lost them** when copied (`clone_for_cache` → `missing param`) or when it fell
+  back to Lazy, since sharing empties the host maps those paths read. The copy
+  now retains the device param handles, and Lazy reads them back
+  (`tests/clone_after_share.rs`, `tests/host_param_release.rs`).
+
+- **`rlx-cpu`: Q4_K decode drifted once the dequant cache started thrashing.**
+  The packed Q4_K GEMV that a thrashing cache (or a BLAS-less build, or the MoE
+  expert path) falls back to quantized the activation to Q8_K by default, so CPU
+  decode numerics depended on how much of the f32 cache fit. On Qwen4-35B-A3B
+  (Ora 2.6bpw GGUF, 64 GB Mac) the logits drifted from 1e-6 to 3e-2 relative to
+  the transformers reference within 36 tokens, from a step that depended on how
+  many layers were loaded; now 1.7e-5 at every position, matching Metal. See
+  *Changed* for the routing that keeps it that way.
+
+- **`rlx-rocm`: grouped-GGUF graph capture guard and `u32` reach audit (`backend/step.rs`).**
+  Marks `Step::DequantGroupedMatmulGguf` and `Step::DequantGroupedMatmulMlxHost`
+  as non-capture-safe (`graph_capture_safe`) because the host sorting path
+  syncs the stream and reads D2H, and adds `Compare`,
+  `DequantGroupedMatmulGguf`, and `DequantMatmulGguf` to
+  `Step::offsets_reach_16_gib`.
+- **`rlx-rocm`: ROCm 7.2.4 `hipBLAS` / `hipBLASLt` ABI enums, 24-byte algo struct, and `libhipblaslt.so.1` fallback.**
+  Updates `HipblasComputeType` (`2, 4, 5, 6`), `HipblasLtEpilogue`,
+  `hipblasltMatmulDescAttributes_t` / `hipblasltMatmulPreferenceAttributes_t` /
+  `hipblasltMatrixLayoutAttribute_t` IDs, `OP_T_LT` / `OP_N_LT`, and
+  `HipblasLtMatmulHeuristicResult.algo` (`[u8; 24]`) to match
+  `/opt/rocm/include/hipblaslt/hipblaslt.h` and `hipblas-common.h`, adds
+  `libhipblaslt.so.1` SONAME fallback, and serializes `HipKernel`
+  load/unload under `device_lock()`.
+- **rlx-metal: nested weight concats lost the inner weights.** The weight-pack
+  pass turns a concat of weight params into one pack param; for
+  `Concat(router, Concat(shared_gate, shared_up))` the inner pack's parts kept
+  writing a pack nothing read, so the shared expert's columns of the fused
+  matmul stayed zero — at f32/f16, every MoE layer of the DeepSeek-OCR family
+  (Unlimited-OCR/-SVG, jina-ocr) on Metal. Inner packs on the same axis now
+  compose into the outer one (`backend/weight_packs.rs`, two new tests).
+
+- **rlx-cpu: wrong values from an f32 `Add` whose operands both broadcast
+  across a rank difference** (`[1, T, 1, c] + [s, c]` → `[1, T, s, c]`),
+  silently. The `BiasAdd` fast path checked that the rhs was a trailing bias
+  of the output but not that the lhs *was* the output's shape, and read the
+  broadcasting lhs as `out_len` contiguous values. It now also requires
+  `lhs_len == out_len`; anything else takes the general broadcast kernel.
+  Same-rank spellings (`[1, 1, s, c]`) were never affected, nor were Metal,
+  MLX or wgpu. Found porting Cohere Transcribe 2's word boundary head (0.88
+  relative error). `rlx-runtime/tests/binary_broadcast_rank_mismatch.rs`
+  checks ten shape pairs against a NumPy-style reference on CPU, Metal, MLX,
+  wgpu and CUDA.
+- **`rlx_umap::pairwise_euclidean_graph` produced NaN on the diagonal** (21 of
+  64 on CPU, 10 on Metal, n = 64): `‖x‖² + ‖x‖² − 2 x·x` rounds slightly
+  negative and was passed to `sqrt` unclamped. It is now clamped at 0 like
+  `euclidean_pairwise_reference`. `max_pairwise_error` dropped those NaNs
+  (`f32::max` ignores them); a NaN on one side now counts as infinite. The
+  diagonal, `sqrt` of rounding noise (~1e-3, which failed
+  `metal_euclidean_pairwise_vs_cpu` at 1e-4), is now exactly 0: the graph
+  multiplies by `clamp(|i − j|, 0, 1)` built from an index vector (no `[n, n]`
+  constant; Metal's `Compare` cannot broadcast `[n, 1]` against `[1, n]`).
+- **`rlx_umap::nn_descent` returned near-random neighbours** (recall@15 of 0.077
+  at 20k × 50 and 0.017 at 100k × 50), took `O(n²)` to initialise, ignored the
+  metric (cosine fits ran euclidean NN-Descent) and applied updates on one
+  thread. It is now `rlx_knn::nn_descent`: recall 0.998 in 0.09 s (was 2.8 s)
+  and 0.966 in 0.60 s (was 78 s), under the fit's metric
+  (`cargo run --release -p rlx-umap --example bench_nn_descent -- 100000 50 15`).
+- **UMAP CPU fit picks exact k-NN or NN-Descent by work, not row count.**
+  Exact costs `n² d`, so a fixed 10k-row cut was too early for narrow rows and
+  too late for wide ones; the CPU path now stays exact while `n² d ≤ 6e9`
+  (`EXACT_KNN_WORK`; measured crossovers ≈ 17k rows at d = 16, 11k at 50, 7.5k
+  at 128, 5k at 784). Device paths keep the 10k-row cut. BLAS dot products
+  start at d = 256 (`GEMM_MIN_DIM`; at 128 they lost below 20k rows).
+- **UMAP CPU fit k-NN no longer builds an `[n, n]` matrix** below the NN-Descent
+  threshold: `build_knn_edges` uses the fused `rlx_knn::exact_knn` (same
+  neighbours, `O(n·k)` memory; 4.3× faster at 20k × 64). `knn_indices_cpu`
+  stays the pairwise reference for parity tests.
+
+- **ROCm: executables used from several threads compute what they compute
+  alone.** Every `RocmExecutable` shares one HIP context and stream. Their host-side
+  calls (compile, `set_param*`, `run*`) could interleave, and on a Radeon 780M that
+  gave wrong numbers: a `dpdfnet` stream stepped one hop per call while another
+  thread built and ran other models came out at 25–77 dB where alone it reaches
+  122–136, and a network built during the overlap stayed wrong. A re-entrant
+  process-wide `device_lock` now serializes those calls and buffer frees. The GPU
+  already ran sessions one at a time on the shared stream, so this costs no GPU
+  overlap. Locking `run` alone was not enough; which HIP call races was not
+  isolated. Check: the `rlx-dpdfnet` parity suite run with its tests in parallel.
+- **CUDA / ROCm: an `I8` / `U8` param cast to a float reads its values.**
+  Both backends upload such params as raw bytes, but the cast aliased the slot as
+  an identity relabel, so the f32 reader got the packed bytes as f32 bits (NaN in
+  the `Op::DynQuantMatMul` lowering). The shared `unary` kernel gains selectors
+  107 / 108 that unpack i8 / u8 bytes, used for a float cast of an I8 / U8 `Param`
+  (`packed_param_cast` in each backend's `arena.rs`). Checked by
+  `dyn_quant_matmul::every_available_backend_matches` on an RTX GPU and a
+  Radeon 780M.
+- **A `Scan` that a backend runs on the host reads int8 body inputs as their
+  values.** `run_scan_packed_f32` writes every input to the body's arena as f32.
+  MLX uses it for long scans. A body input the CPU keeps as bytes (I8 / U8) was
+  therefore read as f32 bits; it is now written as bytes. Test
+  `scan::tests::packed_scan_writes_int8_inputs_as_bytes`.
+- **Ops a backend gets by decomposition now run inside `Op::Scan` / `While` / `If`
+  bodies.** The backend rewrite (`rewrite_for_backend_with_config`) only looked at
+  the outer graph, so a body's `Op::Clamp`, strided `Op::Slice` and other ops the
+  CPU lowers rather than implements reached its thunks unlowered and read zeros. It
+  now rewrites every control-flow body first (`rlx-compile`; test
+  `cpu_control_flow::scan_body_lowers_decomposed_ops`).
+- **Two `Op::Param` nodes with one name are one tensor.** Each got its own arena
+  slot and `set_param` filled one; the rest stayed zero. The rewrite now merges
+  same-name, same-shape params (`merge_duplicate_params`; test
+  `duplicate_param_names`).
+- **wgpu: an `I8` / `U8` param cast to a float reads its values.** The arena keeps
+  such params as raw bytes for the quantized kernels; `cast.wgsl` read them as
+  f32s. Casts from them now unpack the bytes (test `wgpu_int8_param_cast`).
+- **rlx-pkg: held `i8` and `bf16` tensors keep their dtype.**
+  `dtype_for_weight_scheme` returned `U8` for `i8` (MLX then refused the bind
+  against an `I8` param) and `F16` for `bf16`.
+
+- **rlx-libm: `exp2`, `powf` and `hypotf` no longer panic on some negative
+  inputs in debug builds.** With `rust-libm`, `f64::exp2`, `f32::powf` and
+  `f32::hypot` aborted. Release output is unchanged.
+- **CUDA (`rlx-cuda`): mark `DequantGroupedMatmulGguf` and
+  `DequantGroupedMatmulMlxHost` non-capture-safe and retain uploaded GPU handle
+  residency.** Prevents `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` when segmented
+  CUDA graph capture runs around host-synced grouped GGUF MoE steps, and
+  inserts staged handle names into `gpu_handle_resident` inside
+  `stage_gpu_handle_inputs` so Chunk 0 does not re-upload already-bound KV
+  handles (`~49 ms` / `302 MiB` saved on multi-chunk prefill).
+
+- Metal ICB: an indirect command binds with a 32-bit buffer offset, so a thunk
+  whose operand sits at or past 4 GiB now falls back to the per-op encoder
+  (which passes `ulong` offsets) instead of silently reading the wrong bytes.
+  The guard covers every arm that binds a nonzero offset, including `Gather`'s
+  index and destination views.
+- Metal concurrent dispatch: hazard detection compares byte ranges rather than
+  base offsets, so a view (`Narrow`, `SplitLastAxis`) or a reused grouped-MoE
+  destination that starts inside another thunk's range now forces its barrier.
+  Extents are exact where the thunk's shapes give them and base-only elsewhere,
+  which is never less conservative than the offset test it replaces.
+- Metal ICB: `IcbSegment` declares the device buffers its commands bind besides
+  the arena and constants (`useResource:`) — the shared routing buffer of the
+  grouped MoE GEMM among them — so the GPU does not read or write nothing when
+  a segment executes.
+- Vulkan, wgpu: an exclusive `CumMax` started from `-f32::MAX`, not `-inf` as
+  the CPU and CUDA do, so its first element differed.
+- wgpu on a discrete Vulkan / DX12 GPU: every f32 graph kept the f16 shadow
+  arena that only the opt-in CoopF16Vk matmul reads, so each input was
+  converted to f16 and uploaded twice (bispectrum SO3: 0.56 → 0.26 ms).
+- CUDA: a replay of a captured graph (`RLX_CUDA_EXEC_MODE=graph`
+  `RLX_CUDA_WHOLE_GRAPH_CAPTURE=1`) returned the previous run's outputs: it
+  read the page-locked staging before the asynchronous device→host copy
+  finished (test `replay_output_readback`). Captured timings measured before
+  this fix left that copy out. Inputs over 16 KiB now upload from the
+  caller's slice and smaller ones through cacheable pinned memory; the
+  write-combined staging took ~57 µs in `cuMemcpyHtoDAsync` for an 8 KB input.
+- `rlx-compile` (number formats): a fused `Op::Attention`'s mask / additive
+  bias (operands 3+) now stays in f32 like a softmax's inputs. An in-graph bias
+  (relative-position scores plus a `-1e9` key mask) was block-scaled to 8 bits
+  and its real entries flushed to zero: DeBERTa-v2 under `f8` gave cosine ≈ 0
+  against f32, now 0.97. Q, K and V are still rounded
+  (`emulate_format::softmax_feeds`, test
+  `attention_bias_stays_f32_but_qkv_round`).
+- CUDA: a multi-stream run gives the shared cuBLAS / cuDNN handles back to the
+  default stream.
+- ROCm: `ExecMode::MultiStream` (`RLX_ROCM_EXEC=msN`, opt-in) gave wrong results:
+  it ignored overwrites, reused slots and all but a tensor's last writer, and left
+  the shared hipBLAS handle on a stream it then destroyed. Steps are now ordered by
+  the bytes they touch. Slower than before on some graphs.
+- CUDA, ROCm: the half-precision GEMM over F16 / BF16 weights covered only the
+  first batch; with a weight per batch the others came out zero. Those go to the
+  f32 GEMM.
+- ROCm: setting an F16 / BF16 weight dropped the bits of those set before it. Where
+  hipBLAS declines that GEMM (3.1 on a Radeon 780M does) the f32 weights were used,
+  and still are; the half copy is no longer kept there.
+- ROCm: a cloned executable had no parameters, row feeds or f16-convolution
+  setting, and an empty resident cache: it computed on zeros, silently. CUDA,
+  Metal and wgpu: a clone lost a resident cache; on wgpu its row feeds too.
+- CUDA, ROCm: the static weight-pack skip marked steps by position and then
+  merged `Binary`+`Unary` pairs, which moves the steps after a pair: from the
+  second run on, the wrong steps were skipped, silently. The marks now follow.
+- CUDA, ROCm: a static weight pack could take bytes of a buffer that dies before
+  the pack is built, and the next run wrote that buffer over it. Packs now have
+  slots of their own.
+- ROCm: reading back a resident cache after `feed_kv_row` gave an empty vector,
+  so a rewind, growth, snapshot or batch continued from zeros. It reads the
+  device.
+- ROCm: dense solves and eigendecompositions crashed (SIGSEGV) where rocSOLVER
+  loads but holds no kernels for the GPU, as Ubuntu's does on gfx1103. They run
+  on the host there, with one message.
+
+- `with_param_sharing_scope` is serialized process-wide: two models compiled
+  on different threads could map each other's weights, silently.
+- The unbound-param warning reported weights a sharing scope already held as
+  "never set — they read zeros" (`param_already_set` is now consulted).
+- MLX GGUF `DequantGroupedMatMul` copied every expert bank off the device per
+  call (`to_bytes`, sized 8 bytes per element); it reads the host bytes in place.
+- wgpu grouped `GgufBF16` returned zeros; Metal grouped MXFP8 read f32 scales
+  as bytes; CoreML grouped NVFP4 / K-quant scale shapes; new GPU scheme ids were
+  missing from the dequant kernels' super-block exclusion lists.
+
+- `rlx-cpu`: the thunk-level attention fusion (`FusedAttnBlock`, which fires
+  when `batch · seq ≤ 64`) took one `has_bias` from the QKV projection for both
+  projections. A bias-free QKV feeding a biased output projection — timm EVA /
+  DINOv3 blocks (`qkv_bias=False`, `proj` biased) — silently dropped the output
+  bias, and the reverse read a bias from arena offset 0. Small inputs were
+  wrong while larger ones were right (a 29-token DINOv3 block was 6.0 off at
+  output scale 60). Mixed chains now stay unfused; regression test
+  `attn_chain_with_bias_only_on_out_projection_keeps_the_bias`.
+- `rlx-pkg`'s `remote` range reader uses reqwest over rustls with the
+  pure-Rust RustCrypto provider instead of ureq (ring: C and assembly). HTTPS
+  ranges of a Hugging Face file match `curl -r` (`tests/remote_range.rs`,
+  `--ignored`).
+
+- `rlx-pkg`'s `zstd-native` (used by rlx-bake) no longer links libzstd (C): it
+  is zstd-pure-rs, a Rust translation of libzstd, driven the way
+  `zstd::encode_all` drove libzstd, so warm/cold blobs are byte-for-byte what
+  a libzstd bake wrote (`codec_interop.rs::zstd_native_writes_libzstds_bytes`,
+  checked against libzstd itself as a test-only reference). Decoding keeps
+  its output cap, and a truncated frame is an error.
+
+- `Op::TopK` on Metal returned all-zero indices for rows longer than 1024:
+  its kernel kept the row in a fixed 1024-entry array and wrote nothing past
+  that. It is now one threadgroup per row with no length limit, and ties go to
+  the lower index as on the CPU (`tests/metal_topk_parity.rs`, which fails on
+  the old kernel at a 4096-entry row).
+- `Op::TopK` on wgpu ran one thread per row and rescanned its earlier picks
+  for every element: ~0.5 s for k = 50 over 4096 values, now 1.2 ms (one
+  workgroup per row; `tests/topk_parity.rs`, CPU-identical at 155 776-entry
+  rows, k = 1025 and 70 000 short rows).
+
+- `rlx-autodiff`: the decomposed conv weight gradient (`Conv2dBackwardWeight`,
+  `Conv3dBackwardWeight`, used by every backend that legalizes them: WebGL,
+  and others through `rewrite_for_backend`) was wrong at batch > 1. It
+  reshaped `dy` `[N, Cout, …]` straight to `[Cout, N·…]`, which is that matrix
+  only when N = 1; the batch axis now moves behind the channels first
+  (`channel_major`). Measured against rlx-cpu's native kernel at batch 2:
+  dw[0] −23.92 vs 1.16 before, equal now. The `K×1` fast path was batch-1 only
+  as well and now applies only there. (`conv3d_backward_via_decomposition`
+  used batch 1, so it never saw this.) Test: `rlx-webgl/tests/conv2d_backward.rs`.
+- `rlx-autodiff`: that decomposition built im2col one element at a time (a
+  scalar `Gather` and its index `Constant` per patch entry): EEGNet's training
+  graph legalized to 4.8 M nodes and planned on WebGL to 7,381,103 steps,
+  30 GB RSS (killed at a 107 GB footprint). It is now one gather over the
+  input plus a trailing zero (`gather_patches`, the same f32 index form; the
+  per-entry form only past 2^24 elements): 753 steps, 540 MB, and EEGNet and
+  ShallowConvNet train on WebGL2 in Chrome (ShallowConvNet 3.2× the CPU).
+  `conv2d_backward_plan_is_not_per_element` bounds the plan (the per-entry
+  form fails it at 17,700 steps).
+- `rlx-wgpu` builds for shared-memory (atomics) wasm: the WebGPU device is
+  pinned to the thread that initialised it (`device::on_gpu_thread`;
+  `wgpu_device()` is `None` elsewhere), which makes the kernel statics sound
+  there (`Kernel: Send + Sync` on that target only). A page can run rlx-cpu
+  on a rayon pool of workers and WebGPU in the same instance.
+- `rlx-runtime`: `is_available(Device::OpenGl)` in the browser makes the
+  thread's WebGL2 context instead of answering `true` for any build with the
+  backend, so a fallback chain can skip a browser without WebGL2.
+
+- rlx-mlx: a sliding-window attention on `[B, S, H, D]` inputs built its mask
+  from the head count instead of the sequence length (`len - 2` is the
+  sequence only in `[B, H, S, D]`), so it failed to lower (`[broadcast_shapes]
+  (1,1,16,16) and (1,16,288,288)`) whenever the window was shorter than the
+  sequence. The Fish/Audio8 codec's post transformer hits it past 128 frames
+  (~6 s of audio); a 261-frame round trip now matches the CPU's sample for
+  sample. `tests/basic.rs::sliding_window_attention_in_bshd_layout` fails on
+  the old code.
+
+- rlx-rocm: the mixed-precision matmul's activation cast (`cast_f32_to_half`,
+  shared with CUDA) included `cuda_fp16.h` / `cuda_bf16.h`, which hipRTC does
+  not have, so any graph with bf16 or f16 weights panicked on ROCm at its first
+  such matmul (`hipRTC compile failed for cast_f32_to_half`). Under HIP it now
+  includes `hip/hip_fp16.h` and rounds f32 to bf16 itself (nearest even, NaN
+  kept quiet); CUDA is unchanged. Found on gfx1103 running Audio8-TTS
+  (rlx-models `rlx-fish`), which then matched its reference.
+
+- `Graph::interpolate1d(.., InterpMode::Nearest)` is now a gather along the
+  last axis. It used to be a matmul with a one-hot [L_in, L_out] constant,
+  which is quadratic in length. For U-Sleep's 61440-sample input, the top
+  decoder level's constant was 30720 × 61440 floats (7.03 GiB), so wgpu
+  panicked past its 4 GiB buffer cap after 40 s and 18 GB. In the browser the
+  embed never finished. That model now embeds in 0.2 s and 50 MB. The values
+  are the matmul's, except that a gather copies -0, ±inf and NaN as they are
+  (the one-hot product made NaN of a neighbouring inf, 0·inf), which is what
+  torch's nearest does. Linear mode keeps the matrix. Pinned by
+  `cpu_exg_kernels.rs` (bits on a rank-3 input with -0/inf/NaN; the
+  constants are O(L) at 30720 → 61440) and by `gpu_exg_parity.rs`
+  (`interpolate1d_nearest`, exact against the CPU). Both CPU tests fail with
+  the old lowering. exg's U-Sleep and U-Time torch-parity numbers are
+  identical under both lowerings.
+- `rlx_libm::reference::*` now honours `platform::use_linux_reference()`.
+  Before, on Apple targets with the `libm` feature it chose Apple's libm at
+  compile time, so the runtime switch never reached it. A browser/native
+  comparison showed the cost: exgb's native `portable` build on macOS computed
+  Apple's `logf` on 55 of 12288 probe inputs, against the browser's glibc
+  values. The Apple arms (`apple_or!`, `erfc`, `cexp`, `csqrt`) now take the
+  system libm only while `apple_reference()` holds; `sincos` and
+  `sincosf_merged` only while `macos_reference()` holds. Pinned by
+  `tests/linux_reference_switch.rs`, which fails with the switch ignored.
+- `flt32.rs`: `zeroinfnan` and `powf`'s special-case tests double `u32` bit
+  patterns as glibc does, relying on wrapping. Debug builds panicked on every
+  negative input. They now use `wrapping_mul`, which computes what release
+  builds already did. The same pattern in `dbl64.rs` (line 256) still panics
+  in debug builds.
+- `rlx-onnx-import` now decodes BFLOAT16 initializers. The vendored schema has
+  no BFLOAT16 variant, so `data_type` read as `UNDEFINED`, the
+  `FLOAT | UNDEFINED` arm in `tensor_to_f32` matched first, and the BF16 arm
+  below it never ran — every BF16 weight failed the import. The arm now runs
+  first on the raw ONNX number. Pinned by
+  `bfloat16_initializer_survives_parse_and_decodes`.
 
 - Workspace manifests: `rlx-mlx-io` and `rlx-pkg` were asked for with
   `default-features = false` (the backends' "dequant kernels only", rlx-runtime's
@@ -1886,7 +1719,200 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   error. It is now looked up by schedule index
   (`coop_f16_vk_wide_after_host_step`).
 
+### Security
+
+- `rlx-onnx-proto` / `rlx-onnx-import`: `protobuf` 1.7.5 → 3.7.2, fixing
+  CVE-2019-15544 (GHSA-mh6h-f25p-98f8, uncontrolled memory consumption) and
+  CVE-2025-53605 (GHSA-2gh3-rmm4-6rq5, crash from uncontrolled recursion);
+  both are reachable by parsing an untrusted `.onnx` file. `src/onnx.rs` is
+  regenerated from `onnx.proto`, recovered from the 1.x bindings' embedded
+  descriptor, so the schema is unchanged; `regen/` reproduces it byte-for-byte
+  with the pure-Rust parser (no `protoc`). The 3.x API replaces `get_*`
+  getters with public fields and plain getters (`ModelProto::ir_version()`),
+  and nested types move into modules (`tensor_proto::DataType`).
+  `prepare_onnx_file` output is identical before and after on 17 real models,
+  external-data ones included.
+
 ### Performance
+
+- **`rlx-mlx` `release-host-params`: −1.0 GB steady-state footprint per 1 GiB
+  of f32 weights** (2142 → 1117 MB for a 1 GiB `[8192, 32768]` MatMul weight
+  on an M4, with `rlx_runtime::LargeUnmapAlloc` so freed blocks leave the
+  process; plain macOS malloc keeps them). Load-time peak is unchanged.
+
+- **`rlx-text` tail-seeded streaming detokenizer** (`DetokenizerState` vs
+  full-prefix `incremental_emit`, AMD Ryzen AI MAX+ 395 CPU, `--release`, 1+3
+  warm floor, 100% character-for-character delta parity): first-delta latency
+  drops from `0.330 ms` → `0.003 ms` (`115.2×`) at 2K tokens up to
+  `24.346 ms` → `0.003 ms` (`7,853.5×`) at 131K tokens; 128-token stream
+  drops from `21.871 ms` → `0.396 ms` (`55.3×`) at 2K up to
+  `1,782.897 ms` → `0.389 ms` (`4,582.7×`) at 131K.
+- **`rlx-text` parallel long-prompt tokenization** (`encode_raw_parallel` /
+  `TokenizerHandle::encode` vs `encode_serial`, AMD Ryzen AI MAX+ 395 CPU,
+  `--release`, 1+3 warm floor, 100% bit-exact token IDs): splits prompts
+  `>= 6,000` chars at safe structural boundaries (`\n\n`, `\n`, whitespace)
+  with Rayon; `8.653 ms` → `1.959 ms` (`4.42×`) at 8K tokens,
+  `38.989 ms` → `4.250 ms` (`9.17×`) at 32K tokens, and
+  `154.637 ms` → `14.873 ms` (`10.40×`) at 131K tokens.
+- **MLX keeps F16 / BF16 matmul weights at half width.** The f32 execution
+  rewrite (`prepare_f32_exec_graph`) widened every half param for MLX, though
+  MLX's matmul promotes a half weight against f32 activations itself (same
+  products). MLX now uses
+  `prepare_f32_exec_graph_keeping_half_matmul_weights_mlx`: a param read only
+  as the weight of a `MatMul` or a `FusedMatMulBiasAct` stays half (that
+  op's bias, and a weight with any other reader, still promote). In Cohere
+  Transcribe 2's encoder (`rlx-models` `rlx-cohere-asr`) all 298 weights
+  stay BF16, tokens identical. The resident arrays halve; the peak footprint
+  of a run barely moves (11.5 → 11.3 GB there), because MLX allocates the
+  promoted f32 copies while it runs.
+- **HNSW (`rlx-runtime::hnsw`) search and build, Apple M4 Pro, 64-dim Gaussian
+  mixture (1024 overlapping centres), 1000 queries, k = 10.** Same recall at each
+  `ef`; queries 4.9–6.6× faster, inserts 4.4–5.5× faster:
+
+  | n, metric | build (insert) | `Hnsw::build` | ef=16 QPS | ef=64 QPS |
+  |---|---|---|---|---|
+  | 20k, dot | 12.3 s → 2.8 s | 0.62 s | 18.8k → 102k | 4.7k → 31k |
+  | 20k, L2 | 10.5 s → 2.5 s | 0.68 s | 18.5k → 107k | 5.1k → 29k |
+  | 100k, L2 | 71.8 s → 13.0 s | — | 14.7k → 73k | 4.3k → 27k |
+
+  Old and new run back to back under the same background load (load average
+  30–40 on 14 cores, so absolute times are pessimistic; 1000 held-out
+  queries; recall@10 / single-thread QPS at `ef = 64`):
+
+  | data | old HNSW | insert | `Hnsw::build` |
+  |---|---|---|---|
+  | 100k × 64 mixture, L2 | 108.8 s; 0.987 @ 3.1k | 23.6 s; 0.987 @ 17.5k | 5.5 s; 0.991 @ 24.4k |
+  | 61.6k × 32 embeddings, dot | 19.8 s; 0.993 @ 6.7k | 7.2 s; 0.993 @ 27.9k | 2.8 s; 0.999 @ 73.9k |
+  | same, cosine | 25.9 s; 0.991 @ 14.3k | 4.9 s; 0.993 @ 42.5k | 1.7 s; 0.998 @ 68.4k |
+  | MNIST 60k × 784, L2 | 307 s; 0.998 @ 1.5k | 37.3 s; 0.998 @ 4.4k | 12.1 s; 0.999 @ 5.0k |
+
+  At `ef = 16` the bulk build's recall on the embeddings is 0.988 (dot) and
+  0.991 (cosine), against 0.903 / 0.959 for the old index. Reproduce with
+  `cargo run --release -p rlx-runtime --example hnsw_bench -- 100000 64 l2 1`
+  (or `-- 60000 784 l2 1 mnist.fvecs`).
+
+- **CUDA (`rlx-cuda`): hoist GGUF weights above the 16 GiB 32-bit element index
+  reach.** `gguf_weight_params`, `place_gguf_params_high`, and `u32_reach_ok`
+  pack eligible `>= 64 MiB` GGUF params above the activation arena and enforce
+  the 32-bit element ceiling on all remaining slots, fitting `18.645 GiB` arenas
+  (e.g. Qwen4-35B-A3B `UD-IQ4_XS` with 20 GiB weights + KV) on 24 GiB GPUs.
+
+- **ROCm: zero-spawn `gcnArchName` detection, `hipMemset` buffer zeroing, and
+  schedule `.hsaco` / rocBLAS pre-warming (`rlx-rocm`).**
+  `HipRuntime::device_gcn_arch_name` resolves `gcnArchName` via
+  `hipGetDevicePropertiesR0600` (falling back to `rocm_agent_enumerator` /
+  `rocminfo` only when unavailable), `HipBuffer::alloc_zeros` uses `hipMemset`
+  via `HipRuntime::memset_zero` instead of allocating a host zero vector and
+  copying H2D, and `RocmExecutable::compile_with_rng` pre-warms scheduled
+  `.hsaco` modules and once-per-context `hipblasSgemm` state before the first
+  forward (`RLX_ROCM_DISABLE_PREWARM=1` disables pre-warming).
+
+- Vulkan: a reduction over a long range with few outputs runs one workgroup
+  per output (`reduce_tree.comp`) instead of one thread: `[66848, 16]`
+  summed over axis 0, 18.7 → 0.68 ms (now the input upload); test
+  `long_reduce_parity` on every GPU backend. Softmax over long rows likewise
+  (`softmax_tree.comp`): `[16, 65536]` 31.8 → 1.6 ms, `[64, 8192]` 5.1 → 0.48 ms.
+  Plain last-axis LayerNorm / RmsNorm with rows of 128+ take the fused
+  residual norm's workgroup-per-row kernel (no residual): one 4096-wide row
+  2.46 → 0.046 ms, `[64, 4096]` 3.81 → 0.34 ms. CumSum / CumProd / CumMax
+  over rows of 512+ likewise (`cumscan_row.comp`): one 80 000-wide row
+  11.2 → 1.5 ms, `[16, 16384]` 3.1 → 0.76 ms.
+- Vulkan: softmax cross-entropy (soft targets and integer labels) and its
+  backward over rows of 512+ run a workgroup per row (`sce_row.comp`,
+  `sce_backward_row.comp`): `[64, 32000]` 13.7 → 1.3 ms forward, 20.7 →
+  1.5 ms backward.
+- Vulkan: LayerNorm backward w.r.t. the input over rows of 128+ likewise
+  (`layer_norm_backward_input_row.comp`): one 4096-wide row 2.97 → 0.062 ms,
+  `[2048, 768]` 8.9 → 2.8 ms.
+- Vulkan, CUDA: cumsum backward (a suffix sum) over rows of 512+ runs the
+  row scan from the end (`cumscan_row`'s `reverse`): one 80 000-wide row
+  13.5 → 1.7 ms on Vulkan, 3.0 → 1.05 ms on CUDA.
+- Vulkan: GroupNorm backward w.r.t. the input runs a workgroup per
+  (batch, group) (`group_norm_backward_input_row.comp`), one invocation having
+  walked the whole group four times: `[8, 256, 64, 64]` / 32 groups 49.9 →
+  22.5 ms, level with CUDA (both now the copies).
+- CUDA: `Op::WelchPeaks` runs a block per row (`welch_peaks_row`): the PSD
+  in shared memory, each peak a block-wide argmax. One thread per row, its
+  PSD in local memory, took 10.4 ms for 64 rows of 1022-point spectra × 8
+  segments; now 0.46 ms, the same peaks.
+- CUDA, wgpu: `Op::Sample` runs a block per row (`sample_row`). The thread-per-row
+  kernel rescanned the row once per kept token: top-k 50 over a 152k
+  vocabulary 201 → 2.3 ms, top-p 0.9 (thousands kept) minutes → 3.7 ms. The
+  kept set comes from a binary search over the probability bits, ties by
+  index as before; same tokens as the old kernel (test `gpu_sample_row`;
+  `RLX_CUDA_SAMPLE_SERIAL=1` / `RLX_WGPU_SAMPLE_SERIAL=1` run the old one).
+  wgpu: top-k 50 over 152k, 302 → 3.2 ms.
+- CUDA (and the ROCm source it shares): the same row-parallel scan,
+  `cumscan_row` in `cum_scan.cu`, in double as `cumsum` was: one 80 000-wide
+  row 8.6 → 1.05 ms, `[16, 16384]` 2.56 → 0.48 ms.
+- `rlx-bispectrum`: SO3's second spherical-harmonic stage is one Transpose
+  and a batched product against pre-transposed matrices (was a Transpose on
+  either side): 11 kernels on CUDA and Vulkan.
+
+- `rlx-cpu` (x86 AVX2, wasm/riscv mirror, scalar): `exp` returns exactly 0
+  below its −87.3 clamp instead of ≈1.2e-38. Softmax over masked scores used to
+  normalize that into subnormal probabilities, and P·V on subnormals runs in
+  x86 microcode. The attention ops of a 64-row bucket with 48 masked keys:
+  25 ms → under 1.3 ms in total. A 16-token DeBERTa-v2 forward on x86:
+  20.9 → 8.9 ms (31M), 59.8 → 18.3 ms (61M). Results move by ≤ 1.2e-38
+  absolute; NEON unchanged (Apple / Neoverse cores take subnormals at full
+  speed). Test `masked_softmax_rows_have_no_subnormals`.
+- `rlx-cuda`: the Tensor-Core attention kernels are rewritten in the
+  FlashAttention-2 layout: `mma.sync` (m16n8k16 as two m16n8k8, so the
+  portable sm_75 target still builds), with scores, the output accumulator
+  and the row max / sum in registers instead of shared memory, and P reused
+  as the P·V operand without a round trip. They take every mask kind the
+  scalar kernel does (binary key mask, sliding window, additive bias), where
+  they took only none or causal, and skip key tiles a causal or sliding
+  window hides from the whole block (about 2× on causal prefill). New split
+  variants (`attention_mma_precise`, `_d128`; `RLX_CUDA_ATTENTION=precise`)
+  carry each operand as f16 hi + f16 lo (`lo = (x − hi)·2¹¹`) and form
+  `hi·hi + (hi·lo + lo·hi)/2¹¹`, which keeps the f32 scalar kernel's
+  accuracy (synthetic: ≤ 1.1e-5 vs a host f64 reference, the scalar kernel
+  ≤ 7.6e-6; f16 operands ≤ 9.2e-4). `auto` now runs prefill of ≥ 32 queries
+  that it used to send to the f32 scalar kernel on the split kernel instead
+  (unless a tuned dispatch entry pins scalar / row). Above
+  `batch·heads·queries` = 12288 it keeps the f16 kernel, as before. Causal
+  attention at 8 heads × 2048 tokens: f32 scalar 7.2 ms, split 0.80 ms, f16
+  0.32 ms at head_dim 64; 10.7 / 1.92 / 1.24 ms at 128. A DeBERTa-v2 layer
+  with a `[1, 6, 2048, 2048]` bias: 6.2 ms → 1.0 ms. Tests
+  `attention_wmma_masks` (every mask kind at head dims 40 / 64 / 80 / 128,
+  plus 80 queries over 300 keys for the position offset and the tile skips;
+  each kernel against a host f64 reference).
+- ROCm: a half-precision GEMM type that hipBLAS refuses is asked for once, when a
+  weight is set, not at every matmul, and the half copy (2 B a value) is not made. Radeon 780M, 24 f16 matmuls: 0.96 → 0.90 ms (8×256), 5.13 → 5.05 ms
+  (64×1024).
+- Metal, Inkling-2-Mini `UD-Q4_K_M` (16.6 GB, 128-expert MoE) decode:
+  ~3 s → 0.11 s per token on an M-series Mac — weights shared by the prefill
+  and decode executables (footprint 45 → 26 GB, second executable built in
+  2.5 s instead of 60 s), routed MoE GEMVs (no command-buffer flush per expert
+  matmul; zero per decode step), fused NVFP4 GEMV (1.19 → 0.76 s/token alone).
+- MLX GGUF expert matmuls on the same model's first 6 layers: 2.35 s → 0.24 s
+  per token.
+
+- `TopK` on CUDA / ROCm (shared `topk.cu`) and Vulkan: one 256-thread block /
+  workgroup per row, `k` passes of a block-wide argmax in (value desc, index
+  asc) order — the Metal and wgpu kernels' layout. The CUDA/HIP kernel ran one
+  thread per row and re-read every previous pick for each element; Vulkan
+  one invocation per row. 10 rows × 1.2 M scores, k = 10: CUDA 4.45 s → 19.5 ms,
+  Vulkan (NVIDIA) 1.59 s → 23 ms. Vulkan dispatches rows in 2-D, so more than
+  65535 rows work. `rlx-runtime/tests/topk_order_parity.rs` adds long rows
+  (5003, 300 001), few rows and 70 000 rows.
+
+- `rlx-wgpu`: attention over many query rows runs a tiled kernel
+  (`attention_tiled.wgsl`): a 64-thread workgroup takes 64 rows of one
+  (batch, head), stages each K / V tile in workgroup memory once for all of
+  them, and keeps `q` and the output in registers of exactly `head_dim`
+  (constant-bounded `vec4` arrays; built per head width 16–128). The per-row
+  kernel it replaces kept them in 512-wide private arrays that spilled, and
+  read every key from device memory per thread. M4 Pro, 6 heads × 64: 3680 ×
+  3685 went from 125 to 13 ms of GPU time, 3680 × 58885 from 2.06 to 0.51 s;
+  a 20-frame 720p Depth Pro 2 video from 211 to 70 s. The q·k dot product
+  accumulates in the CPU's order, so it stays as close to the CPU as before
+  (≤ 3.2e-6 relative over 13 mask / GQA / soft-cap / tail cases,
+  `tests/attention_tiled_parity.rs`), and closer at long key lengths (its
+  softmax rescales per tile, not per key). Used from 32 query rows per head;
+  `RLX_WGPU_ATTENTION_UNTILED=1` restores the per-row kernels.
 
 - CPU attention over long sequences (score matrix past `RLX_SDPA_BLOCK_MIN`,
   4M) runs row-blocked: one task per (batch, head, ~1M-score block of query

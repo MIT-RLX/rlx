@@ -1,5 +1,5 @@
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """pyrlx vs PyTorch vs JAX — same workloads, every backend each
 framework can reach on this machine.

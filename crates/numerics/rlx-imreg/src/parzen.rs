@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `dipy.align.parzenhist` (dense, unmasked, 3-D): the cubic-spline Parzen joint histogram,
@@ -154,17 +154,21 @@ impl Parzen {
             total_sum = rayon::join(
                 || w.iter().flat_map(|t| t.2).fold(total_sum, |a, v| a + v),
                 || {
-                    joint.par_chunks_mut(nb).zip(smarginal.par_iter_mut()).enumerate().for_each(|(r, (row, sm))| {
-                        let mut count = 0usize;
-                        for v in (0..rows.len()).filter(|&v| rows[v] as usize == r) {
-                            let (_, c, vals) = &w[v];
-                            for (off, val) in vals.iter().enumerate() {
-                                row[c + off - 2] += val;
+                    joint
+                        .par_chunks_mut(nb)
+                        .zip(smarginal.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(r, (row, sm))| {
+                            let mut count = 0usize;
+                            for v in (0..rows.len()).filter(|&v| rows[v] as usize == r) {
+                                let (_, c, vals) = &w[v];
+                                for (off, val) in vals.iter().enumerate() {
+                                    row[c + off - 2] += val;
+                                }
+                                count += 1;
                             }
-                            count += 1;
-                        }
-                        *sm += count as f64;
-                    })
+                            *sm += count as f64;
+                        })
                 },
             )
             .0;
@@ -220,7 +224,11 @@ impl Parzen {
         // dipy stops re-evaluating a Jacobian once it reports itself constant (translation,
         // at the first voxel); whether it does depends on the transform alone
         let mut jac0 = [0.0f64; 3 * MAX_PARAMS];
-        let constant = transform.jacobian_at(&angles, apply_affine(grid2world, 0.0, 0.0, 0.0, 1.0), &mut jac0[..3 * n]);
+        let constant = transform.jacobian_at(
+            &angles,
+            apply_affine(grid2world, 0.0, 0.0, 0.0, 1.0),
+            &mut jac0[..3 * n],
+        );
         let mut start = 0;
         while start < total {
             let end = (start + BLOCK).min(total);
@@ -238,7 +246,11 @@ impl Parzen {
                     let jac: &[f64] = if constant {
                         &jac0[..3 * n]
                     } else {
-                        let (k, i, j) = (idx / (shape[1] * shape[2]), (idx / shape[2]) % shape[1], idx % shape[2]);
+                        let (k, i, j) = (
+                            idx / (shape[1] * shape[2]),
+                            (idx / shape[2]) % shape[1],
+                            idx % shape[2],
+                        );
                         let x = apply_affine(grid2world, k as f64, i as f64, j as f64, 1.0);
                         transform.jacobian_at(&angles, x, &mut jl[..3 * n]);
                         &jl[..3 * n]
@@ -260,17 +272,20 @@ impl Parzen {
             // each histogram row's chains run on their own thread, over that row's voxels in
             // voxel order (parameters innermost, as in dipy's loop)
             let rows: Vec<u8> = w.par_iter().map(|t| t.0 as u8).collect();
-            self.joint_grad.par_chunks_mut(nb * n).enumerate().for_each(|(r, row)| {
-                for v in (0..rows.len()).filter(|&v| rows[v] as usize == r) {
-                    let (_, c, vals, prod) = &w[v];
-                    for (off, val) in vals.iter().enumerate() {
-                        let base = (c + off - 2) * n;
-                        for (a, p) in row[base..base + n].iter_mut().zip(&prod[..n]) {
-                            *a = (-val).fmadd(*p, *a);
+            self.joint_grad
+                .par_chunks_mut(nb * n)
+                .enumerate()
+                .for_each(|(r, row)| {
+                    for v in (0..rows.len()).filter(|&v| rows[v] as usize == r) {
+                        let (_, c, vals, prod) = &w[v];
+                        for (off, val) in vals.iter().enumerate() {
+                            let base = (c + off - 2) * n;
+                            for (a, p) in row[base..base + n].iter_mut().zip(&prod[..n]) {
+                                *a = (-val).fmadd(*p, *a);
+                            }
                         }
                     }
-                }
-            });
+                });
             start = end;
         }
         let norm = total as f64 * self.mdelta;

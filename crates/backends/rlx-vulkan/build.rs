@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Compile the GLSL compute shaders under `shaders/*.comp` to SPIR-V at
 //! build time using `naga` (pure Rust). The resulting `.spv` blobs are

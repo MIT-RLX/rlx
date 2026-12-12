@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! SciPy's L-BFGS-B — `scipy.optimize.minimize(method="L-BFGS-B")` as SciPy 1.15+ runs it:
@@ -62,7 +62,11 @@ impl std::ops::DerefMut for Buf {
 /// [`rlx_libm::platform::apple_reference`], as the BLAS calls are).
 #[inline]
 fn fma(a: f64, b: f64, c: f64) -> f64 {
-    if rlx_libm::platform::apple_reference() { a.mul_add(b, c) } else { a * b + c }
+    if rlx_libm::platform::apple_reference() {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

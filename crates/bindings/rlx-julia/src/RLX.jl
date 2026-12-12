@@ -1,5 +1,5 @@
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Not precompiled: `librlx` below is read from `RLX_CAPI_LIB` when the module

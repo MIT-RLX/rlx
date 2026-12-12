@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A float literal next to an f16 / bf16 tensor, as next to an f64 one, is a
 //! value of the tensor's type (the backend widens halves, so the f32

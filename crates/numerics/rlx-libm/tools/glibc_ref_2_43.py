@@ -1,5 +1,5 @@
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Reference for tests/vectors/glibc_{x86_64,aarch64}_2_43.txt: glibc 2.43's libm (Ubuntu 26.04's

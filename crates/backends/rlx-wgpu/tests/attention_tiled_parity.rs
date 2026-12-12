@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `attention_tiled` (many query rows: 64 per workgroup, K/V tiles in
 //! workgroup memory) — wgpu vs CPU over every case the kernel claims: all

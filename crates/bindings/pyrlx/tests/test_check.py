@@ -1,5 +1,5 @@
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """basic tests for pyrlx — mirror rlx-runtime's end_to_end_session test
 and exercise the same flow on every backend present in this build.

@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Persistent-kernel prototype: does one long-running cooperative kernel that
 //! walks a list of ops beat per-op launches and CUDA-graph replay on a

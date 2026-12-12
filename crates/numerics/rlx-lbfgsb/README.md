@@ -38,3 +38,6 @@ carries `x`, `fun`, `jac`, `nit`, `nfev`, `status` (`warnflag`) and `message`.
 wheel's results) each compare 300 generated problems (`tests/vectors/`) (bounded and unbounded, converged and
 stopped by `maxiter`, three `maxcor`s) with SciPy's output: `x`, `fun`, `nit`, `nfev` and
 `status` all identical. The fixture comes from `parity/models/scipy/lbfgsb_fixture.py` in exg.
+## License
+
+MIT OR Apache-2.0.

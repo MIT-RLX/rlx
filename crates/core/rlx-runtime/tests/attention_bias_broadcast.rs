@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Attention with a `MaskKind::Bias` mask that broadcasts over heads or batch
@@ -79,7 +79,11 @@ fn widen(bias: &[f32], dims: &[usize]) -> Vec<f32> {
 fn broadcast_bias_matches_the_materialized_bias() {
     let n = B * S * H * D;
     let x: Vec<Vec<f32>> = (0..3)
-        .map(|t| (0..n).map(|i| ((i * (t + 3)) as f32 * 0.13).sin()).collect())
+        .map(|t| {
+            (0..n)
+                .map(|i| ((i * (t + 3)) as f32 * 0.13).sin())
+                .collect()
+        })
         .collect();
     let dy: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07).cos()).collect();
     for dims in [
@@ -102,13 +106,15 @@ fn broadcast_bias_matches_the_materialized_bias() {
             .collect();
         let full = widen(&bias, &dims);
         let feeds = |b: &[f32]| -> Vec<Vec<f32>> {
-            Session::new(Device::Cpu).compile(graph(&[B, H, S, S])).run(&[
-                ("q", &x[0]),
-                ("k", &x[1]),
-                ("v", &x[2]),
-                ("bias", b),
-                ("d_output", &dy),
-            ])
+            Session::new(Device::Cpu)
+                .compile(graph(&[B, H, S, S]))
+                .run(&[
+                    ("q", &x[0]),
+                    ("k", &x[1]),
+                    ("v", &x[2]),
+                    ("bias", b),
+                    ("d_output", &dy),
+                ])
         };
         let want = feeds(&full);
         for dev in devices() {

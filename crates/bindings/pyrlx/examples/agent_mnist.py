@@ -1,5 +1,5 @@
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """MNIST with the agent optimizer: an MLP trained by ``pyrlx.Trainer``, its
 optimizer rewritten by a coding agent while it trains.

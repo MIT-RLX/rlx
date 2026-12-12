@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Regression test: `Op::GroupedMatMul` must reject an expert bank that is not
 //! in `[E, K, N]` order instead of quietly computing on it.

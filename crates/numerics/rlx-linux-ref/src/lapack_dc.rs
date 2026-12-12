@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The divide-and-conquer half of `DLALSD` (reference LAPACK 3.12, as OpenBLAS
@@ -1020,7 +1020,12 @@ fn dlasd7(
             if z[j - 1].abs() <= tol {
                 k2 -= 1;
                 idxp[k2 - 1] = j;
-            } else if if crate::v34() { d[j - 1] - d[jprev - 1] } else { (d[j - 1] - d[jprev - 1]).abs() } <= tol {
+            } else if if crate::v34() {
+                d[j - 1] - d[jprev - 1]
+            } else {
+                (d[j - 1] - d[jprev - 1]).abs()
+            } <= tol
+            {
                 let s0 = z[jprev - 1];
                 let c0 = z[j - 1];
                 let tau = dlapy2(c0, s0);

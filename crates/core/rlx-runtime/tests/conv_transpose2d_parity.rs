@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `Op::ConvTranspose2d` cross-backend parity. The CPU kernel matches the
 //! reference OCR (ocrs/rten) detection U-Net, so it is the reference here; every

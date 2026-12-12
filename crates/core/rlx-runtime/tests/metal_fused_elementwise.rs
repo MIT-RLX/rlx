@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Pure elementwise programs run as one generated Metal kernel per region
 //! (`rlx_metal::fused_ew`): against the CPU, on new data, with fan-out inside

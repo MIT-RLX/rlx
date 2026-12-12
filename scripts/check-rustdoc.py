@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Build each crate's rustdoc the way docs.rs will, and fail on any warning.

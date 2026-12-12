@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Hot-on-GPU / cold-on-CPU MoE split, CUDA vs CPU. The CPU backend computes the
 //! full grouped matmul (lossless ground truth); CUDA runs the split with a partial

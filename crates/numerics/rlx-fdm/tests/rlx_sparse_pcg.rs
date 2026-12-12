@@ -1,6 +1,6 @@
 #![cfg(feature = "rlx-sparse")]
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use rlx_fdm::{EquilibriumModel, FdmCsr, Network, Structure, pattern_fast, register_rlx_sparse};

@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 [
     EnvVarEntry {
@@ -3140,6 +3140,15 @@
         layer: EnvLayer::Backend("mlx"),
     },
     EnvVarEntry {
+        name: "RLX_MLX_CACHE_LOCK_FD",
+        group: "mlx",
+        summary: "Open the cross-process MLX lock file once and reuse its fd (only flock/unlock per acquisition)",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("mlx"),
+    },
+    EnvVarEntry {
         name: "RLX_MLX_GDN_UNROLL",
         group: "mlx",
         summary: "Lower per-head GatedDeltaNet as the unrolled per-step graph instead of fast::gated_delta_update",
@@ -3215,6 +3224,15 @@
         name: "RLX_MLX_NO_CCACHE",
         group: "mlx",
         summary: "Build MLX without a compiler cache (same as RLX_MLX_CCACHE=off)",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("mlx"),
+    },
+    EnvVarEntry {
+        name: "RLX_MLX_NO_PROCESS_LOCK",
+        group: "mlx",
+        summary: "Skip the cross-process MLX flock (in-process mutex kept); safe when one process uses MLX",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
         aliases: &[],

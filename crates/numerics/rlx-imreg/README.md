@@ -61,3 +61,6 @@ registration differently.
 against vectors from dipy 1.12.1 / SciPy 1.18.1 generated on each platform
 (`tools/gen_vectors.py`; the Linux set on msi) — the same nine cases, in
 `tests/common/cases.rs`.
+## License
+
+MIT OR Apache-2.0.

@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Serialize access to the MLX C++ runtime.
@@ -112,23 +112,17 @@ static CACHED_LOCK_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 static CACHE_LOCK_FD: OnceLock<bool> = OnceLock::new();
 static NO_PROCESS_LOCK: OnceLock<bool> = OnceLock::new();
 
-/// Opt-in (`RLX_MLX_NO_PROCESS_LOCK` set and not `"0"`): skip the cross-process
+/// Opt-in (`RLX_MLX_NO_PROCESS_LOCK` truthy): skip the cross-process
 /// `flock` completely (keeping the in-process `MLX_RUNTIME_LOCK` mutex). Safe
 /// when only one process uses MLX on this machine; eliminates all lock syscalls.
 fn no_process_lock() -> bool {
-    *NO_PROCESS_LOCK.get_or_init(|| match std::env::var("RLX_MLX_NO_PROCESS_LOCK") {
-        Ok(v) => !v.is_empty() && v != "0",
-        Err(_) => false,
-    })
+    *NO_PROCESS_LOCK.get_or_init(|| rlx_ir::env::flag("RLX_MLX_NO_PROCESS_LOCK"))
 }
 
-/// Opt-in (`RLX_MLX_CACHE_LOCK_FD` set and not `"0"`): reuse one lock fd
+/// Opt-in (`RLX_MLX_CACHE_LOCK_FD` truthy): reuse one lock fd
 /// for the process lifetime instead of open/flock/close per acquisition.
 fn cache_lock_fd() -> bool {
-    *CACHE_LOCK_FD.get_or_init(|| match std::env::var("RLX_MLX_CACHE_LOCK_FD") {
-        Ok(v) => !v.is_empty() && v != "0",
-        Err(_) => false,
-    })
+    *CACHE_LOCK_FD.get_or_init(|| rlx_ir::env::flag("RLX_MLX_CACHE_LOCK_FD"))
 }
 
 #[cfg(unix)]
@@ -168,10 +162,18 @@ impl ProcessLock {
                 if guard.is_none() {
                     // No truncate: other processes may hold the flock via
                     // their own fds; we only need one stable fd to flock.
-                    match std::fs::OpenOptions::new().read(true).write(true).create(true).open(&path) {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&path)
+                    {
                         Ok(f) => *guard = Some(f),
                         Err(e) => {
-                            eprintln!("rlx-mlx: warning: could not open process lock {path:?}: {e}");
+                            eprintln!(
+                                "rlx-mlx: warning: could not open process lock {path:?}: {e}"
+                            );
                             return None;
                         }
                     }

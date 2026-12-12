@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `vmap_params` stacks independent models into one graph: member `i` of
@@ -138,7 +138,11 @@ fn member(m: usize) -> Vec<(&'static str, Vec<f32>)> {
         if *n == "bias" {
             // Mask the last key of batch row 1, differently per member.
             for (j, b) in x.iter_mut().enumerate() {
-                *b = if j >= S * S && j % S == (m % S) { -1e4 } else { 0.0 };
+                *b = if j >= S * S && j % S == (m % S) {
+                    -1e4
+                } else {
+                    0.0
+                };
             }
         }
         v.push((*n, x));
@@ -196,7 +200,10 @@ fn stacked_members_match_separate_forward_passes() {
 
 #[test]
 fn stacked_gradients_are_each_members_own() {
-    let wrt: Vec<Wrt> = PARAMS.iter().map(|(n, _)| Wrt::Leaf(n.to_string())).collect();
+    let wrt: Vec<Wrt> = PARAMS
+        .iter()
+        .map(|(n, _)| Wrt::Leaf(n.to_string()))
+        .collect();
     let opts = GradWithLossOptions::STRICT.with_aux(false);
     let members: Vec<_> = (0..MEMBERS).map(member).collect();
     let batched = run(

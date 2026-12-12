@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Native + FlashKDA-chunk Op::GatedDeltaNet(pc) on the selected device: a
 // correctness check vs a Rust reference, and a scaling profile. Toggle the chunk

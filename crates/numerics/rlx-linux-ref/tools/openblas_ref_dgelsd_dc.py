@@ -1,5 +1,5 @@
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Reference for tests/fixtures/openblas_haswell_dgelsd_dc.txt (DLALSD divide and conquer, min(m,n) in 26..32): run on the Linux reference

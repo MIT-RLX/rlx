@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Lowering coverage for the Microsoft contrib fused ops emitted by the
 //! transformers.js / ONNX Runtime LM exporters (ChatterBox's `language_model`,

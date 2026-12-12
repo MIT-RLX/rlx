@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Compile the OpenCL-C compute kernels under `kernels/*.cl` to (Kernel-flavor)
 //! SPIR-V for the Level Zero module loader, and embed the resulting `.spv`

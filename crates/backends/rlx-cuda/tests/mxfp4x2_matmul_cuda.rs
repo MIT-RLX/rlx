@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `Op::DequantMatMul { scheme: MxFp4x2Block }` on CUDA vs a CPU reference.
 //! Decode the packed two-level residual E2M1 weight into f32 [n,k] scratch

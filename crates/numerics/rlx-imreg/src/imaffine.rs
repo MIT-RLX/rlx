@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `dipy.align.imaffine` / `dipy.align._public.affine_registration`: centre-of-mass
@@ -139,7 +139,9 @@ pub fn dot_mv(a: &Affine, v: [f64; 4]) -> [f64; 4] {
     if !crate::fused() {
         let a: [f64; 16] = std::array::from_fn(|k| a[k / 4][k % 4]);
         let mut y = [0.0f64; 4];
-        assert!(rlx_cpu::numpy_openblas::dgemv(101, 111, 4, 4, &a, 4, &v, 1, &mut y, 1));
+        assert!(rlx_cpu::numpy_openblas::dgemv(
+            101, 111, 4, 4, &a, 4, &v, 1, &mut y, 1
+        ));
         return y;
     }
     std::array::from_fn(|i| {

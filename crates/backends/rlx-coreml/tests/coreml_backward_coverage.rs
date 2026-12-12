@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Coverage audit: gradient of each major forward op runs on the CoreML (ANE)
 // backend and matches the CPU oracle. For each op we build `loss = sum(op(...))`,

@@ -370,4 +370,4 @@ f32/f16, AMX-vs-MPS) and `crates/core/rlx-runtime/examples/synth_prefill_bench.r
 
 ## License
 
-MIT OR Apache-2.0 — © 2026 Eugene Hauptmann, Nataliya Kosmyna.
+MIT OR Apache-2.0 — © 2026 The RLX Contributors.

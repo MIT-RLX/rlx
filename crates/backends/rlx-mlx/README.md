@@ -5,18 +5,19 @@ eager + lazy + compiled execution.
 
 ## Modes
 
-- **Lazy** *(default)* — build the entire MLX graph in `run()`, then
+- **Lazy** — build the entire MLX graph in `run()`, then
   call `mlx::core::eval` once on all outputs. Lets MLX's optimizer
   schedule the whole DAG, equivalent in spirit to the `mps_graph`
   path in rlx-metal.
 - **Eager** — eval after every op. Slower; useful for debugging
   because failures surface at the offending op rather than at the
   final eval.
-- **Compiled** — `mlx::compile`-built persistent function for repeated
-  shapes; trace-cache amortizes re-runs.
+- **Compiled** *(default)* — `mlx::compile`-built persistent function for
+  repeated shapes; trace-cache amortizes re-runs. Graphs it cannot trace
+  (host-eval ops, over `RLX_MLX_COMPILE_MAX_NODES`) fall back to Lazy.
 
 Mode is set per-compile via `MlxExecutable::compile_with_mode`, or
-globally via `RLX_MLX_MODE=eager|lazy|compiled` (default lazy).
+globally via `RLX_MLX_MODE=eager|lazy|compiled` (default compiled).
 
 ## What's here
 
@@ -106,6 +107,23 @@ limit, so a process that compiles many differently-shaped graphs only grows.
 `RLX_MLX_CACHE_LIMIT=<bytes>` caps it (applied once, at the first backend);
 from code, `set_cache_limit`, `clear_cache` and `memory_stats()` (active,
 cache, peak bytes) are in `rlx_mlx::array`.
+
+Params are uploaded to the device once and reused across compiled runs;
+executables with the same weights share one device copy
+(`share_params_from`). By default each executable also keeps the host bytes
+it was bound with, so the weights are held twice. The opt-in
+`release-host-params` feature drops the host copy after the upload — about
+1 GB less per GiB of f32 weights. Paths that need the host bytes (Lazy,
+eager, the compiled path's fallback) read them back from the device.
+`MlxExecutable::host_param_bytes()` and `RLX_MLX_MEM_TRACE=1` show what is
+still held. On macOS the freed blocks only leave the process under an
+allocator that unmaps them, such as `rlx_runtime::LargeUnmapAlloc`.
+
+MLX calls are serialized by an in-process mutex plus a cross-process `flock`,
+so concurrent test binaries sharing one GPU don't interleave.
+`RLX_MLX_CACHE_LOCK_FD=1` keeps the lock file open instead of reopening it
+each time; `RLX_MLX_NO_PROCESS_LOCK=1` skips the `flock` when only one
+process uses MLX.
 
 `Op::GatedDeltaNet` with per-head gates lowers to MLX's fused
 `fast::gated_delta_update`, one primitive instead of an unrolled per-step graph

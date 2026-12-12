@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Resolve every `main` entry in tests/hf-repo-lock.tsv to a concrete
 # SHA by querying the HF API. Plan #62.

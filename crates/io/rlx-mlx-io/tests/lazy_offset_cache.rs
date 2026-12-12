@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The lazy mmap loader ([`load_path_lazy`]) caches each tensor's header offset at
 //! open and slices directly on `take` (no per-take header re-parse) + prefetches.

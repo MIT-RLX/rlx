@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // RLX — tiled Q8_0 GEMM (m > 1) for `Op::DequantMatMul`: `Y[m,n] = X[m,k] · Wᵀ`
 // with `W` GGUF Q8_0-packed `[n, k]` (34-byte blocks: f16 scale + 32 int8).

@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The 4×4 numpy calls dipy makes on affines.
@@ -20,7 +20,20 @@ fn flat(a: &Affine) -> [f64; 16] {
 pub fn dot(a: &Affine, b: &Affine) -> Affine {
     if !crate::fused() {
         let mut c = [0.0f64; 16];
-        rlx_cpu::numpy_openblas::dgemm(ROW_MAJOR, NO_TRANS, NO_TRANS, 4, 4, 4, &flat(a), 4, &flat(b), 4, &mut c, 4);
+        rlx_cpu::numpy_openblas::dgemm(
+            ROW_MAJOR,
+            NO_TRANS,
+            NO_TRANS,
+            4,
+            4,
+            4,
+            &flat(a),
+            4,
+            &flat(b),
+            4,
+            &mut c,
+            4,
+        );
         return std::array::from_fn(|i| std::array::from_fn(|j| c[4 * i + j]));
     }
     std::array::from_fn(|i| {
@@ -38,11 +51,15 @@ pub fn inv(a: &Affine) -> Option<Affine> {
     if !crate::fused() {
         // OpenBLAS's `dgesv` with the identity's four columns at once (`trsm`)
         let mut col: Vec<f64> = (0..16).map(|k| a[k % 4][k / 4]).collect();
-        let mut x: Vec<f64> = (0..16).map(|k| f64::from(u8::from(k % 4 == k / 4))).collect();
+        let mut x: Vec<f64> = (0..16)
+            .map(|k| f64::from(u8::from(k % 4 == k / 4)))
+            .collect();
         if rlx_cpu::numpy_openblas::dgesv_nrhs(4, &mut col, &mut x, 4)? != 0 {
             return None;
         }
-        return Some(std::array::from_fn(|i| std::array::from_fn(|j| x[i + 4 * j])));
+        return Some(std::array::from_fn(|i| {
+            std::array::from_fn(|j| x[i + 4 * j])
+        }));
     }
     let flat: Vec<f64> = a.iter().flatten().copied().collect();
     let v = rlx_cpu::numpy_blas::inv_numpy(&flat, 4).ok()?;

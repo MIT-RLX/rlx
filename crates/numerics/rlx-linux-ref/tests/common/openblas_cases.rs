@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 The RLX Contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // numpy's OpenBLAS cases, shared by `openblas_haswell.rs` (numpy's OpenBLAS 0.3.30) and
 // `openblas_0_3_34.rs`: each defines `fixture!` and `setup()` and includes this.
 

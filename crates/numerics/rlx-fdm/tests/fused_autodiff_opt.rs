@@ -1,6 +1,6 @@
 #![cfg(feature = "fuse")]
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Fully fused MIR autodiff GD on `Σ z` (equilibrium + loss + `dL/dq` in one compile).

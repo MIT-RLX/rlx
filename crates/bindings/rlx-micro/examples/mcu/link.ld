@@ -1,5 +1,5 @@
 /* RLX — versatile ML compiler + runtime.
- * Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+ * Copyright (C) 2026 The RLX Contributors.
  * SPDX-License-Identifier: MIT OR Apache-2.0
  *
  * Memory map of the Arm MPS2 AN386 (Cortex-M4) — QEMU's `-M mps2-an386`.

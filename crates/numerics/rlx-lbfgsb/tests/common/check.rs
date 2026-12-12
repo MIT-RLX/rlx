@@ -1,3 +1,7 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 The RLX Contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Shared by scipy_parity.rs and scipy_parity_linux.rs (`include!`d).
 
 /// Python `float.hex()` (`0x1.8p+3`, `-0x0.0p+0`, `inf`, `-inf`).

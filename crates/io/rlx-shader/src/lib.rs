@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Export a forward graph and its weights as a **standalone WGSL compute
@@ -706,7 +706,7 @@ pub fn export_wgsl(
                         // The first 4-D input's size, or a whole fraction of
                         // it (a half-resolution input beside a full one).
                         let ratio = |big: usize, small: usize| {
-                            (small > 0 && big % small == 0).then(|| big / small)
+                            (small > 0 && big.is_multiple_of(small)).then(|| big / small)
                         };
                         match (ratio(mw, out_d[3]), ratio(mh, out_d[2])) {
                             (Some(kx), Some(ky)) if kx == ky => {

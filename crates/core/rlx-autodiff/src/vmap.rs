@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Batched function transformation (vmap).
@@ -257,11 +257,7 @@ fn vmap_op(
                 let m: usize = a_dims[1..a_dims.len() - 1].iter().product();
                 let flat = reshape_static(out, a, &[batch_size, m, k]);
                 let n_out = static_dims(&out.node(b_in).shape)[2];
-                let mm = out.matmul(
-                    flat,
-                    b_in,
-                    Shape::new(&[batch_size, m, n_out], dtype),
-                );
+                let mm = out.matmul(flat, b_in, Shape::new(&[batch_size, m, n_out], dtype));
                 let id = reshape_static(out, mm, &static_dims(&batched_shape()));
                 batched.insert(mm);
                 return id;
@@ -454,7 +450,9 @@ fn vmap_op(
             let lifted = lift_to_batched(out, new_inputs[0], batched, batch_size);
             batched.insert(lifted);
             out.add_node(
-                Op::Softmax { axis: shift_axis(*axis) },
+                Op::Softmax {
+                    axis: shift_axis(*axis),
+                },
                 vec![lifted],
                 batched_shape(),
             )
@@ -1277,14 +1275,14 @@ fn vmap_op(
             reshape_static(out, a, &static_dims(&batched_shape()))
         }
 
-        Op::FusedAttentionBlock { .. }
-        | Op::FusedTransformerLayer { .. }
-        | Op::Rope { .. } => panic!(
-            "vmap: {:?} kernels expect a fixed input rank — extra batch \
+        Op::FusedAttentionBlock { .. } | Op::FusedTransformerLayer { .. } | Op::Rope { .. } => {
+            panic!(
+                "vmap: {:?} kernels expect a fixed input rank — extra batch \
              axis would need either decomposition (use rlx-opt unfuse \
              passes first) or a kernel rewrite. Skipped in MVP.",
-            node.op,
-        ),
+                node.op,
+            )
+        }
 
         // ── Conv2dBackwardInput: reshape-trick around the kernel ──
         // Inputs: [dy, w]. dy is [N, C_out, H_out, W_out]; w is
@@ -1774,7 +1772,11 @@ fn norm_with_batched_affine(
         } else {
             s
         };
-        assert_eq!(s.dtype(), DType::F32, "vmap: batched norm affine is f32 only");
+        assert_eq!(
+            s.dtype(),
+            DType::F32,
+            "vmap: batched norm affine is f32 only"
+        );
         let n = s.num_elements().expect("static norm affine");
         let data = (0..n).flat_map(|_| v.to_le_bytes()).collect();
         out.add_node(Op::Constant { data }, vec![], s)

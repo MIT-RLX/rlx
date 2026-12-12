@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Add or complete RLX dual-license (MIT OR Apache-2.0) file headers in workspace source trees.
 
@@ -24,7 +24,7 @@ EXTS = {".rs", ".py", ".sh", ".cpp", ".h", ".c", ".cu", ".cuh", ".wgsl"}
 DOC_EXTS = {".md"}
 TEXT_DOCS = frozenset({"llms.txt"})
 FULL_MARK = "SPDX-License-Identifier: MIT OR Apache-2.0"
-COPYRIGHT_MARK = "Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna."
+COPYRIGHT_MARK = "Copyright (C) 2026 The RLX Contributors."
 MD_LICENSE_MARKERS = ("## License", "MIT OR Apache-2.0", FULL_MARK)
 MD_LICENSE_FOOTER = "\n## License\n\nMIT OR Apache-2.0.\n"
 ROOT_DOC_NAMES = frozenset({"AGENTS.md", "CHANGELOG.md"})
@@ -35,13 +35,13 @@ LICENSE_BODY = """\
 
 SHORT_HEADER_RE = re.compile(
     r"^// RLX [—-] versatile ML compiler \+ runtime\.\n"
-    r"// Copyright \(C\) 2026 Eugene Hauptmann, Nataliya Kosmyna\.\n",
+    r"// Copyright \(C\) 2026 The RLX Contributors\.\n",
     re.MULTILINE,
 )
 
 SHORT_HEADER_HASH_RE = re.compile(
     r"^# RLX — versatile ML compiler \+ runtime\.\n"
-    r"# Copyright \(C\) 2026 Eugene Hauptmann, Nataliya Kosmyna\.\n",
+    r"# Copyright \(C\) 2026 The RLX Contributors\.\n",
     re.MULTILINE,
 )
 
@@ -145,7 +145,7 @@ def full_header(path: Path) -> str:
     body = license_body_lines(path)
     return (
         f"{p} RLX — versatile ML compiler + runtime.\n"
-        f"{p} Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.\n"
+        f"{p} Copyright (C) 2026 The RLX Contributors.\n"
         f"{body}\n"
     )
 
@@ -157,7 +157,7 @@ def expand_short(text: str, path: Path) -> str | None:
         if SHORT_HEADER_RE.match(text) and FULL_MARK not in text[:2000]:
             return SHORT_HEADER_RE.sub(
                 "// RLX — versatile ML compiler + runtime.\n"
-                "// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.\n"
+                "// Copyright (C) 2026 The RLX Contributors.\n"
                 + body
                 + "\n",
                 text,
@@ -167,7 +167,7 @@ def expand_short(text: str, path: Path) -> str | None:
         if SHORT_HEADER_HASH_RE.match(text) and FULL_MARK not in text[:2000]:
             return SHORT_HEADER_HASH_RE.sub(
                 "# RLX — versatile ML compiler + runtime.\n"
-                "# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.\n"
+                "# Copyright (C) 2026 The RLX Contributors.\n"
                 + body
                 + "\n",
                 text,

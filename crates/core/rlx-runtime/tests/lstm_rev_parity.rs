@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! transpose+reverse feeding a host-eval Op::Lstm on MLX vs CPU — isolates the
 //! tusnet-phase discrepancy (rot90 before the recurrent cell).

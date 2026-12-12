@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Native (on-device) `Op::Lstm` on CoreML/ANE, unrolled over the sequence into
 // MIL primitives. Verified against the CPU backend (the reference executor)

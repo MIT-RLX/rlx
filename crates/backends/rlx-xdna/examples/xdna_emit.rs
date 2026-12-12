@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // rlx emits AIE-MLIR → compiles it Python-free (native aiecc) → runs on the NPU.
 // The whole codegen pipeline, verified: a DMA-passthrough design rlx generated

@@ -1,5 +1,5 @@
 # RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+# Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Pure-logic tests for the ``torch_import`` auto-decompose fallback — the parts
 that don't need torch (op-name parsing + the export-breaking bisect). The full

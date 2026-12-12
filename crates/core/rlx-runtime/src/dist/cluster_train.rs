@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cluster training over a [`ProcessGroup`]: the [`TrainSpec`] loop with the
 //! communication options a real cluster needs — gradient accumulation, a

@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `x · W + b` with `W`, `b` graph PARAMETERS — the pattern the compiler fuses
 //! into `FusedMatMulBiasAct` — against CPU, at a transformer trunk's shapes,

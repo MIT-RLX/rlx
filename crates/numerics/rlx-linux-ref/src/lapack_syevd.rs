@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! LAPACK `DSYEVD('V', 'L')` — the symmetric eigensolver behind `numpy.linalg.eigh`
@@ -1109,7 +1109,11 @@ fn dlaed4(n: usize, i: usize, d: &[f64], z: &[f64], delta: &mut [f64], rho: f64)
                 // the Newton step stays inside the bracket
                 let eta1 = -w / (dpsi + dphi);
                 let temp1 = tau + eta1;
-                let eta2 = if w < 0.0 { (dltub - tau) / TWO } else { (dltlb - tau) / TWO };
+                let eta2 = if w < 0.0 {
+                    (dltub - tau) / TWO
+                } else {
+                    (dltlb - tau) / TWO
+                };
                 eta = if dltlb <= temp1 && temp1 <= dltub {
                     1.0f64.copysign(eta1) * eta1.abs().sqrt() * eta2.abs().sqrt()
                 } else {
@@ -1467,7 +1471,11 @@ fn dlaed4(n: usize, i: usize, d: &[f64], z: &[f64], delta: &mut [f64], rho: f64)
                 // the Newton step stays inside the bracket
                 let eta1 = -w / dw;
                 let temp1 = tau + eta1;
-                let eta2 = if w < 0.0 { (dltub - tau) / TWO } else { (dltlb - tau) / TWO };
+                let eta2 = if w < 0.0 {
+                    (dltub - tau) / TWO
+                } else {
+                    (dltlb - tau) / TWO
+                };
                 eta = if dltlb <= temp1 && temp1 <= dltub {
                     1.0f64.copysign(eta1) * eta1.abs().sqrt() * eta2.abs().sqrt()
                 } else {

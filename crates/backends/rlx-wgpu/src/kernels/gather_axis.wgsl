@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Gather along an arbitrary axis. Output layout [outer, num_idx, trailing];
 // source layout [outer, axis_dim, trailing]. Indices are f32-encoded.

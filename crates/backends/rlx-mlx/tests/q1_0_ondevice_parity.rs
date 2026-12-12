@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // RLX — versatile ML compiler + runtime.
 //! MLX on-device Q1_0 dequant parity vs host `rlx_gguf::q1_dequant`.

@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Real INT8 `Op::QConv2d`: x[N,Cin,H,W] i8 · w[Cout,Cin/g,KH,KW] i8 + bias i32

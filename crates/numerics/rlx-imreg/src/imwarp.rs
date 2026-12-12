@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `dipy.align.imwarp.SymmetricDiffeomorphicRegistration` with `CCMetric` (3-D, float32),
@@ -249,7 +249,9 @@ pub fn energy_derivative(energy: &[f64]) -> f64 {
     } else {
         // the Linux wheels: OpenBLAS's `dgemv` and one-right-hand-side `dgesv`
         let mut b = vec![0.0f64; 3];
-        assert!(rlx_cpu::numpy_openblas::dgemv(101, 111, 3, w, &xt, w, &y, 1, &mut b, 1));
+        assert!(rlx_cpu::numpy_openblas::dgemv(
+            101, 111, 3, w, &xt, w, &y, 1, &mut b, 1
+        ));
         let mut a_col: Vec<f64> = (0..9).map(|k| xx[(k % 3) * 3 + k / 3]).collect();
         if rlx_cpu::numpy_openblas::dgesv(3, &mut a_col, &mut b) != Some(0) {
             return f64::NAN;

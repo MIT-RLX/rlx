@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Validates the Dwyer (Morton alternating-cut) build against the x-cut reference:
 // same triangle count and a valid Delaunay mesh (empty-circumcircle, manifold, CCW).

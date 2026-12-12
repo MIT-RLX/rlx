@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `numpy_openblas` against NumPy 2.3.5 on OpenBLAS 0.3.30 Haswell (msi, 20 threads):
@@ -8,7 +8,12 @@
 /// `tests/fixtures/<name>.txt`.
 macro_rules! fixture {
     ($name:literal) => {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/", $name, ".txt"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/",
+            $name,
+            ".txt"
+        ))
     };
 }
 fn setup() {}
@@ -64,7 +69,6 @@ fn dnrm2_and_drot_match_scipy_on_openblas_haswell() {
         &bad[..bad.len().min(20)]
     );
 }
-
 
 #[test]
 fn trmm_gemm_gemv_alpha_beta_match_scipy_on_openblas_haswell() {
@@ -181,7 +185,6 @@ fn trmm_gemm_gemv_alpha_beta_match_scipy_on_openblas_haswell() {
     );
 }
 
-
 #[test]
 fn dsyevr_matches_scipy_eigh_on_openblas_haswell() {
     setup();
@@ -223,7 +226,6 @@ fn dsyevr_matches_scipy_eigh_on_openblas_haswell() {
     );
 }
 
-
 #[test]
 fn dgesdd_matches_scipy_svd_on_openblas_haswell() {
     setup();
@@ -261,7 +263,6 @@ fn dgesdd_matches_scipy_svd_on_openblas_haswell() {
     assert!(checked >= 40, "{checked}");
     assert!(bad.is_empty(), "{checked} checked: {bad:?}");
 }
-
 
 /// The routines SciPy's own extensions call (L-BFGS-B) and `np.linalg.inv`'s small orders,
 /// against SciPy 1.18.1's bundled OpenBLAS 0.3.31 and NumPy 2.5.5 on 0.3.34
@@ -309,7 +310,10 @@ fn scipy_lapack_matches_scipy_openblas() {
             "potrf" => {
                 let mut a = spd(n);
                 let info = ob::dpotrf_upper(n, &mut a, n).unwrap();
-                let up: Vec<f64> = (0..n).flat_map(|j| (0..=j).map(move |i| (i, j))).map(|(i, j)| a[i + j * n]).collect();
+                let up: Vec<f64> = (0..n)
+                    .flat_map(|j| (0..=j).map(move |i| (i, j)))
+                    .map(|(i, j)| a[i + j * n])
+                    .collect();
                 if info.to_string() != t[2] || !same(&t[3..], &up) {
                     bad.push(format!("potrf {n}"));
                 }
@@ -334,7 +338,9 @@ fn scipy_lapack_matches_scipy_openblas() {
                     a[i * n + i] += 3.0;
                 }
                 let mut col: Vec<f64> = (0..n * n).map(|k| a[(k % n) * n + k / n]).collect();
-                let mut x: Vec<f64> = (0..n * n).map(|k| f64::from(u8::from(k % n == k / n))).collect();
+                let mut x: Vec<f64> = (0..n * n)
+                    .map(|k| f64::from(u8::from(k % n == k / n)))
+                    .collect();
                 assert_eq!(ob::dgesv_nrhs(n, &mut col, &mut x, n), Some(0));
                 let rows: Vec<f64> = (0..n * n).map(|k| x[(k / n) + (k % n) * n]).collect();
                 if !same(&t[3..], &rows) {
@@ -344,5 +350,11 @@ fn scipy_lapack_matches_scipy_openblas() {
             k => panic!("unknown case {k}"),
         }
     }
-    assert!(bad.is_empty(), "{} of {} differ: {:?}", bad.len(), text.lines().count(), &bad[..bad.len().min(30)]);
+    assert!(
+        bad.is_empty(),
+        "{} of {} differ: {:?}",
+        bad.len(),
+        text.lines().count(),
+        &bad[..bad.len().min(30)]
+    );
 }

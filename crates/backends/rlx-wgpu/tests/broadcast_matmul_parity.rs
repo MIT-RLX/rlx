@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Batched matmul with an operand broadcast along only some batch axes
 //! (`[2,1,M,K]·[1,3,K,N]`, `[2,3,M,K]·[3,K,N]`), wgpu vs CPU. The batched

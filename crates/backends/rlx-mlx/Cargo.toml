@@ -20,6 +20,10 @@ cuda = ["rlx-mlx-sys/cuda"]
 # first-class Rust path: host dequant + cache + on-device matmul (same
 # layout as CPU/Metal/CUDA `DequantMatMul`).
 native-mxfp = []
+# Opt-in: drop each param's host copy once the compiled path has made it
+# device-resident, so weights are held once (on device) instead of twice.
+# Lazy/eager paths and fallbacks read released params back on demand.
+release-host-params = []
 
 [dependencies]
 rlx-mlx-sys = { workspace = true }

@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `scipy.ndimage` (SciPy 1.18.1) as dipy.align calls it: `gaussian_filter` on a float64
@@ -13,7 +13,9 @@ use crate::vfields::Voxel;
 pub fn gaussian_kernel1d(sigma: f64, radius: usize) -> Vec<f64> {
     let c = -0.5 / (sigma * sigma);
     let r = radius as i64;
-    let phi: Vec<f64> = (-r..=r).map(|x| rlx_libm::reference::exp(c * (x * x) as f64)).collect();
+    let phi: Vec<f64> = (-r..=r)
+        .map(|x| rlx_libm::reference::exp(c * (x * x) as f64))
+        .collect();
     let s = rlx_numpy::pairwise_sum(&phi);
     phi.iter().map(|v| v / s).collect()
 }
@@ -116,7 +118,13 @@ pub fn correlate1d_reflect<T: Voxel>(data: &mut [T], shape: Shape, axis: usize, 
                     // `size1 & !7` taps (outermost first) as plain 2-lane products added in
                     // order, the rest as scalar `fmadd`; a shorter kernel is all `fmadd`
                     acc = at(0) * fw(0);
-                    let plain = if !fused { size1 } else if size1 >= 10 { size1 & !7 } else { 0 };
+                    let plain = if !fused {
+                        size1
+                    } else if size1 >= 10 {
+                        size1 & !7
+                    } else {
+                        0
+                    };
                     for (k, jj) in (-(size1 as isize)..0).enumerate() {
                         let pair = at(jj) + at(-jj);
                         acc = if k < plain {

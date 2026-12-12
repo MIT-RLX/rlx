@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The same cases against numpy 2.5.5 on OpenBLAS 0.3.34 (msi, 20 threads), after
@@ -11,13 +11,43 @@
 
 /// 0.3.34's fixture where it differs from 0.3.30's.
 macro_rules! fixture {
-    ("openblas_haswell_dgemm") => { include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/openblas_0_3_34/openblas_haswell_dgemm.txt")) };
-    ("openblas_haswell_dgelsd") => { include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/openblas_0_3_34/openblas_haswell_dgelsd.txt")) };
-    ("openblas_haswell_dgelsd_big") => { include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/openblas_0_3_34/openblas_haswell_dgelsd_big.txt")) };
-    ("openblas_haswell_dgelsd_dc") => { include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/openblas_0_3_34/openblas_haswell_dgelsd_dc.txt")) };
-    ("openblas_haswell_dsyevd") => { include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/openblas_0_3_34/openblas_haswell_dsyevd.txt")) };
+    ("openblas_haswell_dgemm") => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/openblas_0_3_34/openblas_haswell_dgemm.txt"
+        ))
+    };
+    ("openblas_haswell_dgelsd") => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/openblas_0_3_34/openblas_haswell_dgelsd.txt"
+        ))
+    };
+    ("openblas_haswell_dgelsd_big") => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/openblas_0_3_34/openblas_haswell_dgelsd_big.txt"
+        ))
+    };
+    ("openblas_haswell_dgelsd_dc") => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/openblas_0_3_34/openblas_haswell_dgelsd_dc.txt"
+        ))
+    };
+    ("openblas_haswell_dsyevd") => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/openblas_0_3_34/openblas_haswell_dsyevd.txt"
+        ))
+    };
     ($name:literal) => {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/", $name, ".txt"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/",
+            $name,
+            ".txt"
+        ))
     };
 }
 fn setup() {

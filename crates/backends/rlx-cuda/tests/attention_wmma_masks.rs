@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The Tensor-Core (fp16 WMMA) attention kernel against a host f64 reference
 //! for every mask kind, next to the scalar kernel on the same graph.

@@ -1,12 +1,12 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Graph lowering match + schedule emission.
 
 #![allow(unused_imports)]
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `compile` — extracted from the `backend` module for navigability (see `mod.rs`).
@@ -886,7 +886,9 @@ fn compile_static_with(
             let e = by_op.entry(name.clone()).or_insert((0, 0));
             e.0 += 1;
             e.1 += slot.size;
-            let shape = node.map(|n| format!("{:?}", n.shape.dims())).unwrap_or_default();
+            let shape = node
+                .map(|n| format!("{:?}", n.shape.dims()))
+                .unwrap_or_default();
             slots.push((slot.size, format!("{name} {id:?} {shape} @{}", slot.offset)));
         }
         slots.sort_by_key(|s| std::cmp::Reverse(s.0));
@@ -904,7 +906,10 @@ fn compile_static_with(
         }
         // and the tensors themselves: a too-big arena is usually a few of them
         for (bytes, what) in slots.iter().take(12) {
-            eprintln!("    {:>9.1} MiB  {what}", *bytes as f64 / (1u64 << 20) as f64);
+            eprintln!(
+                "    {:>9.1} MiB  {what}",
+                *bytes as f64 / (1u64 << 20) as f64
+            );
         }
     }
     let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);

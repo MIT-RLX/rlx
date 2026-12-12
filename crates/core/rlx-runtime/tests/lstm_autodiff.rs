@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Backprop-through-time for `Op::Lstm`: `prepare_graph_for_ad` unfuses
 //! the op into primitives, so `grad_with_loss` differentiates it for

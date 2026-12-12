@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Persistent compiled graphs via `mlx::compile`.
@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::os::raw::c_int;
 use std::ptr;
 
-use rlx_ir::{Graph, NodeId};
+use rlx_ir::{Graph, NodeId, Op};
 
 use crate::array::{Array, MlxError, check};
 use crate::ffi::{self, RLX_MLX_OK, mlx_array_t, mlx_compiled_t};
@@ -66,6 +66,16 @@ impl CompiledFn {
         // catches it and retries in MlxMode::Lazy, which caps fusion via eval
         // barriers (see `lower_with_env` / `is_fusable`).
         let leaf_order = lower::compile_leaf_order(&graph);
+        // Every top-level `Op::Constant` is a trace leaf (bound from `inputs` in
+        // `run_callback`), so this private copy never reads its bytes. Drop them
+        // rather than holding a second host copy of every constant. Sub-graph
+        // constants live inside their parent op and are left intact.
+        let mut graph = graph;
+        for node in graph.nodes_mut() {
+            if let Op::Constant { data } = &mut node.op {
+                *data = Vec::new();
+            }
+        }
         let state = Box::new(CompiledState {
             graph,
             leaf_order: leaf_order.clone(),

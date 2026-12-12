@@ -1,5 +1,5 @@
 // RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `MlxExecutable` — the per-graph runtime that lower.rs feeds.
@@ -10,6 +10,7 @@
 //! `MlxExecutable::compile_with_mode`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rlx_ir::{DType, Graph, NodeId, Op};
 
@@ -23,8 +24,8 @@ pub struct MlxExecutable {
     params: HashMap<String, Vec<f32>>,
     /// Persistent inputs (handles) — survive across run() calls and
     /// act as defaults when run() is called without an explicit input
-    /// of the same name.
-    handles: HashMap<String, Vec<f32>>,
+    /// of the same name. `Arc` so each run can borrow them without a deep copy.
+    handles: HashMap<String, Arc<[f32]>>,
     /// GPU-resident inputs — reused across `run()` without host upload.
     gpu_handles: HashMap<String, Array>,
     /// Device-resident param arrays, materialized once and reused across
@@ -68,6 +69,11 @@ pub struct MlxExecutable {
     /// `params` so callers can mix the f32 set_param API with the
     /// typed set_param_typed API without conflicts.
     params_typed: HashMap<String, (Vec<u8>, DType)>,
+    /// Params resident only in `gpu_params` (host bytes dropped by
+    /// `share_params_from` or the `release-host-params` feature), with the
+    /// host layout they had. Read back by [`Self::restore_host_params`] before
+    /// any path that builds leaves from the host maps.
+    released: HashMap<String, ParamLayout>,
     /// Content fingerprints of bound params, memoized on first use by the
     /// name-keyed weight caches in lowering. Every setter drops the entry.
     param_fps: crate::lower::ParamFingerprints,
@@ -99,6 +105,15 @@ pub struct MlxExecutable {
     compile_max_nodes: Option<usize>,
     /// Runtime-mutable RNG policy for in-graph random ops.
     rng: std::sync::Arc<std::sync::RwLock<rlx_ir::RngOptions>>,
+}
+
+/// Host layout of a bound param: element count for the f32 map (`dtype`
+/// `None`) or byte count for the typed map. Two executables can share a
+/// param only when the layouts are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParamLayout {
+    len: usize,
+    dtype: Option<DType>,
 }
 
 // RLX_MLX_PROFILE: when set, dump the per-op-kind wall-time breakdown once,
@@ -266,6 +281,7 @@ impl MlxExecutable {
             pending: Vec::new(),
             compiled: None,
             params_typed: HashMap::new(),
+            released: HashMap::new(),
             param_fps: Default::default(),
             inputs_typed: HashMap::new(),
             output_dtypes,
@@ -407,6 +423,7 @@ impl MlxExecutable {
             self.params.remove(name);
             self.params_typed.insert(name.to_string(), (bytes, dt));
             self.gpu_params.remove(name);
+            self.released.remove(name);
             self.forget_param_fp(name);
             return;
         }
@@ -428,6 +445,7 @@ impl MlxExecutable {
         self.params_typed.remove(name);
         // Invalidate the device-resident cache so the new data is re-materialized.
         self.gpu_params.remove(name);
+        self.released.remove(name);
         self.forget_param_fp(name);
     }
 
@@ -454,6 +472,7 @@ impl MlxExecutable {
         // Drop any f32 override so subsequent runs see the typed data.
         self.params.remove(name);
         self.gpu_params.remove(name);
+        self.released.remove(name);
         self.forget_param_fp(name);
     }
 
@@ -461,6 +480,135 @@ impl MlxExecutable {
         if let Ok(mut m) = self.param_fps.lock() {
             m.remove(name);
         }
+    }
+
+    /// Bytes of param data held on the host (f32 and typed maps). Released
+    /// params live only on device and are not counted.
+    pub fn host_param_bytes(&self) -> usize {
+        let typed: usize = self.params_typed.values().map(|(b, _)| b.len()).sum();
+        let f32s: usize = self.params.values().map(|d| d.len() * 4).sum();
+        typed + f32s
+    }
+
+    /// Host layout of `name`, whether its bytes are held or released.
+    fn param_layout(&self, name: &str) -> Option<ParamLayout> {
+        if let Some((bytes, dt)) = self.params_typed.get(name) {
+            return Some(ParamLayout {
+                len: bytes.len(),
+                dtype: Some(*dt),
+            });
+        }
+        if let Some(data) = self.params.get(name) {
+            return Some(ParamLayout {
+                len: data.len(),
+                dtype: None,
+            });
+        }
+        self.released.get(name).copied()
+    }
+
+    /// Every bound param with its host layout, held or released.
+    fn param_layouts(&self) -> impl Iterator<Item = (&String, ParamLayout)> {
+        let typed = self.params_typed.iter().map(|(n, (b, dt))| {
+            (
+                n,
+                ParamLayout {
+                    len: b.len(),
+                    dtype: Some(*dt),
+                },
+            )
+        });
+        let f32s = self.params.iter().map(|(n, d)| {
+            (
+                n,
+                ParamLayout {
+                    len: d.len(),
+                    dtype: None,
+                },
+            )
+        });
+        typed
+            .chain(f32s)
+            .chain(self.released.iter().map(|(n, l)| (n, *l)))
+    }
+
+    /// Drop the host copy of a param that is now resident in `gpu_params`
+    /// (`release-host-params`). Skipped when the device array is not a plain
+    /// same-size copy of the host bytes: a `RLX_MLX_PARAM_VIEW` view aliases
+    /// the host `Vec`, a broadcast leaf has a different element count, and
+    /// complex leaves are rebuilt by dedicated decoders.
+    #[cfg(feature = "release-host-params")]
+    fn release_host_param(&mut self, name: &str, id: NodeId) {
+        let shape = &self.graph.node(id).shape;
+        let Some(numel) = shape.num_elements() else {
+            return;
+        };
+        let dt = shape.dtype();
+        if matches!(dt, DType::C64 | DType::C128) {
+            return;
+        }
+        let layout = match self.param_layout(name) {
+            Some(l @ ParamLayout { dtype: None, len }) => {
+                if len != numel || rlx_ir::env::var("RLX_MLX_PARAM_VIEW").as_deref() == Some("1") {
+                    return;
+                }
+                l
+            }
+            Some(
+                l @ ParamLayout {
+                    dtype: Some(pdt),
+                    len,
+                },
+            ) => {
+                if pdt != dt || len != numel * dt.size_bytes() {
+                    return;
+                }
+                l
+            }
+            None => return,
+        };
+        self.params.remove(name);
+        self.params_typed.remove(name);
+        self.released.insert(name.to_string(), layout);
+    }
+
+    /// Read released params back from `gpu_params` into the host maps. Every
+    /// path that builds param leaves from the host maps (Lazy, eager, and the
+    /// compiled path's fallback) calls this first. No-op when nothing was
+    /// released.
+    fn restore_host_params(&mut self) -> Result<(), MlxError> {
+        if self.released.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<String> = self.released.keys().cloned().collect();
+        for name in names {
+            let layout = self.released[&name];
+            let arr = self.gpu_params.get(&name).ok_or_else(|| {
+                MlxError(format!(
+                    "param '{name}': host bytes released but no device copy"
+                ))
+            })?;
+            match layout.dtype {
+                Some(dt) => {
+                    let mut bytes = arr.to_bytes()?;
+                    if bytes.len() != layout.len {
+                        return Err(MlxError(format!(
+                            "param '{name}': read back {} bytes, expected {}",
+                            bytes.len(),
+                            layout.len
+                        )));
+                    }
+                    // `to_bytes` over-allocates for the widest dtype.
+                    bytes.shrink_to_fit();
+                    self.params_typed.insert(name.clone(), (bytes, dt));
+                }
+                None => {
+                    self.params.insert(name.clone(), arr.to_f32()?);
+                }
+            }
+            self.released.remove(&name);
+        }
+        Ok(())
     }
 
     /// Share another executable's device-resident weights instead of uploading
@@ -480,18 +628,14 @@ impl MlxExecutable {
             return false; // nothing materialized yet — nothing to share
         }
         // The source must already cover every param this graph needs, in the
-        // same layout. Comparing the typed/f32 maps catches a shape or dtype
-        // mismatch before we alias a buffer of the wrong size.
-        for (name, (bytes, dtype)) in &self.params_typed {
-            match other.params_typed.get(name) {
-                Some((ob, od)) if ob.len() == bytes.len() && od == dtype => {}
-                _ => return false,
-            }
-        }
-        for (name, data) in &self.params {
-            match other.params.get(name) {
-                Some(od) if od.len() == data.len() => {}
-                _ => return false,
+        // same layout. Comparing layouts (held or released on either side)
+        // catches a shape or dtype mismatch before we alias a buffer of the
+        // wrong size.
+        let layouts: Vec<(String, ParamLayout)> =
+            self.param_layouts().map(|(n, l)| (n.clone(), l)).collect();
+        for (name, layout) in &layouts {
+            if other.param_layout(name) != Some(*layout) {
+                return false;
             }
         }
         let mut shared: HashMap<String, Array> = HashMap::with_capacity(other.gpu_params.len());
@@ -518,43 +662,63 @@ impl MlxExecutable {
         }
         // The host bytes are now dead weight: every param is resident, so no
         // leaf is ever rebuilt from them. Dropping them is most of the saving.
+        // Their layouts are kept so a Lazy fallback can read them back.
         self.params_typed.clear();
         self.params.clear();
+        self.released = layouts.into_iter().collect();
         true
     }
 
     /// Copy named params from another executable (decode bucket weight sharing).
     pub fn copy_params_from(&mut self, other: &Self) -> bool {
-        if self.params.len() != other.params.len()
-            || self.params_typed.len() != other.params_typed.len()
+        // Same names, same layouts — checked up front (held or released on
+        // either side) so a mismatch never leaves a partial copy.
+        if self.param_layouts().count() != other.param_layouts().count()
+            || self
+                .param_layouts()
+                .any(|(name, l)| other.param_layout(name) != Some(l))
         {
             return false;
         }
-        // A mismatch below returns after a partial copy: forget everything
-        // first so no fingerprint outlives the bytes it described.
+        // A released source param has no host bytes; its device array is the
+        // value. MLX arrays are immutable, so retaining the handle is a copy.
+        let mut retained: Vec<(String, Array)> = Vec::with_capacity(other.released.len());
+        for name in other.released.keys() {
+            match other.gpu_params.get(name).map(|a| a.clone_handle()) {
+                Some(Ok(h)) => retained.push((name.clone(), h)),
+                _ => return false,
+            }
+        }
         if let Ok(mut m) = self.param_fps.lock() {
             m.clear();
         }
         for (name, data) in &other.params {
-            let Some(dst) = self.params.get_mut(name) else {
-                return false;
-            };
-            if dst.len() != data.len() {
-                return false;
+            match self.params.get_mut(name) {
+                Some(dst) => dst.copy_from_slice(data),
+                None => {
+                    self.released.remove(name);
+                    self.params.insert(name.clone(), data.clone());
+                }
             }
-            dst.copy_from_slice(data);
         }
         for (name, (data, dtype)) in &other.params_typed {
-            let Some((dst, dt)) = self.params_typed.get_mut(name) else {
-                return false;
-            };
-            if dst.len() != data.len() || *dt != *dtype {
-                return false;
+            match self.params_typed.get_mut(name) {
+                Some((dst, _)) => dst.copy_from_slice(data),
+                None => {
+                    self.released.remove(name);
+                    self.params_typed
+                        .insert(name.clone(), (data.clone(), *dtype));
+                }
             }
-            dst.copy_from_slice(data);
         }
         // Mutated in place → drop any device-resident cache for these params.
         self.gpu_params.clear();
+        for (name, arr) in retained {
+            self.params.remove(&name);
+            self.params_typed.remove(&name);
+            self.released.insert(name.clone(), other.released[&name]);
+            self.gpu_params.insert(name, arr);
+        }
         let other_fps = other
             .param_fps
             .lock()
@@ -578,11 +742,7 @@ impl MlxExecutable {
                 active as f64 / 1e9,
                 cache as f64 / 1e9,
                 peak as f64 / 1e9,
-                self.params_typed
-                    .values()
-                    .map(|(b, _)| b.len())
-                    .sum::<usize>() as f64
-                    / 1e9
+                self.host_param_bytes() as f64 / 1e9
             );
         }
         out
@@ -654,15 +814,13 @@ impl MlxExecutable {
         let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         self.sync_pending_inner();
         self.maybe_disable_compile_for_graph_size();
-        let handles: HashMap<String, Vec<f32>> = if self.handles.is_empty() {
-            HashMap::new()
-        } else {
-            self.handles.clone()
-        };
+        // Refcount bumps only: `input_map` borrows these while `self` stays
+        // mutable for the run.
+        let handles = self.handles.clone();
         let mut input_map: HashMap<String, &[f32]> =
             HashMap::with_capacity(handles.len() + inputs.len());
         for (name, data) in &handles {
-            input_map.insert(name.clone(), data.as_slice());
+            input_map.insert(name.clone(), &data[..]);
         }
         for &(name, data) in inputs {
             input_map.insert(name.to_string(), data);
@@ -675,6 +833,7 @@ impl MlxExecutable {
         let outs = if self.use_compiled() {
             self.run_compiled(&input_map)?
         } else {
+            self.restore_host_params()?;
             lower::lower_and_run_typed_with_extent_writeback(
                 &self.graph,
                 &self.params,
@@ -758,6 +917,9 @@ impl MlxExecutable {
                 Err(e) => {
                     self.note_compile_disabled(e.to_string());
                     let lower_mode = MlxMode::Lazy;
+                    if let Err(e2) = self.restore_host_params() {
+                        panic!("MLX run_typed failed: {e2}");
+                    }
                     lower::lower_and_run_typed_with_extent(
                         &self.graph,
                         &self.params,
@@ -778,6 +940,9 @@ impl MlxExecutable {
             } else {
                 self.mode
             };
+            if let Err(e) = self.restore_host_params() {
+                panic!("MLX run_typed failed: {e}");
+            }
             match lower::lower_and_run_typed_with_extent(
                 &self.graph,
                 &self.params,
@@ -819,6 +984,7 @@ impl MlxExecutable {
                 Ok(c) => self.compiled = Some(c),
                 Err(e) => {
                     self.note_compile_disabled(e.to_string());
+                    self.restore_host_params()?;
                     return lower::lower_and_run_typed_with_extent(
                         &self.graph,
                         &self.params,
@@ -874,6 +1040,8 @@ impl MlxExecutable {
                         )?;
                         crate::array::eval(&[&a])?; // force device materialization
                         self.gpu_params.insert(name.clone(), a.clone_handle()?);
+                        #[cfg(feature = "release-host-params")]
+                        self.release_host_param(name, *id);
                         a
                     }
                 }
@@ -918,6 +1086,7 @@ impl MlxExecutable {
             Err(e) => {
                 self.note_compile_disabled(e.to_string());
                 self.compiled = None;
+                self.restore_host_params()?;
                 lower::lower_and_run_typed_with_extent(
                     &self.graph,
                     &self.params,
@@ -951,15 +1120,13 @@ impl MlxExecutable {
         // Build a name→data map by zipping positional inputs against
         // the captured input_names. Anything beyond what was supplied
         // falls through to handles.
-        let handles: HashMap<String, Vec<f32>> = if self.handles.is_empty() {
-            HashMap::new()
-        } else {
-            self.handles.clone()
-        };
+        // Refcount bumps only: `input_map` borrows these while `self` stays
+        // mutable for the run.
+        let handles = self.handles.clone();
         let mut input_map: HashMap<String, &[f32]> =
             HashMap::with_capacity(handles.len() + inputs.len());
         for (name, data) in &handles {
-            input_map.insert(name.clone(), data.as_slice());
+            input_map.insert(name.clone(), &data[..]);
         }
         for (i, &data) in inputs.iter().enumerate() {
             if let Some(name) = self.input_names.get(i) {
@@ -969,6 +1136,8 @@ impl MlxExecutable {
 
         let lowered = if self.use_compiled() {
             self.run_compiled(&input_map)
+        } else if let Err(e) = self.restore_host_params() {
+            Err(e)
         } else {
             lower::lower_and_run_typed(
                 &self.graph,
@@ -1020,15 +1189,13 @@ impl MlxExecutable {
         let _param_fps = crate::lower::param_fp_scope(&self.param_fps);
         // Drain any prior in-flight work so we don't accumulate.
         self.sync_pending_inner();
-        let handles: HashMap<String, Vec<f32>> = if self.handles.is_empty() {
-            HashMap::new()
-        } else {
-            self.handles.clone()
-        };
+        // Refcount bumps only: `input_map` borrows these while `self` stays
+        // mutable for the run.
+        let handles = self.handles.clone();
         let mut input_map: HashMap<String, &[f32]> =
             HashMap::with_capacity(handles.len() + inputs.len());
         for (name, data) in &handles {
-            input_map.insert(name.clone(), data.as_slice());
+            input_map.insert(name.clone(), &data[..]);
         }
         for &(name, data) in inputs {
             input_map.insert(name.to_string(), data);
@@ -1051,6 +1218,9 @@ impl MlxExecutable {
             return;
         }
 
+        if let Err(e) = self.restore_host_params() {
+            panic!("MLX commit_no_wait failed: {e}");
+        }
         match lower::lower_and_run_typed(
             &self.graph,
             &self.params,
@@ -1092,12 +1262,12 @@ impl MlxExecutable {
     }
 
     pub fn bind_handle(&mut self, name: &str, data: &[f32]) -> bool {
-        self.handles.insert(name.to_string(), data.to_vec());
+        self.handles.insert(name.to_string(), Arc::from(data));
         true
     }
 
     pub fn read_handle(&self, name: &str) -> Option<Vec<f32>> {
-        self.handles.get(name).cloned()
+        self.handles.get(name).map(|v| v.to_vec())
     }
 
     /// Upload `data` once and keep the MLX array as a graph input across runs.
@@ -1421,11 +1591,25 @@ impl MlxExecutable {
         for (k, v) in &self.params {
             exe.set_param(k, v);
         }
+        // Handles are immutable once bound (rebinding replaces the `Arc`), so the
+        // clone can share them.
         for (k, v) in &self.handles {
-            let _ = exe.bind_handle(k, v);
+            exe.handles.insert(k.clone(), Arc::clone(v));
         }
         for (k, (bytes, dtype)) in &self.params_typed {
             exe.set_param_typed(k, bytes, *dtype);
+        }
+        // Retain the device-resident params (refcount bump, one shared buffer).
+        // After `share_params_from` the host maps above are empty, so these
+        // handles are the only copy of the weights.
+        for (k, arr) in &self.gpu_params {
+            if let Ok(h) = arr.clone_handle() {
+                exe.gpu_params.insert(k.clone(), h);
+            }
+        }
+        exe.released = self.released.clone();
+        if let (Ok(src), Ok(mut dst)) = (self.param_fps.lock(), exe.param_fps.lock()) {
+            *dst = src.clone();
         }
         for (k, &idx) in &self.gpu_handle_feeds {
             exe.set_gpu_handle_feed(k, idx);
