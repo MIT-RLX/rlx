@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="516pt" height="344pt" viewBox="0 0 516 344" role="img" aria-labelledby="title desc">
+<title id="title">RLX architecture</title>
+<desc id="desc">Model sources feed the compiler (HIR, MIR, LIR), which feeds the runtime; the runtime dispatches to CPU, Apple Silicon, NVIDIA, AMD, Intel, Google TPU, portable GPU and edge backends. Language bindings drive the runtime; compiled graphs export to deployable formats.</desc>
+<defs><marker id="head" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="5" markerHeight="5" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c9d1d9"/></marker></defs>
+<rect width="516" height="344" fill="#0d1117"/>
+<g font-family="Helvetica, Arial, sans-serif">
+<rect x="110" y="6" width="296" height="66" rx="2.5" fill="#161b22" stroke="#c9d1d9" stroke-width="0.5"/>
+<text x="118" y="18" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Model sources</text>
+<rect x="168.87" y="24" width="64.46" height="16" rx="8" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="201.1" y="35" font-size="8" fill="#e6edf3" text-anchor="middle">Graph builders</text>
+<rect x="239.34" y="24" width="54.68" height="16" rx="8" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="266.68" y="35" font-size="8" fill="#e6edf3" text-anchor="middle">Tensor DSL</text>
+<rect x="300.02" y="24" width="47.11" height="16" rx="8" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="323.57" y="35" font-size="8" fill="#e6edf3" text-anchor="middle">rlx! macro</text>
+<rect x="165.76" y="46" width="35.11" height="16" rx="8" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="183.31" y="57" font-size="8" fill="#e6edf3" text-anchor="middle">ONNX</text>
+<rect x="206.87" y="46" width="54.24" height="16" rx="8" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="233.99" y="57" font-size="8" fill="#e6edf3" text-anchor="middle">torch.export</text>
+<rect x="267.11" y="46" width="83.14" height="16" rx="8" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="308.68" y="57" font-size="8" fill="#e6edf3" text-anchor="middle">GGUF · safetensors</text>
+<line x1="258" y1="72" x2="258" y2="84" stroke="#c9d1d9" stroke-width="0.75" marker-end="url(#head)"/>
+<rect x="110" y="84" width="296" height="86" rx="2.5" fill="#161b22" stroke="#c9d1d9" stroke-width="0.5"/>
+<text x="118" y="96" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Compiler</text>
+<rect x="118" y="102" width="84" height="60" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="1"/>
+<text x="160" y="115" font-size="10" font-weight="bold" fill="#e6edf3" text-anchor="middle">HIR</text>
+<text x="160" y="128" font-size="8" fill="#e6edf3" text-anchor="middle">serializable</text>
+<text x="160" y="138" font-size="8" fill="#e6edf3" text-anchor="middle">tensor IR</text>
+<text x="160" y="148" font-size="8" fill="#e6edf3" text-anchor="middle">shape inference</text>
+<line x1="202" y1="132" x2="216" y2="132" stroke="#c9d1d9" stroke-width="0.75" marker-end="url(#head)"/>
+<rect x="216" y="102" width="84" height="60" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="1"/>
+<text x="258" y="115" font-size="10" font-weight="bold" fill="#e6edf3" text-anchor="middle">MIR</text>
+<text x="258" y="128" font-size="8" fill="#e6edf3" text-anchor="middle">autodiff</text>
+<text x="258" y="138" font-size="8" fill="#e6edf3" text-anchor="middle">vmap</text>
+<text x="258" y="148" font-size="8" fill="#e6edf3" text-anchor="middle">fusion</text>
+<line x1="300" y1="132" x2="314" y2="132" stroke="#c9d1d9" stroke-width="0.75" marker-end="url(#head)"/>
+<rect x="314" y="102" width="84" height="60" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="1"/>
+<text x="356" y="115" font-size="10" font-weight="bold" fill="#e6edf3" text-anchor="middle">LIR</text>
+<text x="356" y="128" font-size="8" fill="#e6edf3" text-anchor="middle">legalization</text>
+<text x="356" y="138" font-size="8" fill="#e6edf3" text-anchor="middle">precision</text>
+<text x="356" y="148" font-size="8" fill="#e6edf3" text-anchor="middle">memory plan</text>
+<line x1="258" y1="170" x2="258" y2="182" stroke="#c9d1d9" stroke-width="0.75" marker-end="url(#head)"/>
+<rect x="110" y="182" width="296" height="48" rx="2.5" fill="#30363d" stroke="#c9d1d9" stroke-width="1"/>
+<text x="118" y="194" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Runtime</text>
+<text x="398" y="194" font-size="8" fill="#9198a1" text-anchor="end">rlx-runtime</text>
+<text x="258" y="207" font-size="10" font-weight="bold" fill="#e6edf3" text-anchor="middle">Session · CompiledGraph</text>
+<text x="258" y="221" font-size="8" fill="#e6edf3" text-anchor="middle">device selection · native or portable kernels</text>
+<rect x="6" y="6" width="96" height="224" rx="2.5" fill="#161b22" stroke="#c9d1d9" stroke-width="0.5"/>
+<text x="14" y="18" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Bindings</text>
+<rect x="12" y="24" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="54" y="35" font-size="8" fill="#e6edf3" text-anchor="middle">Python</text>
+<rect x="12" y="44" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="54" y="55" font-size="8" fill="#e6edf3" text-anchor="middle">JavaScript</text>
+<rect x="12" y="64" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="54" y="75" font-size="8" fill="#e6edf3" text-anchor="middle">Swift</text>
+<rect x="12" y="84" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="54" y="95" font-size="8" fill="#e6edf3" text-anchor="middle">C · C++</text>
+<rect x="12" y="104" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="54" y="115" font-size="8" fill="#e6edf3" text-anchor="middle">Go · Java</text>
+<rect x="12" y="124" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="54" y="135" font-size="8" fill="#e6edf3" text-anchor="middle">Kotlin · C#</text>
+<rect x="12" y="144" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="54" y="155" font-size="8" fill="#e6edf3" text-anchor="middle">R · Julia</text>
+<rect x="12" y="164" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="54" y="175" font-size="8" fill="#e6edf3" text-anchor="middle">+ 15 more</text>
+<text x="54" y="221" font-size="8" fill="#9198a1" text-anchor="middle">rlx-bind</text>
+<rect x="414" y="6" width="96" height="224" rx="2.5" fill="#161b22" stroke="#c9d1d9" stroke-width="0.5"/>
+<text x="422" y="18" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Deploy &amp; export</text>
+<rect x="420" y="24" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="462" y="35" font-size="8" fill="#e6edf3" text-anchor="middle">.rlx (bake)</text>
+<rect x="420" y="44" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="462" y="55" font-size="8" fill="#e6edf3" text-anchor="middle">.rlxp package</text>
+<rect x="420" y="64" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="462" y="75" font-size="8" fill="#e6edf3" text-anchor="middle">StableHLO</text>
+<rect x="420" y="84" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="462" y="95" font-size="8" fill="#e6edf3" text-anchor="middle">SystemVerilog</text>
+<rect x="420" y="104" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="462" y="115" font-size="8" fill="#e6edf3" text-anchor="middle">WebAssembly</text>
+<rect x="420" y="124" width="84" height="16" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<text x="462" y="135" font-size="8" fill="#e6edf3" text-anchor="middle">no_std firmware</text>
+<text x="462" y="221" font-size="8" fill="#9198a1" text-anchor="middle">rlx-bake · rlx-pkg</text>
+<line x1="102" y1="206" x2="110" y2="206" stroke="#c9d1d9" stroke-width="0.75" marker-end="url(#head)"/>
+<line x1="406" y1="132" x2="414" y2="132" stroke="#c9d1d9" stroke-width="0.75" marker-end="url(#head)"/>
+<line x1="258" y1="230" x2="258" y2="242" stroke="#c9d1d9" stroke-width="0.75" marker-end="url(#head)"/>
+<rect x="6" y="242" width="504" height="96" rx="2.5" fill="#161b22" stroke="#c9d1d9" stroke-width="0.5"/>
+<text x="14" y="254" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Backends</text>
+<text x="502" y="254" font-size="8" fill="#9198a1" text-anchor="end">native kernels per target</text>
+<rect x="14" y="260" width="116" height="34" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<rect x="14" y="260" width="3" height="34" rx="1" fill="#8b949e" stroke="#8b949e" stroke-width="0.5"/>
+<text x="23" y="273" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">CPU</text>
+<text x="23" y="286" font-size="8" fill="#e6edf3" text-anchor="start">NEON · AVX · BLAS</text>
+<rect x="138" y="260" width="116" height="34" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<rect x="138" y="260" width="3" height="34" rx="1" fill="#8b949e" stroke="#8b949e" stroke-width="0.5"/>
+<text x="147" y="273" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Apple Silicon</text>
+<text x="147" y="286" font-size="8" fill="#e6edf3" text-anchor="start">Metal · MLX · CoreML</text>
+<rect x="262" y="260" width="116" height="34" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<rect x="262" y="260" width="3" height="34" rx="1" fill="#8b949e" stroke="#8b949e" stroke-width="0.5"/>
+<text x="271" y="273" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">NVIDIA</text>
+<text x="271" y="286" font-size="8" fill="#e6edf3" text-anchor="start">CUDA · cuDNN · NCCL</text>
+<rect x="386" y="260" width="116" height="34" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<rect x="386" y="260" width="3" height="34" rx="1" fill="#8b949e" stroke="#8b949e" stroke-width="0.5"/>
+<text x="395" y="273" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">AMD</text>
+<text x="395" y="286" font-size="8" fill="#e6edf3" text-anchor="start">ROCm · XDNA NPU</text>
+<rect x="14" y="298" width="116" height="34" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<rect x="14" y="298" width="3" height="34" rx="1" fill="#8b949e" stroke="#8b949e" stroke-width="0.5"/>
+<text x="23" y="311" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Intel</text>
+<text x="23" y="324" font-size="8" fill="#e6edf3" text-anchor="start">oneAPI Level Zero</text>
+<rect x="138" y="298" width="116" height="34" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<rect x="138" y="298" width="3" height="34" rx="1" fill="#8b949e" stroke="#8b949e" stroke-width="0.5"/>
+<text x="147" y="311" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Google</text>
+<text x="147" y="324" font-size="8" fill="#e6edf3" text-anchor="start">TPU via PJRT</text>
+<rect x="262" y="298" width="116" height="34" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<rect x="262" y="298" width="3" height="34" rx="1" fill="#8b949e" stroke="#8b949e" stroke-width="0.5"/>
+<text x="271" y="311" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Portable GPU &amp; web</text>
+<text x="271" y="324" font-size="8" fill="#e6edf3" text-anchor="start">wgpu · Vulkan · WebGL</text>
+<rect x="386" y="298" width="116" height="34" rx="2.5" fill="#0d1117" stroke="#c9d1d9" stroke-width="0.75"/>
+<rect x="386" y="298" width="3" height="34" rx="1" fill="#8b949e" stroke="#8b949e" stroke-width="0.5"/>
+<text x="395" y="311" font-size="9" font-weight="bold" fill="#e6edf3" text-anchor="start">Edge &amp; accelerators</text>
+<text x="395" y="324" font-size="8" fill="#e6edf3" text-anchor="start">MCU · FPGA · Hexagon</text>
+</g>
+</svg>

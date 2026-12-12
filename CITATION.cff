@@ -20,8 +20,8 @@ url: "https://github.com/MIT-RLX/rlx"
 license:
   - MIT
   - Apache-2.0
-version: "0.2.16"
-date-released: "2026-09-15"
+version: "0.2.20"
+date-released: "2026-12-11"
 keywords:
   - machine learning
   - compiler
@@ -29,3 +29,31 @@ keywords:
   - transformer inference
   - quantization
   - heterogeneous computing
+identifiers:
+  - type: doi
+    value: "10.1109/HPEC72120.2026.11802156"
+    description: "IEEE HPEC 2026 paper"
+  - type: url
+    value: "https://arxiv.org/abs/2609.37916"
+    description: "arXiv preprint"
+preferred-citation:
+  type: conference-paper
+  title: "RLX: A Unified Multi-Backend Tensor Compiler and Distributed Runtime in Rust"
+  authors:
+    - family-names: Hauptmann
+      given-names: Eugene
+      affiliation: MIT
+    - family-names: Kosmyna
+      given-names: Nataliya
+      affiliation: MIT
+  collection-title: "2026 IEEE High Performance Extreme Computing Conference (HPEC)"
+  conference:
+    name: "IEEE High Performance Extreme Computing Conference (HPEC)"
+  publisher:
+    name: IEEE
+  year: 2026
+  month: 9
+  start: 1
+  end: 6
+  doi: "10.1109/HPEC72120.2026.11802156"
+  url: "https://ieeexplore.ieee.org/document/11802156"

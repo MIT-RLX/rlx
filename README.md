@@ -4,6 +4,7 @@
 ![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)
 ![rust](https://img.shields.io/badge/rust-edition%202024-orange)
 [![repo](https://img.shields.io/badge/github-MIT--RLX%2Frlx-black)](https://github.com/MIT-RLX/rlx)
+[![IEEE HPEC 2026](https://img.shields.io/badge/IEEE-HPEC%202026-00629B)](https://ieeexplore.ieee.org/document/11802156)
 [![arXiv](https://img.shields.io/badge/arXiv-2609.37916-b31b1b)](https://arxiv.org/abs/2609.37916)
 
 **RLX is a machine-learning compiler and runtime for inference and training,
@@ -15,7 +16,9 @@ browser, microcontrollers, FPGAs and the Cerebras WSE.
 
 The design, IR and cross-backend benchmarks are described in
 [*RLX: A Unified Multi-Backend Tensor Compiler and Distributed Runtime in
-Rust*](https://arxiv.org/abs/2609.37916) (arXiv:2609.37916).
+Rust*](https://ieeexplore.ieee.org/document/11802156), IEEE High Performance
+Extreme Computing Conference (HPEC) 2026
+([preprint: arXiv:2609.37916](https://arxiv.org/abs/2609.37916)).
 
 [Highlights](#highlights) · [Hardware](#supported-hardware) ·
 [Install](#installation) · [Quickstart](#quickstart) · [Examples](#examples) ·
@@ -404,17 +407,12 @@ Build commands and a side-by-side snippet per language:
 
 ## Architecture
 
-```text
- Graph builders · Tensor DSL · rlx! · ONNX · torch.export · GGUF
-                     │
-               HIR   graph as built                      (rlx-ir)
-                     │
-               MIR   autodiff · vmap · fusion            (rlx-autodiff, rlx-fusion)
-                     │
-               LIR   legalize · precision · memory plan  (rlx-compile)
-                     │
-   Session / CompiledGraph (rlx-runtime) → backend kernels (rlx-cpu, rlx-metal, rlx-cuda, …)
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <img alt="RLX architecture: model sources feed the compiler (HIR, MIR, LIR), which feeds the runtime; the runtime dispatches to CPU, Apple, NVIDIA, AMD, Intel, Google TPU, portable GPU and edge backends. Language bindings drive the runtime; compiled graphs export to deployable formats." src="docs/assets/architecture-light.svg" width="100%">
+  </picture>
+</p>
 
 | Layer | Crates |
 |-------|--------|
@@ -482,8 +480,26 @@ public issue.
 
 ## Citation
 
+If you use RLX in academic work, please cite the
+[IEEE HPEC 2026 paper](https://ieeexplore.ieee.org/document/11802156):
+
 ```bibtex
-@misc{rlx2026,
+@inproceedings{rlx2026,
+  title     = {RLX: A Unified Multi-Backend Tensor Compiler and Distributed Runtime in Rust},
+  author    = {Hauptmann, Eugene and Kosmyna, Nataliya},
+  booktitle = {2026 IEEE High Performance Extreme Computing Conference (HPEC)},
+  year      = {2026},
+  pages     = {1--6},
+  doi       = {10.1109/HPEC72120.2026.11802156},
+  url       = {https://ieeexplore.ieee.org/document/11802156}
+}
+```
+
+The preprint is on arXiv
+([arXiv:2609.37916](https://arxiv.org/abs/2609.37916)):
+
+```bibtex
+@misc{rlx2026arxiv,
   title         = {RLX: A Unified Multi-Backend Tensor Compiler and Distributed Runtime in Rust},
   author        = {Hauptmann, Eugene and Kosmyna, Nataliya},
   year          = {2026},
