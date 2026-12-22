@@ -192,9 +192,34 @@ impl IoSpec {
             row: None,
         };
         // Inputs a `KvAppend` appends to, and the row size along its axis.
+        // A number format reaches the append through layout-only steps that
+        // keep the dims up to the axis: `promote_to_f64` widens with a `Cast`,
+        // and `lower_f64` (double-single, off the CPU) reshapes to a trailing
+        // pair axis and concatenates a constant zero `lo`. The input behind
+        // them still carries the spare row the host leaves unfilled.
         let mut rows: HashMap<rlx_ir::NodeId, usize> = HashMap::new();
         for n in graph.nodes() {
-            if let (Op::KvAppend { axis, .. }, Some(&cache)) = (&n.op, n.inputs.first()) {
+            if let (Op::KvAppend { axis, .. }, Some(&operand)) = (&n.op, n.inputs.first()) {
+                let lead =
+                    |id: rlx_ir::NodeId| graph.shape(id).dims().get(..=*axis).map(<[_]>::to_vec);
+                let mut cache = operand;
+                loop {
+                    let node = graph.node(cache);
+                    let Some(&src) = node.inputs.first() else {
+                        break;
+                    };
+                    let layout = match &node.op {
+                        Op::Cast { .. } | Op::Reshape { .. } => node.inputs.len() == 1,
+                        Op::Concat { .. } => node.inputs[1..]
+                            .iter()
+                            .all(|&i| matches!(graph.node(i).op, Op::Constant { .. })),
+                        _ => false,
+                    };
+                    if !layout || lead(src).is_none() || lead(src) != lead(cache) {
+                        break;
+                    }
+                    cache = src;
+                }
                 let dims = graph.shape(cache).dims();
                 let row = dims.iter().skip(axis + 1).try_fold(1usize, |acc, d| {
                     d.is_static().then(|| acc * d.unwrap_static())
@@ -507,6 +532,81 @@ mod tests {
         assert!(spec.check_inputs([("past_k_0", Some(70))]).is_err());
         // The appended row is an ordinary input.
         assert!(spec.check_inputs([("new_k", Some(8))]).is_err());
+    }
+
+    /// Under `NumberFormat::F64` the cache reaches the append through a
+    /// widening `Cast`; it still takes its filled rows.
+    #[test]
+    fn a_kv_append_cache_behind_a_cast_takes_its_filled_rows() {
+        let mut g = Graph::new("decode");
+        let s = |d: &[usize], t| Shape::new(d, t);
+        let past = g.input("past_k_0", s(&[1, 5, 16], DType::F32));
+        let wide = g.add_node(
+            Op::Cast { to: DType::F64 },
+            vec![past],
+            s(&[1, 5, 16], DType::F64),
+        );
+        let row = g.input("new_k", s(&[1, 1, 16], DType::F64));
+        g.add_node(
+            Op::KvAppend { axis: 1, pos: 4 },
+            vec![wide, row],
+            s(&[1, 5, 16], DType::F64),
+        );
+        let spec = IoSpec::from_graph(&g);
+        for rows in [0, 4, 5] {
+            assert!(spec.check_inputs([("past_k_0", Some(rows * 16))]).is_ok());
+        }
+        assert!(spec.check_inputs([("past_k_0", Some(70))]).is_err());
+    }
+
+    /// Off the CPU, f64 runs as double-single pairs: the f32 cache is
+    /// reshaped to a trailing pair axis and padded with a constant zero `lo`
+    /// before the append. It still takes its filled rows, counted in its own
+    /// (unpaired) row size.
+    #[test]
+    fn a_kv_append_cache_widened_to_pairs_takes_its_filled_rows() {
+        let mut g = Graph::new("decode");
+        let s = |d: &[usize]| Shape::new(d, DType::F32);
+        let past = g.input("past_k_0", s(&[1, 5, 16]));
+        let col = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, 5, 16, 1],
+            },
+            vec![past],
+            s(&[1, 5, 16, 1]),
+        );
+        let zeros = g.add_node(
+            Op::Constant {
+                data: vec![0u8; 80 * 4],
+            },
+            vec![],
+            s(&[1, 5, 16, 1]),
+        );
+        let pairs = g.add_node(Op::Concat { axis: 3 }, vec![col, zeros], s(&[1, 5, 16, 2]));
+        let row = g.input("new_k", s(&[1, 1, 16, 2]));
+        g.add_node(
+            Op::KvAppend { axis: 1, pos: 4 },
+            vec![pairs, row],
+            s(&[1, 5, 16, 2]),
+        );
+        let spec = IoSpec::from_graph(&g);
+        for rows in [0, 4, 5] {
+            assert!(spec.check_inputs([("past_k_0", Some(rows * 16))]).is_ok());
+        }
+        assert!(spec.check_inputs([("past_k_0", Some(70))]).is_err());
+        // A data concat is not layout: its input is checked whole.
+        let mut g = Graph::new("decode");
+        let a = g.input("a", s(&[1, 2, 16]));
+        let b = g.input("b", s(&[1, 3, 16]));
+        let cat = g.add_node(Op::Concat { axis: 1 }, vec![a, b], s(&[1, 5, 16]));
+        let row = g.input("new_k", s(&[1, 1, 16]));
+        g.add_node(
+            Op::KvAppend { axis: 1, pos: 4 },
+            vec![cat, row],
+            s(&[1, 5, 16]),
+        );
+        let spec = IoSpec::from_graph(&g);
+        assert!(spec.check_inputs([("a", Some(16))]).is_err());
     }
 
     #[test]

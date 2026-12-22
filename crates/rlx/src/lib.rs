@@ -229,6 +229,14 @@ pub use rlx_cortexm as cortexm;
 /// synth scripts. See [`rlx-fpga`](https://crates.io/crates/rlx-fpga).
 pub use rlx_fpga as fpga;
 
+#[cfg(feature = "nvrm")]
+/// NVIDIA direct (Linux): a userspace driver over the nvidia.ko resource-manager
+/// ioctls, with no `libcuda` — device objects (`nvrm::rm`), a UVM VA space
+/// with VRAM/sysmem buffers (`nvrm::mem`), and GPFIFO compute channels
+/// (`nvrm::channel`). Doesn't implement `Backend` yet.
+/// See [`rlx-nvrm`](https://crates.io/crates/rlx-nvrm).
+pub use rlx_nvrm as nvrm;
+
 #[cfg(feature = "onnx")]
 /// ONNX Runtime inference for `.onnx` files on RLX [`Device`] backends.
 /// See [`rlx-onnx`](https://crates.io/crates/rlx-onnx).

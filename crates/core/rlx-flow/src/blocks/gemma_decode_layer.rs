@@ -12,7 +12,7 @@ use rlx_ir::{DType, Shape};
 use std::sync::{Arc, Mutex};
 
 use super::kv_cache::append_kv_row;
-use super::{BlockStage, GemmaLayerStyle};
+use super::{BlockStage, GemmaLayerStyle, MoeFfnStage};
 use crate::context::FlowCtx;
 use crate::value::FlowValue;
 
@@ -58,6 +58,9 @@ pub struct GemmaDecodeLayerStage {
     /// stage construction order — the caller drains in the same
     /// order they pushed.
     pub aux_in_out: Option<Arc<Mutex<Vec<rlx_ir::HirNodeId>>>>,
+    /// Gemma 4 MoE layers: the FFN is [`MoeFfnStage`]'s dense + routed pair
+    /// (which loads its own FFN norms) instead of the dense GeGLU.
+    pub moe: Option<MoeFfnStage>,
 }
 
 impl GemmaDecodeLayerStage {
@@ -72,7 +75,14 @@ impl GemmaDecodeLayerStage {
             layer_idx,
             kv_out,
             aux_in_out: None,
+            moe: None,
         }
+    }
+
+    /// Run the FFN as Gemma 4's MoE block (see [`MoeFfnStage`]).
+    pub fn with_moe(mut self, moe: MoeFfnStage) -> Self {
+        self.moe = Some(moe);
+        self
     }
 
     /// Tap the pre-attention-norm layer input into the given sink.
@@ -127,20 +137,27 @@ impl BlockStage for GemmaDecodeLayerStage {
             None
         };
 
+        // The MoE FFN loads its own norms and projections.
+        let dense = self.moe.is_none();
         let pre_ffn_key = if style.sandwich_norms() {
             format!("{lp}.pre_feedforward_layernorm")
         } else {
             format!("{lp}.post_attention_layernorm")
         };
-        let pre_ffn_w = ctx.load_param(&format!("{pre_ffn_key}.weight"), false)?;
-        let pre_ffn_len = norm_len(ctx, pre_ffn_w)?;
-        let pre_ffn_ones = ctx.synth_param(
-            &format!("{pre_ffn_key}.ones"),
-            vec![1.0f32; pre_ffn_len],
-            Shape::new(&[pre_ffn_len], DType::F32),
-        );
+        let pre_ffn = if dense {
+            let w = ctx.load_param(&format!("{pre_ffn_key}.weight"), false)?;
+            let len = norm_len(ctx, w)?;
+            let ones = ctx.synth_param(
+                &format!("{pre_ffn_key}.ones"),
+                vec![1.0f32; len],
+                Shape::new(&[len], DType::F32),
+            );
+            Some((w, ones))
+        } else {
+            None
+        };
 
-        let post_ffn = if style.sandwich_norms() {
+        let post_ffn = if dense && style.sandwich_norms() {
             let post_key = format!("{lp}.post_feedforward_layernorm");
             let w = ctx.load_param(&format!("{post_key}.weight"), false)?;
             let len = norm_len(ctx, w)?;
@@ -162,9 +179,15 @@ impl BlockStage for GemmaDecodeLayerStage {
             Some(ctx.load_matrix(&format!("{lp}.self_attn.v_proj.weight"), true)?)
         };
         let o_w = ctx.load_matrix(&format!("{lp}.self_attn.o_proj.weight"), true)?;
-        let gate_w = ctx.load_matrix(&format!("{lp}.mlp.gate_proj.weight"), true)?;
-        let up_w = ctx.load_matrix(&format!("{lp}.mlp.up_proj.weight"), true)?;
-        let down_w = ctx.load_matrix(&format!("{lp}.mlp.down_proj.weight"), true)?;
+        let mlp = if dense {
+            Some((
+                ctx.load_matrix(&format!("{lp}.mlp.gate_proj.weight"), true)?,
+                ctx.load_matrix(&format!("{lp}.mlp.up_proj.weight"), true)?,
+                ctx.load_matrix(&format!("{lp}.mlp.down_proj.weight"), true)?,
+            ))
+        } else {
+            None
+        };
 
         let head_norms = match style.head_norm(lp, spec.eps) {
             Some(n) => Some(super::self_attn::LoadedHeadNorms::load(
@@ -294,19 +317,26 @@ impl BlockStage for GemmaDecodeLayerStage {
         }
         let post_attn = gb.add(input.id, attn_out);
 
-        let pre_gamma = gb.add(pre_ffn_ones, pre_ffn_w);
-        let mut h = gb.rms_norm(post_attn, pre_gamma, zero_beta, spec.eps);
-        let gate = gb.mm(h, gate_w);
-        let up = gb.mm(h, up_w);
-        let gate_act = gb.gelu_approx(gate);
-        h = gb.mul(gate_act, up);
-        h = gb.mm(h, down_w);
+        let h = match (&self.moe, pre_ffn, mlp) {
+            (Some(moe), _, _) => moe.emit_gemma4_ffn(ctx, post_attn, &spec.hidden_shape)?,
+            (None, Some((pre_w, pre_ones)), Some((gate_w, up_w, down_w))) => {
+                let pre_gamma = gb.add(pre_ones, pre_w);
+                let mut h = gb.rms_norm(post_attn, pre_gamma, zero_beta, spec.eps);
+                let gate = gb.mm(h, gate_w);
+                let up = gb.mm(h, up_w);
+                let gate_act = gb.gelu_approx(gate);
+                h = gb.mul(gate_act, up);
+                h = gb.mm(h, down_w);
+                if let Some((post_w, post_ones)) = post_ffn {
+                    let post_gamma = gb.add(post_ones, post_w);
+                    h = gb.rms_norm(h, post_gamma, zero_beta, spec.eps);
+                }
+                h
+            }
+            _ => unreachable!("the dense FFN weights are loaded exactly when there is no MoE"),
+        };
 
-        if let Some((post_w, post_ones)) = post_ffn {
-            let post_gamma = gb.add(post_ones, post_w);
-            h = gb.rms_norm(h, post_gamma, zero_beta, spec.eps);
-        }
-
+        let mut gb = HirMut::new(ctx.hir());
         let mut out_id = gb.add(post_attn, h);
         if let Some(scalar) = layer_scalar {
             out_id = gb.mul(out_id, scalar);

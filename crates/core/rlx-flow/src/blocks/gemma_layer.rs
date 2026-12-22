@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     GeGluStage, GemmaDecodeLayerSpec, GemmaDecodeLayerStage, GemmaKvTapStage, GemmaRmsNormStage,
-    HeadNormSpec, LayerScaleStage, SelfAttnPrefillSpec,
+    HeadNormSpec, LayerScaleStage, MoeFfnStage, SelfAttnPrefillSpec,
 };
 use crate::layer::LayerStack;
 use crate::stage::FlowStage;
@@ -106,9 +106,22 @@ pub fn gemma_strided_layer_mask(layer: usize, window: usize, stride: usize) -> M
 pub fn gemma_prefill_layer_composed(
     layer_idx: usize,
     style: GemmaLayerStyle,
+    attn: SelfAttnPrefillSpec,
+    eps: f32,
+    kv_sink: Option<Arc<Mutex<Vec<rlx_ir::HirNodeId>>>>,
+) -> FlowStage {
+    gemma_prefill_layer(layer_idx, style, attn, eps, kv_sink, None)
+}
+
+/// One prefill block; `moe` swaps the dense FFN for Gemma 4's dense + routed
+/// pair ([`MoeFfnStage`]), which carries its own pre/post FFN norms.
+fn gemma_prefill_layer(
+    layer_idx: usize,
+    style: GemmaLayerStyle,
     mut attn: SelfAttnPrefillSpec,
     eps: f32,
     kv_sink: Option<Arc<Mutex<Vec<rlx_ir::HirNodeId>>>>,
+    moe: Option<MoeFfnStage>,
 ) -> FlowStage {
     let prefix = format!("model.layers.{layer_idx}");
     if attn.head_norm.is_none() {
@@ -155,25 +168,10 @@ pub fn gemma_prefill_layer_composed(
     }
     stack = stack.residual_add().residual_save();
 
-    stack = if style.sandwich_norms() {
-        stack.stage(FlowStage::GemmaRmsNorm(GemmaRmsNormStage::hf_layer(
-            format!("{prefix}.pre_feedforward_layernorm"),
-            eps,
-        )))
+    if let Some(moe) = moe {
+        stack = stack.stage(FlowStage::GemmaMoeFfn(moe.with_eps(eps)));
     } else {
-        stack.stage(FlowStage::GemmaRmsNorm(GemmaRmsNormStage::hf_layer(
-            format!("{prefix}.post_attention_layernorm"),
-            eps,
-        )))
-    };
-
-    stack = stack.stage(FlowStage::GeGlu(GeGluStage::hf_mlp(&prefix)));
-
-    if style.sandwich_norms() {
-        stack = stack.stage(FlowStage::GemmaRmsNorm(GemmaRmsNormStage::hf_layer(
-            format!("{prefix}.post_feedforward_layernorm"),
-            eps,
-        )));
+        stack = gemma_dense_ffn(stack, style, &prefix, eps);
     }
 
     stack = stack.residual_add();
@@ -188,29 +186,62 @@ pub fn gemma_prefill_layer_composed(
     stack.build()
 }
 
-/// MoE placeholder — dense Gemma paths use [`gemma_prefill_layer_composed`].
+/// The dense FFN: pre-norm, GeGLU `mlp`, and (sandwich styles) post-norm.
+fn gemma_dense_ffn(
+    mut stack: LayerStack,
+    style: GemmaLayerStyle,
+    prefix: &str,
+    eps: f32,
+) -> LayerStack {
+    stack = if style.sandwich_norms() {
+        stack.stage(FlowStage::GemmaRmsNorm(GemmaRmsNormStage::hf_layer(
+            format!("{prefix}.pre_feedforward_layernorm"),
+            eps,
+        )))
+    } else {
+        stack.stage(FlowStage::GemmaRmsNorm(GemmaRmsNormStage::hf_layer(
+            format!("{prefix}.post_attention_layernorm"),
+            eps,
+        )))
+    };
+
+    stack = stack.stage(FlowStage::GeGlu(GeGluStage::hf_mlp(prefix)));
+
+    if style.sandwich_norms() {
+        stack = stack.stage(FlowStage::GemmaRmsNorm(GemmaRmsNormStage::hf_layer(
+            format!("{prefix}.post_feedforward_layernorm"),
+            eps,
+        )));
+    }
+    stack
+}
+
+/// Composed Gemma 4 MoE prefill block (`enable_moe_block`): attention as in
+/// [`gemma_prefill_layer_composed`], then [`MoeFfnStage`].
 pub fn gemma_moe_prefill_layer_composed(
     layer_idx: usize,
     style: GemmaLayerStyle,
     attn: SelfAttnPrefillSpec,
     eps: f32,
     kv_sink: Option<Arc<Mutex<Vec<rlx_ir::HirNodeId>>>>,
-    _moe: super::MoeFfnStage,
+    moe: MoeFfnStage,
 ) -> FlowStage {
-    gemma_prefill_layer_composed(layer_idx, style, attn, eps, kv_sink)
+    gemma_prefill_layer(layer_idx, style, attn, eps, kv_sink, Some(moe))
 }
 
+/// The decode counterpart of [`gemma_moe_prefill_layer_composed`].
 pub fn gemma_moe_decode_layer_composed(
     layer_idx: usize,
     spec: GemmaDecodeLayerSpec,
     kv_out: Arc<Mutex<Vec<rlx_ir::HirNodeId>>>,
-    _moe: super::MoeFfnStage,
+    moe: MoeFfnStage,
 ) -> FlowStage {
+    let eps = spec.eps;
     FlowStage::Named {
         name: format!("layer{layer_idx}"),
-        inner: Arc::new(FlowStage::GemmaDecodeLayer(GemmaDecodeLayerStage::layer(
-            layer_idx, spec, kv_out,
-        ))),
+        inner: Arc::new(FlowStage::GemmaDecodeLayer(
+            GemmaDecodeLayerStage::layer(layer_idx, spec, kv_out).with_moe(moe.with_eps(eps)),
+        )),
     }
 }
 

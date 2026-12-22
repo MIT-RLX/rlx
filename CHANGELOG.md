@@ -23,6 +23,30 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ## [Unreleased]
 
+### Fixed
+
+- **f64 serving loops (`prefill_logits` → `decode_logits`) under
+  `NumberFormat::F64` / `F64x2`, and any decode loop on MLX.** A decode step's
+  KV cache declares a spare row for `Op::KvAppend` and is fed only the rows it
+  holds; three places got that or the f64 boundary wrong:
+  - `rlx-runtime` input check: found such caches only as the append's first
+    operand, so `promote_to_f64`'s widening `Cast` (CPU) and `lower_f64`'s
+    reshape + zero-`lo` concat (GPUs) hid them and the first decode step
+    panicked (`past_k_0 got 1024 values; its shape [1, 2, 1024] holds 2048`).
+    Layout-only steps that keep the dims up to the append axis are now looked
+    through.
+  - `rlx-mlx`: required every input leaf at its full size, so the f32 Qwen3
+    runner could not decode on MLX at all. A short *input* feed (already
+    admitted by the runtime check only for such caches) is zero-padded, plain
+    and typed; params must still match.
+  - `rlx-runtime` double-single runs: every input went to `run_typed` labelled
+    F32, so MLX refused I32 token ids. Inputs not on the df boundary now go in
+    their declared dtype.
+
+  Qwen3-0.6B serving vs a float64 reference: CPU and MLX f64 1.7e-6 (f32
+  3e-4). Metal still runs f32 and f64 alike at ~1e-2 (prefill 8e-2) while its
+  whole-sequence graph reaches 1e-7 — a separate, open issue.
+
 ## [0.2.20] — 2026-12-11
 
 ### Added

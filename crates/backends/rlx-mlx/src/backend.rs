@@ -1276,7 +1276,7 @@ impl MlxExecutable {
         // cache seq extent in a dynamic-past decode graph) from the bound data
         // length so a GPU-resident K/V handle can bind without a static seq.
         let shape = self.input_shape_resolved(name, data.len())?;
-        let data = lower::broadcast_leaf_data(name, data, &shape)?;
+        let data = lower::broadcast_leaf_data(name, data, &shape, true)?;
         let arr = Array::from_f32_slice(data.as_ref(), &shape, DType::F32)?;
         self.gpu_handles.insert(name.to_string(), arr);
         // A carried state (`GatedDeltaNet { carry_state }`) is updated in place

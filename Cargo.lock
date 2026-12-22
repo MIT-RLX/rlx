@@ -5127,6 +5127,7 @@ dependencies = [
  "rlx-ir",
  "rlx-linalg",
  "rlx-macros",
+ "rlx-nvrm",
  "rlx-onnx",
  "rlx-opt",
  "rlx-optim",
@@ -5867,6 +5868,14 @@ version = "0.2.20"
 dependencies = [
  "rlx-linux-ref",
  "serde_json",
+]
+
+[[package]]
+name = "rlx-nvrm"
+version = "0.2.20"
+dependencies = [
+ "libc",
+ "rlx-ir",
 ]
 
 [[package]]

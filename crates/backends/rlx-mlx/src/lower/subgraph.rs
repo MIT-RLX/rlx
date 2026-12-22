@@ -79,10 +79,14 @@ pub fn expand_leaf_env(
 
 /// Expand scalar host buffers to match a batched graph leaf when vmap
 /// left a shared `[1]` binding but the lifted node is `[B, …]`.
+///
+/// `input`: the leaf is a graph input, which may be fed short (see below);
+/// a param must match.
 pub(crate) fn broadcast_leaf_data<'a>(
     name: &str,
     data: &'a [f32],
     shape: &[usize],
+    input: bool,
 ) -> Result<Cow<'a, [f32]>, MlxError> {
     let product: usize = shape.iter().product();
     if data.len() == product {
@@ -90,6 +94,16 @@ pub(crate) fn broadcast_leaf_data<'a>(
     }
     if data.len() == 1 && product > 1 {
         return Ok(Cow::Owned(vec![data[0]; product]));
+    }
+    // A decode step's KV cache declares a spare row for `KvAppend` to write in
+    // place and is fed only the rows it holds (`rlx_flow::blocks::
+    // kv_spare_rows`); `CompiledGraph::run` admits a short feed for exactly
+    // those inputs (`io_check`) and rejects any other. MLX has no in-place
+    // append, so the rows past the feed are zeros the append overwrites.
+    if input && data.len() < product {
+        let mut full = data.to_vec();
+        full.resize(product, 0.0);
+        return Ok(Cow::Owned(full));
     }
     Err(MlxError(format!(
         "leaf '{name}': host len {} != shape {shape:?} product {product}",
@@ -183,12 +197,19 @@ fn build_leaf_inner(
                         bytes.len()
                     );
                 }
+                // A short feed is a KV cache's filled rows; see
+                // `broadcast_leaf_data`.
+                if bytes.len() < want && bytes.len().is_multiple_of(dt.size_bytes().max(1)) {
+                    let mut full = bytes.clone();
+                    full.resize(want, 0);
+                    return Array::from_bytes(&full, &shape, dtype);
+                }
                 return Array::from_bytes(bytes, &shape, dtype);
             }
             let data = inputs
                 .get(name)
                 .ok_or_else(|| MlxError(format!("missing input '{name}'")))?;
-            let data = broadcast_leaf_data(name, data, &shape)?;
+            let data = broadcast_leaf_data(name, data, &shape, true)?;
             Array::from_f32_slice(data.as_ref(), &shape, dtype)
         }
         Op::Param { name } => {
@@ -242,7 +263,7 @@ fn build_leaf_inner(
             {
                 return unsafe { Array::from_f32_slice_view(data, &shape) };
             }
-            let data = broadcast_leaf_data(name, data, &shape)?;
+            let data = broadcast_leaf_data(name, data, &shape, false)?;
             Array::from_f32_slice(data.as_ref(), &shape, dtype)
         }
         Op::Constant { data } => {
@@ -378,4 +399,34 @@ pub fn lower_subgraph(
     }
 
     lower_with_env(sub, sub_env, parent_params, parent_params_typed, rng, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::broadcast_leaf_data;
+
+    /// An input fed short (a KV cache's filled rows) is zero-padded; a param
+    /// must match, and a feed past the shape is an error either way.
+    #[test]
+    fn short_inputs_pad_and_short_params_do_not() {
+        let rows = [1.0f32, 2.0, 3.0, 4.0];
+        let padded = broadcast_leaf_data("past_k_0", &rows, &[1, 3, 2], true).unwrap();
+        assert_eq!(padded.as_ref(), &[1.0, 2.0, 3.0, 4.0, 0.0, 0.0]);
+        assert!(broadcast_leaf_data("w", &rows, &[1, 3, 2], false).is_err());
+        assert!(broadcast_leaf_data("x", &[0.0; 8], &[1, 3, 2], true).is_err());
+        // Exact and scalar-broadcast feeds are unchanged.
+        let exact = [0.5f32; 6];
+        assert_eq!(
+            broadcast_leaf_data("x", &exact, &[2, 3], false)
+                .unwrap()
+                .as_ref(),
+            &exact
+        );
+        assert_eq!(
+            broadcast_leaf_data("x", &[7.0], &[3], false)
+                .unwrap()
+                .as_ref(),
+            &[7.0; 3]
+        );
+    }
 }

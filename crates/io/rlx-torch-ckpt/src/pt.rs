@@ -24,7 +24,7 @@ use anyhow::{Context, Result, anyhow};
 use crate::archive::{Seekable, ZipEntry, list_zip, prepare_seekable};
 use crate::dtype::DType;
 use crate::pickle::TensorMeta;
-use crate::{index_torch_zip, read_torch_tensor, read_torch_tensor_from};
+use crate::{index_torch_zip, read_torch_rows_from, read_torch_tensor, read_torch_tensor_from};
 
 /// A tensor materialized from a `.pt` checkpoint as contiguous f32.
 #[derive(Debug, Clone)]
@@ -181,6 +181,38 @@ impl PtModel {
     /// On-disk dtype of a tensor without reading its data.
     pub fn dtype_of(&self, name: &str) -> Option<DType> {
         self.tensors.get(name).map(|t| t.dtype)
+    }
+
+    /// Rows `rows` of 2-D tensor `name`, as f32 (`rows.len() × cols`), each
+    /// read on its own — a lookup into a table too large to load whole.
+    pub fn read_rows(&self, name: &str, rows: &[usize]) -> Result<Vec<f32>> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("no tensor named {name:?}"))?;
+        match &self.store {
+            Store::Zip { source, entries } => {
+                read_torch_rows_from(&mut File::open(source.path())?, meta, entries, rows)
+            }
+            Store::Bytes { data, entries } => read_torch_rows_from(
+                &mut std::io::Cursor::new(data.as_slice()),
+                meta,
+                entries,
+                rows,
+            ),
+            Store::Legacy(_) => {
+                let t = self.tensor(name)?;
+                let cols = t.shape.get(1).copied().unwrap_or(0);
+                rows.iter()
+                    .map(|&r| {
+                        t.data
+                            .get(r * cols..(r + 1) * cols)
+                            .ok_or_else(|| anyhow!("{name}: row {r} out of range"))
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .map(|v| v.concat())
+            }
+        }
     }
 
     /// Read one tensor and materialize it as contiguous f32.

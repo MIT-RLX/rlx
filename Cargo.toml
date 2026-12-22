@@ -35,6 +35,7 @@ members = [
     "crates/backends/rlx-xdna",        # AMD XDNA / Ryzen AI NPU (amdxdna) — Device::Xdna detection + AIE seam
     "crates/backends/rlx-tpu",         # Google TPU via libtpu's PJRT plugin (no Python)
     "crates/backends/rlx-egpu",        # External GPU over USB4/TB on Apple Silicon — IOKit PCI discovery + PCIDriverKit transport
+    "crates/backends/rlx-nvrm",        # NVIDIA direct: RM ioctls on nvidia.ko, no libcuda (userspace driver)
 
     # Microcontroller backend
     "crates/backends/rlx-cortexm",     # ARMv7E-M (Cortex-M4/M7) INT8 kernels — nRF52840 etc.
@@ -313,6 +314,7 @@ rlx-webgl = { path = "crates/backends/rlx-webgl", version = "0.2.20" }
 rlx-wgpu = { path = "crates/backends/rlx-wgpu", version = "0.2.20" }
 rlx-xdna = { path = "crates/backends/rlx-xdna", version = "0.2.20" }
 rlx-egpu = { path = "crates/backends/rlx-egpu", version = "0.2.20" }
+rlx-nvrm = { path = "crates/backends/rlx-nvrm", version = "0.2.20" }
 rlxsl = { path = "crates/tooling/rlxsl", version = "0.2.20" }
 rlx-shader = { path = "crates/io/rlx-shader", version = "0.2.20" }
 

@@ -71,7 +71,58 @@ fn walk(entries: &[(Value, Value)], prefix: &str, out: &mut BTreeMap<String, Ten
                 out.insert(path, t.clone());
             }
             Value::Dict(d) => walk(&d.borrow(), &path, out),
+            // A list or tuple of state dicts (or tensors), e.g. one per
+            // module: its items are keyed by index, `name.0.weight`.
+            Value::List(l) => walk(&indexed(l.borrow().iter()), &path, out),
+            Value::Tuple(t) => walk(&indexed(t.iter()), &path, out),
             _ => {}
         }
+    }
+}
+
+/// Sequence items as `(index, item)` entries for [`walk`].
+fn indexed<'a>(items: impl Iterator<Item = &'a Value>) -> Vec<(Value, Value)> {
+    items
+        .enumerate()
+        .map(|(i, v)| (Value::Int(i as i64), v.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dtype::DType;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn tensor() -> Value {
+        Value::Tensor(TensorMeta {
+            storage_key: "0".into(),
+            dtype: DType::F32,
+            shape: vec![2],
+            stride: vec![1],
+            offset: 0,
+        })
+    }
+
+    fn dict(items: Vec<(&str, Value)>) -> Value {
+        Value::Dict(Rc::new(RefCell::new(
+            items
+                .into_iter()
+                .map(|(k, v)| (Value::Str(Rc::from(k)), v))
+                .collect(),
+        )))
+    }
+
+    /// A list of state dicts (one per module) is walked with index keys.
+    #[test]
+    fn lists_of_state_dicts_are_walked_by_index() {
+        let list = Value::List(Rc::new(RefCell::new(vec![
+            dict(vec![("w", tensor())]),
+            dict(vec![("w", tensor()), ("b", tensor())]),
+        ])));
+        let root = dict(vec![("configs", Value::None), ("dense", list)]);
+        let names: Vec<String> = collect_state_dict(&root).unwrap().into_keys().collect();
+        assert_eq!(names, vec!["dense.0.w", "dense.1.b", "dense.1.w"]);
     }
 }

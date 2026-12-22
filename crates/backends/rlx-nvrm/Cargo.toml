@@ -1,0 +1,37 @@
+[package]
+name = "rlx-nvrm"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description = "NVIDIA direct backend for RLX — userspace driver over the nvidia.ko resource-manager ioctls, no libcuda."
+authors.workspace      = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+readme                 = "README.md"
+repository.workspace   = true
+documentation.workspace = true
+# No build script, no CUDA toolkit, no libcuda. The only runtime requirement is
+# the NVIDIA kernel module (`/dev/nvidiactl`, `/dev/nvidia<N>`); everything above
+# it — client/device objects, memory, channels, launches — is this crate.
+
+[features]
+default = []
+
+[dependencies]
+# For the (currently empty) `SUPPORTED_OPS` claim the legalizer consults.
+rlx-ir = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# open/ioctl on the NVIDIA character devices.
+libc = "0.2"
+
+[lints]
+workspace = true
+
+[[example]]
+name = "nvrm_probe"
+
+[package.metadata.docs.rs]
+rustdoc-args   = ["--cfg", "docsrs"]
+all-features   = false

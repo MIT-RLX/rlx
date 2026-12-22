@@ -94,6 +94,10 @@ distributed = ["dep:rlx-collectives"]
 # kernels / codegen surface without a separate dep entry.
 cortexm = ["dep:rlx-cortexm"]
 fpga    = ["dep:rlx-fpga", "rlx-runtime/fpga"]
+# NVIDIA direct (Linux): userspace driver over the nvidia.ko RM ioctls, no
+# libcuda. Device / memory / channel layers only — no `Backend` yet, so this
+# exposes `rlx::nvrm` without registering a `Device`.
+nvrm    = ["dep:rlx-nvrm"]
 # ONNX Runtime — run `.onnx` models on RLX Device backends (ORT EPs).
 # Enable GPU EPs with e.g. `--features onnx,cuda` or `onnx,metal`.
 onnx    = ["dep:rlx-onnx", "rlx-onnx/native", "rlx-onnx/cuda", "rlx-onnx/metal", "rlx-onnx/mlx", "rlx-onnx/gpu", "rlx-onnx/rocm"]
@@ -142,6 +146,7 @@ rlx-optim   = { workspace = true, optional = true }
 # kernels (the `std` feature) when re-exported from the prelude.
 rlx-cortexm = { path = "../backends/rlx-cortexm", version = "0.2.20", optional = true, default-features = false, features = ["std"] }
 rlx-fpga    = { workspace = true, optional = true }
+rlx-nvrm    = { workspace = true, optional = true }
 rlx-onnx    = { path = "../io/rlx-onnx", version = "0.2.20", optional = true, default-features = true }
 # `rlx::Result` / `rlx::Error` type aliases. Every workspace crate
 # already pulls anyhow in transitively (rlx-runtime, rlx-gguf), so this

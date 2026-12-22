@@ -171,6 +171,41 @@ pub fn read_torch_tensor_from<R: std::io::Read + std::io::Seek>(
     storage::gather(meta, &storage_f32)
 }
 
+/// Rows `rows` of a contiguous row-major 2-D tensor, as f32, each read as
+/// just its byte range — for embedding tables too large to load whole.
+/// Needs a STORED (uncompressed) storage entry, which `torch.save` writes.
+pub fn read_torch_rows_from<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    meta: &TensorMeta,
+    storages: &HashMap<String, ZipEntry>,
+    rows: &[usize],
+) -> Result<Vec<f32>> {
+    let entry = storages
+        .get(&meta.storage_key)
+        .ok_or_else(|| anyhow!("missing storage {:?}", meta.storage_key))?;
+    let [n, cols] = meta.shape[..] else {
+        bail!("row reads need a 2-D tensor, got shape {:?}", meta.shape);
+    };
+    if !storage::is_contiguous(&meta.shape, &meta.stride) {
+        bail!(
+            "row reads need a contiguous tensor (stride {:?})",
+            meta.stride
+        );
+    }
+    let w = meta.dtype.size();
+    let mut raw = vec![0u8; cols * w];
+    let mut out = Vec::with_capacity(rows.len() * cols);
+    for &r in rows {
+        if r >= n {
+            bail!("row {r} past the tensor's {n} rows");
+        }
+        let start = (meta.offset + r * cols) * w;
+        archive::read_zip_range_into(reader, entry, start as u64, &mut raw)?;
+        out.extend(meta.dtype.decode_f32(&raw));
+    }
+    Ok(out)
+}
+
 /// The common case — a contiguous row-major view of a STORED storage — read
 /// as just the view's byte range, in one copy: an f32 view on a little-endian
 /// host is read straight into the output, any other dtype decoded from the
@@ -285,5 +320,36 @@ mod tests {
         assert!(read_torch_tensor_from(&mut Cursor::new(&buf), &m, &entries).is_err());
         let huge = meta(DType::F32, &[usize::MAX, 2], &[2, 1], 0);
         assert!(read_torch_tensor_from(&mut Cursor::new(&buf), &huge, &entries).is_err());
+    }
+
+    /// Row reads equal the matching rows of a whole read, offset views and
+    /// half dtypes included; a row past the end and a transposed view are
+    /// refused rather than read wrong.
+    #[test]
+    fn row_reads_match_whole_reads() {
+        let vals: Vec<f32> = (0..12).map(|i| i as f32 * 0.5 - 2.0).collect();
+        for dtype in [DType::F32, DType::F16] {
+            let (buf, entries) = storage(dtype, &vals);
+            for m in [
+                meta(dtype, &[3, 4], &[4, 1], 0),
+                meta(dtype, &[2, 4], &[4, 1], 4),
+            ] {
+                let whole = read_torch_tensor_from(&mut Cursor::new(&buf), &m, &entries).unwrap();
+                let rows = [m.shape[0] - 1, 0];
+                let got =
+                    read_torch_rows_from(&mut Cursor::new(&buf), &m, &entries, &rows).unwrap();
+                let want: Vec<f32> = rows
+                    .iter()
+                    .flat_map(|&r| whole[r * 4..r * 4 + 4].to_vec())
+                    .collect();
+                assert_eq!(got, want, "{dtype:?} {m:?}");
+                assert!(
+                    read_torch_rows_from(&mut Cursor::new(&buf), &m, &entries, &[m.shape[0]])
+                        .is_err()
+                );
+            }
+            let t = meta(dtype, &[4, 3], &[1, 4], 0);
+            assert!(read_torch_rows_from(&mut Cursor::new(&buf), &t, &entries, &[0]).is_err());
+        }
     }
 }

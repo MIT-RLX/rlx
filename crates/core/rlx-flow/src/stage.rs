@@ -123,6 +123,8 @@ pub enum FlowStage {
     GemmaKvTap(GemmaKvTapStage),
     /// Gemma GeGLU FFN.
     GeGlu(GeGluStage),
+    /// Gemma 4 MoE FFN: dense GeGLU and routed experts side by side.
+    GemmaMoeFfn(crate::blocks::MoeFfnStage),
     /// SPDNet BiMap bilinear mapping (`Y = W·X·Wᵀ`).
     BiMap(BiMapStage),
     /// SPDNet ReEig eigenvalue-rectification nonlinearity.
@@ -346,6 +348,10 @@ impl FlowStage {
             }
             FlowStage::GeGlu(s) => {
                 let input = input.ok_or_else(|| anyhow::anyhow!("GeGlu requires input"))?;
+                s.emit(ctx, input)
+            }
+            FlowStage::GemmaMoeFfn(s) => {
+                let input = input.ok_or_else(|| anyhow::anyhow!("GemmaMoeFfn requires input"))?;
                 s.emit(ctx, input)
             }
             FlowStage::BiMap(s) => {

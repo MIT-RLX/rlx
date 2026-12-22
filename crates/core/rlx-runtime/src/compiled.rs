@@ -599,13 +599,23 @@ impl CompiledGraph {
     /// on the plain paths (the dataflow and narrowed paths still panic).
     fn try_run_untapped(&mut self, inputs: &[(&str, &[f32])]) -> Result<Vec<Vec<f32>>, String> {
         if self.df.is_some() {
-            let bytes: Vec<(&str, Vec<u8>)> = inputs
+            // A double-single input goes in as f32 for `run_df` to pair; any
+            // other input in its declared dtype, as the plain `run` path's
+            // backends convert it (`run_typed` takes the dtype as given, and
+            // MLX refuses an I32 token-id input labelled F32).
+            let bytes: Vec<(&str, Vec<u8>, rlx_ir::DType)> = inputs
                 .iter()
-                .map(|(n, v)| (*n, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+                .map(|(n, v)| {
+                    let dt = match self.io_dtypes.get(*n) {
+                        Some(&dt) if !self.df_input(n) => dt,
+                        _ => rlx_ir::DType::F32,
+                    };
+                    (*n, crate::backend::narrow_f32_to_bytes(v, dt), dt)
+                })
                 .collect();
             let typed: Vec<(&str, &[u8], rlx_ir::DType)> = bytes
                 .iter()
-                .map(|(n, b)| (*n, b.as_slice(), rlx_ir::DType::F32))
+                .map(|(n, b, dt)| (*n, b.as_slice(), *dt))
                 .collect();
             return Ok(self
                 .run_df(&typed)
