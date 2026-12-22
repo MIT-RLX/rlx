@@ -1277,7 +1277,9 @@ pub(crate) fn dlasda(
         let nr = ndimr[i1];
         let nlf = ic - nl;
         let nrf = ic + 1;
-        let mut idxqi = nlf - 2; // IDXQ + NLF - 2 (1-based offset into IDXQ) → 0-based base
+        // IDXQ + NLF - 2 (1-based offset into IDXQ) → 0-based base; -1 when
+        // NLF = 1, so it wraps until the loop's jj ≥ 1 is added back
+        let mut idxqi = nlf.wrapping_sub(2);
         let mut vfi = nlf - 1;
         let mut vli = nlf - 1;
         let mut sqrei = 1;
@@ -1318,10 +1320,10 @@ pub(crate) fn dlasda(
             return info;
         }
         for jj in 1..=nl {
-            idxq[idxqi + jj] = jj;
+            idxq[idxqi.wrapping_add(jj)] = jj;
         }
         sqrei = if i == nd && sqre == 0 { 0 } else { 1 };
-        idxqi += nlp1;
+        idxqi = idxqi.wrapping_add(nlp1);
         vfi += nlp1;
         vli += nlp1;
         let nrp1 = nr + sqrei;
