@@ -145,49 +145,139 @@ impl Arena {
         self.dtypes.get(&id).copied().unwrap_or(DType::F32)
     }
 
+    /// Host pointer to `bytes` bytes starting `rel` bytes into `id`'s slot.
+    ///
+    /// `offsets`, `element_counts`, `dtypes` and `buffer` are public, so the
+    /// unsafe accessors below cannot assume they describe a region inside the
+    /// buffer. Every one of them goes through here: the range is checked
+    /// against the Metal buffer's own `length()` (not the public `size_bytes`)
+    /// and the start against `align`, in release builds too.
+    ///
+    /// # Panics
+    /// If `id` has no slot, the buffer has no host mapping, the range
+    /// overflows or ends past the buffer, or the start is not `align`-aligned.
+    #[track_caller]
+    fn region_ptr(&self, id: NodeId, rel: usize, bytes: usize, align: usize) -> *mut u8 {
+        let base = self.buffer.contents() as *mut u8;
+        let buf_len = usize::try_from(self.buffer.length()).unwrap_or(usize::MAX);
+        let start = self.byte_offset(id).checked_add(rel);
+        let end = start.and_then(|s| s.checked_add(bytes));
+        match (start, end) {
+            (Some(start), Some(end))
+                if !base.is_null()
+                    && end <= buf_len
+                    && (base as usize).wrapping_add(start) % align.max(1) == 0 =>
+            {
+                // SAFETY: `start..end` lies inside the live host mapping.
+                unsafe { base.add(start) }
+            }
+            _ => panic!(
+                "rlx-metal arena: node {id:?} region (offset {:?} + {rel}, {bytes} bytes, \
+                 align {align}) is outside the {buf_len}-byte buffer",
+                self.offsets.get(&id)
+            ),
+        }
+    }
+
+    /// f32 lanes in `id`'s slot: `element_counts`, capped at the slot's byte
+    /// size. For a non-F32 node `element_counts` is in native-width elements
+    /// (2× the lanes for BF16/F16), so taking it as an f32 count overran the
+    /// slot when a release build reached the f32 views below with one.
+    fn f32_lanes(&self, id: NodeId) -> usize {
+        let len = *self.element_counts.get(&id).unwrap_or(&0);
+        match self.slot_bytes.get(&id) {
+            Some(&b) => len.min(b / 4),
+            None => len.min(len.saturating_mul(self.dtype(id).size_bytes()) / 4),
+        }
+    }
+
     /// Get a CPU-side mutable slice for the node's region as f32. Only valid
     /// when the node's dtype is F32 (debug-asserted).
     pub fn slice_mut(&mut self, id: NodeId) -> &mut [f32] {
         debug_assert_eq!(self.dtype(id), DType::F32);
-        let off = self.byte_offset(id);
-        let len = *self.element_counts.get(&id).unwrap_or(&0);
-        unsafe {
-            let ptr = self.buffer.contents() as *mut u8;
-            std::slice::from_raw_parts_mut(ptr.add(off).aligned_cast::<f32>(), len)
-        }
+        let len = self.f32_lanes(id);
+        let bytes = len.checked_mul(4).expect("arena slice length overflow");
+        let ptr = self.region_ptr(id, 0, bytes, align_of::<f32>());
+        unsafe { std::slice::from_raw_parts_mut(ptr.aligned_cast::<f32>(), len) }
     }
 
     pub fn slice(&self, id: NodeId) -> &[f32] {
         debug_assert_eq!(self.dtype(id), DType::F32);
-        let off = self.byte_offset(id);
-        let len = *self.element_counts.get(&id).unwrap_or(&0);
-        unsafe {
-            let ptr = self.buffer.contents() as *const u8;
-            std::slice::from_raw_parts(ptr.add(off).aligned_cast::<f32>(), len)
-        }
+        let len = self.f32_lanes(id);
+        let bytes = len.checked_mul(4).expect("arena slice length overflow");
+        let ptr = self.region_ptr(id, 0, bytes, align_of::<f32>()) as *const u8;
+        unsafe { std::slice::from_raw_parts(ptr.aligned_cast::<f32>(), len) }
     }
 
-    /// Read the node's data as f32 regardless of native precision (converts
-    /// f16 → f32 on the fly). Used at graph output boundary.
+    /// Read the node's data as f32 regardless of native precision. Used at
+    /// graph output boundary.
+    ///
+    /// Every dtype decodes the way [`Self::write_from_f32`] encodes it (and
+    /// as the CPU backend's `read_as_f32` does): integers numerically, not
+    /// their bits reinterpreted as f32. Integer activations Metal computes on
+    /// are widened to F32 at compile, so a slot still typed I32/U32/I64 holds
+    /// true integers. A sub-4-byte dtype stored PACKED at its native width is decoded the
+    /// way [`Self::write_from_f32`] encodes it. One stored WIDENED to 4 B is
+    /// read as f32 lanes, bounded by the slot: its `element_counts` is the
+    /// capacity at the native width (2× the lanes for BF16), and reading that
+    /// many f32 lanes ran past the slot into its neighbour.
     pub fn read_as_f32(&self, id: NodeId) -> Vec<f32> {
         let dt = self.dtype(id);
-        let off = self.byte_offset(id);
         let len = *self.element_counts.get(&id).unwrap_or(&0);
+        let width = dt.size_bytes().max(1);
+        let packed_narrow = width < 4 && self.bytes_per_elem(id) == width;
+        // (values read, bytes per value) for the arm taken below.
+        let (count, elem_bytes) = match dt {
+            DType::F16 => (len, 2),
+            // f32 lanes: C64 = 2, C128 = 4, F64 = 2 per element (the
+            // `write_from_f32` / `output_slots` host convention).
+            DType::C64 | DType::C128 | DType::F64 => (len.saturating_mul(width / 4), 4),
+            DType::I32 | DType::U32 => (len, 4),
+            DType::I64 => (len, 8),
+            DType::BF16 | DType::I16 | DType::I8 | DType::U8 | DType::Bool if packed_narrow => {
+                (len, width)
+            }
+            _ => (self.f32_lanes(id), 4),
+        };
+        let read_bytes = count
+            .checked_mul(elem_bytes)
+            .expect("arena read length overflow");
+        let base = self.region_ptr(id, 0, read_bytes, elem_bytes) as *const u8;
         unsafe {
-            let base = (self.buffer.contents() as *const u8).add(off);
             match dt {
-                DType::F32 => std::slice::from_raw_parts(base.aligned_cast::<f32>(), len).to_vec(),
                 DType::F16 => {
-                    let src = std::slice::from_raw_parts(base.aligned_cast::<half::f16>(), len);
+                    let src = std::slice::from_raw_parts(base.aligned_cast::<half::f16>(), count);
                     src.iter().map(|h| h.to_f32()).collect()
                 }
-                // Host f32-lane interface for interleaved complex storage:
-                // C64 = 2 lanes/elem, C128 = 4 lanes/elem.
-                DType::C64 | DType::C128 => {
-                    let lanes = len * (dt.size_bytes() / 4).max(1);
-                    std::slice::from_raw_parts(base.aligned_cast::<f32>(), lanes).to_vec()
+                DType::BF16 if packed_narrow => {
+                    let src = std::slice::from_raw_parts(base.aligned_cast::<half::bf16>(), count);
+                    src.iter().map(|h| h.to_f32()).collect()
                 }
-                _ => std::slice::from_raw_parts(base.aligned_cast::<f32>(), len).to_vec(),
+                DType::I16 if packed_narrow => {
+                    let src = std::slice::from_raw_parts(base.aligned_cast::<i16>(), count);
+                    src.iter().map(|&v| v as f32).collect()
+                }
+                DType::I8 if packed_narrow => {
+                    let src = std::slice::from_raw_parts(base as *const i8, count);
+                    src.iter().map(|&v| v as f32).collect()
+                }
+                DType::I32 => {
+                    let src = std::slice::from_raw_parts(base.aligned_cast::<i32>(), count);
+                    src.iter().map(|&v| v as f32).collect()
+                }
+                DType::U32 => {
+                    let src = std::slice::from_raw_parts(base.aligned_cast::<u32>(), count);
+                    src.iter().map(|&v| v as f32).collect()
+                }
+                DType::I64 => {
+                    let src = std::slice::from_raw_parts(base.aligned_cast::<i64>(), count);
+                    src.iter().map(|&v| v as f32).collect()
+                }
+                DType::U8 | DType::Bool if packed_narrow => {
+                    let src = std::slice::from_raw_parts(base, count);
+                    src.iter().map(|&v| v as f32).collect()
+                }
+                _ => std::slice::from_raw_parts(base.aligned_cast::<f32>(), count).to_vec(),
             }
         }
     }
@@ -196,10 +286,21 @@ impl Arena {
     /// Used at graph input/param boundary.
     pub fn write_from_f32(&mut self, id: NodeId, data: &[f32]) {
         let dt = self.dtype(id);
-        let off = self.byte_offset(id);
         let cap = *self.element_counts.get(&id).unwrap_or(&0);
+        // Destination width of one written value: complex/F64 are fed as f32
+        // lanes, every other dtype as one native element per input value.
+        let (lane_cap, lane_bytes) = match dt {
+            DType::C64 | DType::C128 => (cap.saturating_mul((dt.size_bytes() / 4).max(1)), 4),
+            DType::F64 => (cap.saturating_mul(2), 4),
+            _ => (cap, dt.size_bytes().max(1)),
+        };
+        let write_bytes = data
+            .len()
+            .min(lane_cap)
+            .checked_mul(lane_bytes)
+            .expect("arena write length overflow");
+        let base = self.region_ptr(id, 0, write_bytes, lane_bytes);
         unsafe {
-            let base = (self.buffer.contents() as *mut u8).add(off);
             match dt {
                 DType::F32 => {
                     let len = data.len().min(cap);
@@ -329,7 +430,7 @@ impl Arena {
     ) {
         let dst_cap = *self.element_counts.get(&dst).unwrap_or(&0);
         let src_cap = *self.element_counts.get(&src).unwrap_or(&0);
-        if n == 0 || dst_elem + n > dst_cap || src_elem + n > src_cap {
+        if n == 0 || dst_elem.saturating_add(n) > dst_cap || src_elem.saturating_add(n) > src_cap {
             return;
         }
         // Byte-width per element from the node dtype (f16=2, f32=4). The KV feed
@@ -342,38 +443,43 @@ impl Arena {
             self.dtype(src),
             "copy_node_f32_range: src/dst dtype mismatch (raw byte copy assumes equal dtype)"
         );
-        let dst_off = self.byte_offset(dst);
-        let src_off = self.byte_offset(src);
+        let bytes = n.saturating_mul(elem_bytes);
+        let src_p =
+            self.region_ptr(src, src_elem.saturating_mul(elem_bytes), bytes, 1) as *const u8;
+        let dst_p = self.region_ptr(dst, dst_elem.saturating_mul(elem_bytes), bytes, 1);
         unsafe {
-            let base = self.buffer.contents() as *mut u8;
-            let src_p = base.add(src_off + src_elem * elem_bytes) as *const u8;
-            let dst_p = base.add(dst_off + dst_elem * elem_bytes);
             if !std::ptr::eq(src_p, dst_p) {
-                std::ptr::copy(src_p, dst_p, n * elem_bytes);
+                std::ptr::copy(src_p, dst_p, bytes);
             }
         }
     }
 
-    /// Copy the first `elems` floats from `src` into `dst` (KV prefix after active-extent).
+    /// Copy the first `elems` elements from `src` into `dst` (KV prefix after
+    /// active-extent), clamped to both node element counts.
+    ///
+    /// `elems` is in `element_counts` units, so the copy is sized by the node
+    /// dtype like [`Self::copy_node_f32_range`]: a fixed 4 B/elem copied twice
+    /// an F16 slot, reading past it into the neighbouring slot.
     pub fn copy_node_f32_prefix(&self, dst: NodeId, src: NodeId, elems: usize) {
         if elems == 0 {
             return;
         }
-        let dst_off = self.byte_offset(dst);
-        let src_off = self.byte_offset(src);
         let dst_cap = *self.element_counts.get(&dst).unwrap_or(&0);
         let src_cap = *self.element_counts.get(&src).unwrap_or(&0);
         let len = elems.min(dst_cap).min(src_cap);
         if len == 0 {
             return;
         }
+        debug_assert_eq!(
+            self.dtype(dst),
+            self.dtype(src),
+            "copy_node_f32_prefix: src/dst dtype mismatch (raw byte copy assumes equal dtype)"
+        );
+        let bytes = len.saturating_mul(self.dtype(dst).size_bytes().max(1));
+        let src_p = self.region_ptr(src, 0, bytes, 1) as *const u8;
+        let dst_p = self.region_ptr(dst, 0, bytes, 1);
         unsafe {
-            let base = self.buffer.contents() as *mut u8;
-            std::ptr::copy(
-                base.add(src_off).aligned_cast::<f32>(),
-                base.add(dst_off).aligned_cast::<f32>(),
-                len,
-            );
+            std::ptr::copy(src_p, dst_p, bytes);
         }
     }
 
@@ -390,12 +496,11 @@ impl Arena {
     /// neighbouring `write_bytes_at` / `copy_node_bytes_from` both convert
     /// explicitly; this one did not.
     pub fn write_bytes(&mut self, id: NodeId, data: &[u8]) {
-        let off = self.byte_offset(id);
-        let byte_cap =
-            *self.element_counts.get(&id).unwrap_or(&0) * self.dtype(id).size_bytes().max(1);
+        let byte_cap = (*self.element_counts.get(&id).unwrap_or(&0))
+            .saturating_mul(self.dtype(id).size_bytes().max(1));
         let len = data.len().min(byte_cap);
+        let base = self.region_ptr(id, 0, len, 1);
         unsafe {
-            let base = (self.buffer.contents() as *mut u8).add(off);
             std::ptr::copy_nonoverlapping(data.as_ptr(), base, len);
         }
     }
@@ -406,25 +511,22 @@ impl Arena {
     /// whole buffer). Zero-copy on Apple unified memory — the GPU reads the same
     /// bytes. Bounded by the slot's element/byte capacity.
     pub fn write_bytes_at(&mut self, id: NodeId, byte_offset: usize, data: &[u8]) {
-        let off = self.byte_offset(id);
         // element_counts is in ELEMENTS; convert to a byte cap so this is correct
         // for U8 codes and BF16 scales alike.
-        let byte_cap =
-            *self.element_counts.get(&id).unwrap_or(&0) * self.dtype(id).size_bytes().max(1);
+        let byte_cap = (*self.element_counts.get(&id).unwrap_or(&0))
+            .saturating_mul(self.dtype(id).size_bytes().max(1));
         if byte_offset >= byte_cap {
             return;
         }
         let len = data.len().min(byte_cap - byte_offset);
+        let base = self.region_ptr(id, byte_offset, len, 1);
         unsafe {
-            let base = (self.buffer.contents() as *mut u8).add(off + byte_offset);
             std::ptr::copy_nonoverlapping(data.as_ptr(), base, len);
         }
     }
 
     /// Copy a node's byte payload from another arena (packed param sharing).
     pub fn copy_node_bytes_from(&self, dst: NodeId, src_arena: &Arena, src: NodeId) {
-        let dst_off = self.byte_offset(dst);
-        let src_off = src_arena.byte_offset(src);
         let dst_cap = *self.element_counts.get(&dst).unwrap_or(&0);
         let src_cap = src_arena.element_counts.get(&src).copied().unwrap_or(0);
         let elems = dst_cap.min(src_cap);
@@ -435,11 +537,11 @@ impl Arena {
         // bytes — otherwise an F32 param copies only 1 of every 4 bytes (a scalar
         // scale becomes a denormal ≈0 → div-by-zero → NaN on a reused/cloned graph).
         let elem_size = self.dtype(dst).size_bytes().max(1);
-        let bytes = elems * elem_size;
+        let bytes = elems.saturating_mul(elem_size);
+        let src_p = src_arena.region_ptr(src, 0, bytes, 1) as *const u8;
+        let dst_p = self.region_ptr(dst, 0, bytes, 1);
         unsafe {
-            let dst_base = self.buffer.contents() as *mut u8;
-            let src_base = src_arena.buffer.contents() as *const u8;
-            std::ptr::copy(src_base.add(src_off), dst_base.add(dst_off), bytes);
+            std::ptr::copy(src_p, dst_p, bytes);
         }
     }
 }
