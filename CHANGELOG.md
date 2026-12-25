@@ -23,6 +23,26 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ## [Unreleased]
 
+### Added
+
+- **Project site on GitHub Pages** (`site/`, SvelteKit, deployed by
+  `.github/workflows/pages.yml`). A landing page; every `docs/**/*.md`
+  rendered at build time with cross-doc links rewritten (links outside
+  `docs/` go to GitHub); full-text search over every doc section (⌘K / Ctrl+K
+  or `/`); a demos page; citation in BibTeX, APA, MLA, Chicago, IEEE, Harvard,
+  RIS and CSL-JSON plus `rlx.bib` / `rlx.ris`; system / light / dark themes;
+  404 and 500 pages; sitemap, Open Graph tags and app icons. Prerendering
+  fails on any internal link or `#anchor` that does not resolve, so a broken
+  doc link fails the deploy. `just site-dev` for live editing (docs included),
+  `just build-pages` for the whole site.
+
+### Changed
+
+- **The rlx-web browser demos moved to `demos/app/` on the Pages site**, with
+  the site's top bar and theme (`site.css` / `site.js`; pages served on their
+  own get only the theme switch). The old `cluster.html`, `vision-bench.html`
+  and `qwen/chat.html` URLs redirect. Canvas charts read theme colors.
+
 ### Fixed
 
 - **f64 serving loops (`prefill_logits` → `decode_logits`) under

@@ -831,14 +831,27 @@ new-op NAME *ARGS:
 build-cluster-site out="examples/tab-cluster":
     python3 crates/bindings/rlx-web/tools/build_site.py --out {{out}}
 
-# The GitHub Pages site (.github/workflows/pages.yml): every rlx-web page —
+# The GitHub Pages site (.github/workflows/pages.yml): the SvelteKit site
+# (site/: landing, docs/, demos index) at the root, and under demos/app/ every rlx-web page —
 # the demo, the vision bench, the tab cluster — over one wasm bundle with both
 # browser GPU paths. `just build-pages` then `python3 -m http.server -d _site`.
 # QWEN = rlx-models-web's web/ (after `just web-models-build` in rlx-models)
-# adds the Qwen3.5 chat at qwen/, as CI does.
+# adds the Qwen3.5 chat at demos/app/qwen/, as CI does.
 build-pages out="_site" qwen="":
     python3 crates/bindings/rlx-web/build.py --all
-    python3 crates/bindings/rlx-web/tools/build_site.py --all-pages --out {{out}} {{ if qwen != "" { "--qwen " + qwen } else { "" } }}
+    rm -rf {{out}}
+    python3 crates/bindings/rlx-web/tools/build_site.py --all-pages --out {{out}}/demos/app {{ if qwen != "" { "--qwen " + qwen } else { "" } }}
+    just site-build
+    cp -R site/build/. {{out}}/
+
+# The SvelteKit site alone (site/build). BASE = the path it is served under,
+# e.g. `/rlx` for the GitHub project page; empty serves it at the root.
+site-build base="":
+    cd site && npm ci && BASE_PATH={{base}} npm run build
+
+# SvelteKit dev server with live reload of site/ and docs/*.md.
+site-dev:
+    cd site && npm install && npm run dev
 
 # Cross-compile gate: the CPU + WebGPU stack must build for the browser
 # (wasm32-unknown-unknown). Compile-only — running models in a browser is

@@ -13,41 +13,44 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RLX tab cluster — data-parallel training across browser tabs</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="stylesheet" href="./site.css" />
+    <script src="./site.js"></script>
     <style>
       body { font: 15px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2.5rem auto; padding: 0 1rem; }
       h1 { font-size: 1.4rem; } h2 { font-size: 1.05rem; margin-top: 1.6rem; }
       .row { margin: 0.35rem 0; }
-      .k { color: #666; display: inline-block; min-width: 11rem; vertical-align: top; }
+      .k { color: var(--fg-muted); display: inline-block; min-width: 11rem; vertical-align: top; }
       .v { font-family: ui-monospace, monospace; }
-      .ok { color: #0a7; } .warn { color: #c70; } .err { color: #c33; }
       .big { font-size: 1.6rem; font-family: ui-monospace, monospace; }
-      canvas { border: 1px solid #ddd; border-radius: 6px; background: #fafafa; }
+      canvas { border: 1px solid var(--border); border-radius: 6px; background: var(--bg-soft); }
       button { font: inherit; padding: 0.3rem 0.8rem; margin-right: 0.4rem; }
-      label { color: #666; margin-right: 0.8rem; }
-      .note { color: #666; font-size: 0.9rem; }
+      label { color: var(--fg-muted); margin-right: 0.8rem; }
+      .note { color: var(--fg-muted); font-size: 0.9rem; }
       .masthead { display: flex; align-items: center; gap: 1.1rem; flex-wrap: wrap;
-                  padding: 0.9rem 0 1.1rem; border-bottom: 1px solid #e4e8ec;
+                  padding: 0.9rem 0 1.1rem; border-bottom: 1px solid var(--border);
                   margin-bottom: 1.2rem; }
       .masthead img { border-radius: 10px; }
       .masthead .titles { flex: 1 1 14rem; min-width: 12rem; }
       .masthead .titles a { font-weight: 600; }
-      .masthead .paper { font-weight: 400; color: #444; }
-      .masthead .authors { color: #666; }
-      .masthead figure { margin: 0; text-align: center; font-size: 0.72rem; color: #666; }
+      .masthead .paper { font-weight: 400; color: var(--fg); }
+      .masthead .authors { color: var(--fg-muted); }
+      .masthead figure { margin: 0; text-align: center; font-size: 0.72rem; color: var(--fg-muted); }
       .masthead figcaption { margin-top: 0.2rem; }
-      .tok-comment   { color: #6a737d; font-style: italic; }
-      .tok-string    { color: #032f62; }
-      .tok-number    { color: #005cc5; }
-      .tok-keyword   { color: #d73a49; }
-      .tok-constant  { color: #005cc5; }
-      .tok-type      { color: #6f42c1; }
-      .tok-function  { color: #22863a; }
+      .tok-comment   { color: #8a8b8c; font-style: italic; }
+      .tok-string    { color: light-dark(#2f5d50, #9fd3b8); }
+      .tok-number    { color: light-dark(#1d4f91, #8ab4f8); }
+      .tok-keyword   { color: light-dark(#a31f34, #ef5a6f); }
+      .tok-constant  { color: light-dark(#1d4f91, #8ab4f8); }
+      .tok-type      { color: light-dark(#6b2c91, #d0a6f0); }
+      .tok-function  { color: light-dark(#13795b, #4cc38a); }
       .tok-macro,
       .tok-attribute,
-      .tok-decorator { color: #e36209; }
-      .tok-lifetime  { color: #b31d28; }
-      pre { background: #f6f8fa; padding: 0.8rem; border-radius: 6px; overflow-x: auto;
-            font-size: 0.82rem; line-height: 1.45; border: 1px solid #e4e8ec; }
+      .tok-decorator { color: light-dark(#8a4b08, #f0b46c); }
+      .tok-lifetime  { color: light-dark(#a31f34, #ef5a6f); }
+      pre { padding: 0.8rem; border-radius: 6px; overflow-x: auto;
+            font-size: 0.82rem; line-height: 1.45; }
       details { margin: 0.5rem 0; }
       summary { cursor: pointer; padding: 0.3rem 0; }
 

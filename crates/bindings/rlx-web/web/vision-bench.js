@@ -3,15 +3,17 @@
 import Rlx from "./rlx.js";
 
 const $ = (id) => document.getElementById(id);
-const COLORS = {
-  cpu: "#2563eb",
-  webgpu: "#059669",
-  webgl: "#d97706",
-  sps: "#7c3aed",
-  grid: "#ecece8",
-  axis: "#9a9a94",
-  text: "#5a5a5a",
+// Series and chart colors are theme custom properties (site.css + the page's
+// :root), resolved at draw time so a theme switch recolors the charts.
+const COLOR_VARS = {
+  cpu: "--cpu",
+  webgpu: "--webgpu",
+  webgl: "--webgl",
+  sps: "--sps",
+  grid: "--border",
+  text: "--fg-muted",
 };
+const color = (key) => window.rlxTheme.color(COLOR_VARS[key] ?? COLOR_VARS.cpu);
 
 const maxDiff = (a, b) => {
   let m = 0;
@@ -26,7 +28,8 @@ class LineChart {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
-    this.series = new Map(); // name -> { color, ys: number[] }
+    this.series = new Map(); // name -> { color: COLOR_VARS key, ys: number[] }
+    window.addEventListener("rlx-theme", () => this.draw());
   }
 
   clear() {
@@ -57,7 +60,7 @@ class LineChart {
     const all = [];
     for (const s of this.series.values()) all.push(...s.ys);
     if (!all.length) {
-      ctx.fillStyle = COLORS.text;
+      ctx.fillStyle = color("text");
       ctx.font = "12px ui-monospace, monospace";
       ctx.fillText("waiting for steps…", pad.l, h / 2);
       return;
@@ -78,7 +81,7 @@ class LineChart {
     const yOf = (v) => pad.t + (1 - (v - ymin) / (ymax - ymin)) * (h - pad.t - pad.b);
 
     // grid
-    ctx.strokeStyle = COLORS.grid;
+    ctx.strokeStyle = color("grid");
     ctx.lineWidth = 1;
     for (let g = 0; g <= 4; g++) {
       const y = pad.t + ((h - pad.t - pad.b) * g) / 4;
@@ -89,7 +92,7 @@ class LineChart {
     }
 
     // axes labels
-    ctx.fillStyle = COLORS.text;
+    ctx.fillStyle = color("text");
     ctx.font = "11px ui-monospace, monospace";
     ctx.textAlign = "right";
     ctx.fillText(ymax.toFixed(3), pad.l - 6, pad.t + 10);
@@ -101,7 +104,7 @@ class LineChart {
 
     for (const [, s] of this.series) {
       if (s.ys.length < 1) continue;
-      ctx.strokeStyle = s.color;
+      ctx.strokeStyle = color(s.color);
       ctx.lineWidth = 2;
       ctx.beginPath();
       s.ys.forEach((v, i) => {
@@ -113,7 +116,7 @@ class LineChart {
       ctx.stroke();
       // last point
       const li = s.ys.length - 1;
-      ctx.fillStyle = s.color;
+      ctx.fillStyle = color(s.color);
       ctx.beginPath();
       ctx.arc(xOf(li), yOf(s.ys[li]), 3.2, 0, Math.PI * 2);
       ctx.fill();
@@ -147,7 +150,7 @@ async function trainBackend(model, backend, x, label, params, steps, lr, charts,
   const spsHist = [];
   const t0 = performance.now();
   let lastLoss = NaN;
-  const color = COLORS[backend] || COLORS.cpu;
+  const series = backend in COLOR_VARS ? backend : "cpu";
   const reportEvery = steps > 80 ? 5 : steps > 40 ? 2 : 1;
 
   for (let i = 0; i < steps; i++) {
@@ -166,8 +169,8 @@ async function trainBackend(model, backend, x, label, params, steps, lr, charts,
       const elapsed = (performance.now() - t0) / 1000;
       const sps = done / Math.max(elapsed, 1e-6);
       spsHist.push(sps);
-      charts.loss.setSeries(backend, color, losses);
-      charts.sps.setSeries("sps", COLORS.sps, spsHist);
+      charts.loss.setSeries(backend, series, losses);
+      charts.sps.setSeries("sps", "sps", spsHist);
       onTick({
         backend,
         step: done,

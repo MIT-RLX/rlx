@@ -2,11 +2,14 @@
 # Copyright (C) 2026 The RLX Contributors.
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# rlx-web and its browser examples on GitHub Pages: the forward/backward demo
-# (index.html), the vision bench and the tab cluster, all from one wasm bundle
-# built with both browser GPU paths (WebGPU and WebGL2). Plus the Qwen3.5 chat
-# (qwen/chat.html) from MIT-RLX/rlx-models' rlx-models-web, built against this
-# checkout of rlx; its weights stream from the Hugging Face Hub, not from Pages.
+# The project site on GitHub Pages: the SvelteKit site in site/ at the root
+# (landing page + docs/**/*.md rendered at build time, demos/ index), and under
+# demos/app/ the rlx-web browser examples: the forward/backward demo, the
+# vision bench and the tab cluster, all from one wasm bundle built with both
+# browser GPU paths (WebGPU and WebGL2). Plus the Qwen3.5 chat
+# (demos/app/qwen/chat.html) from MIT-RLX/rlx-models' rlx-models-web, built against
+# this checkout of rlx; its weights stream from the Hugging Face Hub, not from
+# Pages.
 #
 # One-time setup: Settings → Pages → Source: "GitHub Actions".
 # Locally: `just build-pages` assembles the same site in ./_site.
@@ -18,6 +21,8 @@ on:
     branches: [main]
     paths:
       - "crates/**"
+      - "docs/**"
+      - "site/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/pages.yml"
@@ -39,6 +44,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # The SvelteKit site first: it needs no Rust, so a type error or a broken
+      # link fails here, minutes before the wasm builds would finish.
+      - id: pages
+        uses: actions/configure-pages@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install the site's packages
+        working-directory: site
+        run: npm ci
+
+      - name: Type-check the site
+        working-directory: site
+        run: npm run check
+
+      # Prerendering fails on any internal link or #anchor that does not
+      # resolve, so a broken cross-doc link cannot ship either.
+      - name: Build the SvelteKit site
+        working-directory: site
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          SITE_URL: ${{ steps.pages.outputs.base_url }}
+        run: npm run build
 
       - uses: actions/checkout@v4
         with:
@@ -106,12 +139,13 @@ jobs:
 
       # Copies only what the pages reference and fails if any local reference
       # does not resolve, so a missing module cannot ship.
-      - name: Assemble the site
+      - name: Assemble the demos
         run: >
-          python3 crates/bindings/rlx-web/tools/build_site.py --all-pages --out _site
+          python3 crates/bindings/rlx-web/tools/build_site.py --all-pages --out _site/demos/app
           --qwen rlx-models/crates/rlx-models-web/web
 
-      - uses: actions/configure-pages@v5
+      - name: Assemble the site
+        run: cp -R site/build/. _site/
 
       - uses: actions/upload-pages-artifact@v3
         with:

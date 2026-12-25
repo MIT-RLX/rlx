@@ -8,16 +8,20 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RLX vision bench — browser</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="stylesheet" href="./site.css" />
+    <script src="./site.js"></script>
     <style>
       :root {
-        --ink: #1a1a1a;
-        --muted: #5a5a5a;
-        --line: #e2e2e2;
-        --panel: #f7f7f5;
-        --cpu: #2563eb;
-        --webgpu: #059669;
-        --webgl: #d97706;
-        --sps: #7c3aed;
+        --ink: var(--fg);
+        --muted: var(--fg-muted);
+        --line: var(--border);
+        --panel: var(--bg-soft);
+        --cpu: light-dark(#a31f34, #ef5a6f);
+        --webgpu: light-dark(#13795b, #4cc38a);
+        --webgl: light-dark(#a15c00, #f0b46c);
+        --sps: light-dark(#5f6062, #c2c0bf);
       }
       body { font: 15px/1.5 "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; color: var(--ink); max-width: 64rem; margin: 2rem auto; padding: 0 1rem; }
       h1 { font-size: 1.45rem; letter-spacing: -0.02em; }
@@ -28,10 +32,7 @@
       table { border-collapse: collapse; width: 100%; margin-top: 0.8rem; }
       th, td { border: 1px solid var(--line); padding: 0.45rem 0.6rem; text-align: left; }
       th { background: var(--panel); }
-      .ok { color: #0a7; } .warn { color: #c70; } .err { color: #c33; }
       pre { background: var(--panel); padding: 0.7rem; border-radius: 6px; white-space: pre-wrap; max-height: 14rem; overflow-y: auto; font-size: 0.85rem; }
-      nav a { margin-right: 1rem; color: var(--muted); text-decoration: none; }
-      nav a b { color: var(--ink); }
       #progress-panel {
         margin: 1rem 0;
         padding: 0.95rem 1rem 1.1rem;
@@ -43,7 +44,7 @@
       .phase { font-weight: 650; margin-bottom: 0.35rem; }
       .bar {
         height: 10px;
-        background: #e8e8e4;
+        background: var(--border);
         border-radius: 5px;
         overflow: hidden;
         margin: 0.4rem 0 0.55rem;
@@ -67,7 +68,7 @@
         .charts { grid-template-columns: 1fr; }
       }
       .chart-card {
-        background: #fff;
+        background: var(--bg);
         border: 1px solid var(--line);
         border-radius: 8px;
         padding: 0.55rem 0.65rem 0.35rem;

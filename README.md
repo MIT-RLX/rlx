@@ -4,6 +4,7 @@
 ![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)
 ![rust](https://img.shields.io/badge/rust-edition%202024-orange)
 [![repo](https://img.shields.io/badge/github-MIT--RLX%2Frlx-black)](https://github.com/MIT-RLX/rlx)
+[![site](https://img.shields.io/badge/site-docs%20%C2%B7%20demos-a31f34)](https://mit-rlx.github.io/rlx/)
 [![IEEE HPEC 2026](https://img.shields.io/badge/IEEE-HPEC%202026-00629B)](https://ieeexplore.ieee.org/document/11802156)
 [![arXiv](https://img.shields.io/badge/arXiv-2609.37916-b31b1b)](https://arxiv.org/abs/2609.37916)
 

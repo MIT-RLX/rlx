@@ -74,6 +74,7 @@ worker.onmessage = (ev) => {
 };
 
 // ── loss curve ─────────────────────────────────────────────────────────────
+window.addEventListener("rlx-theme", () => drawLoss());
 function drawLoss() {
   const c = $("curve");
   const ctx = c.getContext("2d");
@@ -86,13 +87,13 @@ function drawLoss() {
   const x = (i) => (i / (history.length - 1)) * (w - 2) + 1;
   const y = (v) => h - 1 - ((v - lo) / span) * (h - 2);
 
-  ctx.strokeStyle = "#0a7";
+  ctx.strokeStyle = window.rlxTheme.color("--ok");
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   history.forEach((v, i) => (i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v))));
   ctx.stroke();
 
-  ctx.fillStyle = "#666";
+  ctx.fillStyle = window.rlxTheme.color("--fg-muted");
   ctx.font = "11px ui-monospace, monospace";
   ctx.fillText(hi.toFixed(3), 4, 12);
   ctx.fillText(lo.toFixed(3), 4, h - 4);

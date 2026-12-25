@@ -12,14 +12,17 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RLX in the browser — forward & backward</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="stylesheet" href="./site.css" />
+    <script src="./site.js"></script>
     <style>
       body { font: 15px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2.5rem auto; padding: 0 1rem; }
       h1 { font-size: 1.4rem; } h2 { font-size: 1.05rem; margin-top: 1.6rem; }
       .row { margin: 0.35rem 0; }
-      .k { color: #666; display: inline-block; min-width: 10rem; vertical-align: top; }
+      .k { color: var(--fg-muted); display: inline-block; min-width: 10rem; vertical-align: top; }
       .v { font-family: ui-monospace, monospace; }
-      .ok { color: #0a7; } .warn { color: #c70; } .err { color: #c33; }
-      pre { background: #f5f5f5; padding: 0.7rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }
+      pre { padding: 0.7rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }
     </style>
   </head>
   <body>
