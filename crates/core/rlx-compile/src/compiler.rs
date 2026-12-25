@@ -320,6 +320,10 @@ impl CompilePipeline {
 
     /// Run fusion + cleanup passes on MIR, returning fusion diagnostics.
     pub fn optimize_with_report(&self, mir: MirModule) -> (MirModule, FusionReport) {
+        // One axis layout for scans and attention, the one the kernels read.
+        let mir = MirModule::from_graph(rlx_ir::canonical_layout::canonicalize_layouts(
+            mir.into_graph(),
+        ));
         let need_fusion_diff = self.assert_fusion_clean || self.fusion_report;
         let before = need_fusion_diff.then(|| mir.as_graph().clone());
         // CUDA fuses conv+bias into `FusedConvBiasAct` (and folds convs into FK
@@ -436,6 +440,9 @@ impl CompilePipeline {
         sync_narrow_ops(&mut bound);
         sync_expand_ops(&mut bound);
         sync_graph_shapes(&mut bound);
+        // A bound length can equal the head count, which only now makes a
+        // rank-4 attention ambiguous.
+        let bound = rlx_ir::canonical_layout::canonicalize_layouts(bound);
         debug_assert_graph!(&bound, "specialize");
         self.plan_lir(MirModule::from_graph(bound))
     }
@@ -716,7 +723,9 @@ mod tests {
         assert!(g.nodes().iter().any(|n| matches!(n.op, Op::MatMul)));
         assert_eq!(g.len(), 9);
 
-        let pipe = CompilePipeline::new(FusionTarget::Cpu);
+        // Not the CPU: it keeps the up / gate weights apart, and with them the
+        // two matmuls (see `FusionOptions::no_weight_concat`).
+        let pipe = CompilePipeline::new(FusionTarget::Cuda);
         let result = pipe.compile_mir(mir);
         assert!(result.fusion.fused_swiglu >= 1);
     }

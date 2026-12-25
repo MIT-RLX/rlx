@@ -5,9 +5,9 @@
 //! simd128 GEMM for wasm32, where no BLAS is linked.
 //!
 //! Register-tiled: a 4-row × 8-column tile of C lives in eight `v128`
-//! accumulators while `k` runs, B is read eight columns at a time (packed
-//! first when it is transposed, so every load is contiguous), and A is
-//! broadcast one element per row and step. Each element of C still takes one
+//! accumulators while `k` runs. The operands are packed first, so every load is
+//! contiguous: B in panels of eight columns, A, unless its rows can be read as they
+//! are, in tiles of four rows, broadcast one element per row and step. Each element of C still takes one
 //! multiply and one add per term, in `k` order, from the same starting value
 //! as the scalar fallback in `blas.rs`, so the result is bit-identical to it;
 //! only the speed changes (wasm SIMD arithmetic is IEEE per lane).
@@ -25,6 +25,8 @@ use crate::wasm_arch::*;
 
 const MR: usize = 4;
 const NR: usize = 8;
+/// Panels of B packed per pass over it.
+const PANELS: usize = 8;
 /// From this many rows an untransposed B is packed into the tiles' layout.
 const PACK_MIN_M: usize = 8;
 /// From this many columns a fused few-row product streams B rows.
@@ -171,13 +173,6 @@ unsafe fn sgemm_with<const F: u8>(
             }
         }
     }
-    let at = |i: usize, p: usize| unsafe {
-        if trans_a {
-            *a.add(p * lda + i)
-        } else {
-            *a.add(i * lda + p)
-        }
-    };
     // ... and its fused form: the same i→p→j stream, one FMA per term.
     // (Narrower rows go through the tiles: the stream's per-`k` store and
     // reload of C is a dependency chain the tiles keep in registers.)
@@ -209,48 +204,95 @@ unsafe fn sgemm_with<const F: u8>(
         }
         return;
     }
-    let k_ = Tile::<_, F> {
+    // A in tiles of four rows, read where it is, or, transposed or scaled, from a copy:
+    // `k` groups of four floats a tile, a short last one padded with zeros that are
+    // never stored. `Accumulate` skips a zero `alpha·a`, so a tile without one can run
+    // without asking.
+    let accumulate = matches!(mode, Mode::Accumulate);
+    let in_place = !trans_a && (!accumulate || alpha == 1.0);
+    let pack = |t: usize, dst: &mut [f32]| {
+        for r in 0..(m - t * MR).min(MR) {
+            let i = t * MR + r;
+            for (p, d) in dst.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+                let v = unsafe { *a.add(if trans_a { p * lda + i } else { i * lda + p }) };
+                d[r] = if accumulate { alpha * v } else { v };
+            }
+        }
+    };
+    let tiles = m.div_ceil(MR);
+    let mut ap = vec![0f32; if in_place { 0 } else { tiles * MR * k }];
+    for (t, dst) in ap.chunks_exact_mut((MR * k).max(1)).enumerate() {
+        pack(t, dst);
+    }
+    let any_zero = |t: usize| {
+        (t * MR..m.min((t + 1) * MR)).any(|i| {
+            // Without an early exit, so that it runs in vectors.
+            let zero = |v: &f32| u32::from(alpha * *v == 0.0);
+            if trans_a {
+                (0..k).any(|p| unsafe { zero(&*a.add(p * lda + i)) } != 0)
+            } else {
+                let row = unsafe { std::slice::from_raw_parts(a.add(i * lda), k) };
+                row.iter().map(zero).fold(0, |x, y| x | y) != 0
+            }
+        })
+    };
+    let skips: Vec<bool> = (0..tiles).map(|t| accumulate && any_zero(t)).collect();
+    let k_ = Tile::<F> {
         k,
         alpha,
         beta,
         mode,
-        at: &at,
         c,
         ldc,
     };
     let full = n / NR * NR;
-    // Each 8-column panel of `op(B)`, `k` rows of 8 contiguous floats, reused
-    // by every row tile.
-    let mut packed = vec![0f32; k * NR];
-    for j0 in (0..full).step_by(NR) {
-        for (p, dst) in packed.chunks_exact_mut(NR).enumerate() {
-            if trans_b {
-                for (jj, d) in dst.iter_mut().enumerate() {
-                    *d = unsafe { *b.add((j0 + jj) * ldb + p) };
+    // `op(B)` in panels of eight columns, `k` rows of 8 contiguous floats, reused by
+    // every tile of rows. Several panels are packed per pass over B, which is usually a
+    // weight larger than the cache: one at a time reads half a cache line per row.
+    let mut packed = vec![0f32; k * NR * PANELS.min(n / NR)];
+    for j_ in (0..full).step_by(NR * PANELS) {
+        let panels = ((full - j_) / NR).min(PANELS);
+        if trans_b {
+            for (q, dst) in packed
+                .chunks_exact_mut((k * NR).max(1))
+                .take(panels)
+                .enumerate()
+            {
+                for jj in 0..NR {
+                    let col = unsafe { b.add((j_ + q * NR + jj) * ldb) };
+                    for (p, d) in dst.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+                        d[jj] = unsafe { *col.add(p) };
+                    }
                 }
-            } else {
-                dst.copy_from_slice(unsafe { std::slice::from_raw_parts(b.add(p * ldb + j0), NR) });
+            }
+        } else {
+            for p in 0..k {
+                let row = unsafe { std::slice::from_raw_parts(b.add(p * ldb + j_), panels * NR) };
+                for (q, src) in row.as_chunks::<NR>().0.iter().enumerate() {
+                    packed[(q * k + p) * NR..][..NR].copy_from_slice(src);
+                }
             }
         }
-        let (bp, bs) = (packed.as_ptr(), NR);
-        let mut i = 0;
-        while i + MR <= m {
-            unsafe { k_.run::<MR>(i, j0, bp, bs) };
-            i += MR;
-        }
-        match m - i {
-            3 => unsafe { k_.run::<3>(i, j0, bp, bs) },
-            2 => unsafe { k_.run::<2>(i, j0, bp, bs) },
-            1 => unsafe { k_.run::<1>(i, j0, bp, bs) },
-            _ => {}
+        for q in 0..panels {
+            let (j0, bp) = (j_ + q * NR, unsafe { packed.as_ptr().add(q * k * NR) });
+            for (t, &skip) in skips.iter().enumerate() {
+                let i = t * MR;
+                // SAFETY: panel `q` and a packed tile `t` hold `k` groups, rows `i..` of A
+                // `k` columns, and the rows and columns written are inside C.
+                unsafe {
+                    if in_place {
+                        k_.rows::<false>(m - i, skip, i, j0, a.add(i * lda), lda, bp);
+                    } else {
+                        k_.rows::<true>(m - i, skip, i, j0, ap.as_ptr().add(i * k), 0, bp);
+                    }
+                }
+            }
         }
     }
-    // The last `n % 8` columns (all of them when n < 8), four rows to a
-    // vector: rows `i0..i0+4` of `op(A)` packed per `k` (a short last group
-    // padded with zero rows that are never stored), every tail column's
-    // accumulator live at once so their `k` chains overlap. The fallback
-    // skips a zero `alpha·a` in `Accumulate`; here a lane keeps its old sum
-    // where that is zero.
+    // The last `n % 8` columns (all of them when n < 8), four rows to a vector: every
+    // tail column's accumulator live at once so their `k` chains overlap. The fallback
+    // skips a zero `alpha·a` in `Accumulate`; here a lane keeps its old sum where that
+    // is zero.
     let bt = |p: usize, j: usize| unsafe {
         if trans_b {
             *b.add(j * ldb + p)
@@ -260,17 +302,18 @@ unsafe fn sgemm_with<const F: u8>(
     };
     let tail = n - full;
     if tail > 0 {
-        let mut ap = vec![f32x4_splat(0.0); k];
-        for i0 in (0..m).step_by(4) {
-            let rows = (m - i0).min(4);
-            for (p, v) in ap.iter_mut().enumerate() {
-                let x: [f32; 4] =
-                    std::array::from_fn(|r| if r < rows { at(i0 + r, p) } else { 0.0 });
-                *v = f32x4(x[0], x[1], x[2], x[3]);
-                if let Mode::Accumulate = mode {
-                    *v = f32x4_mul(f32x4_splat(alpha), *v);
+        let mut one = vec![0f32; if in_place { MR * k } else { 0 }];
+        for i0 in (0..m).step_by(MR) {
+            let rows = (m - i0).min(MR);
+            let ap = if in_place {
+                if rows < MR {
+                    one.fill(0.0);
                 }
-            }
+                pack(i0 / MR, &mut one);
+                &one[..]
+            } else {
+                &ap[i0 * k..][..MR * k]
+            };
             let cp = |r: usize, t: usize| unsafe { c.add((i0 + r) * ldc + full + t) };
             let mut acc = [f32x4_splat(0.0); NR - 1];
             if let Mode::Accumulate = mode {
@@ -280,7 +323,8 @@ unsafe fn sgemm_with<const F: u8>(
                     *v = f32x4(x[0], x[1], x[2], x[3]);
                 }
             }
-            for (p, &av) in ap.iter().enumerate() {
+            for (p, av) in ap.as_chunks::<MR>().0.iter().enumerate() {
+                let av = unsafe { v128_load(av.as_ptr() as *const v128) };
                 let live = f32x4_ne(av, f32x4_splat(0.0));
                 for (t, v) in acc[..tail].iter_mut().enumerate() {
                     let next = term4::<F>(*v, av, f32x4_splat(bt(p, full + t)));
@@ -321,20 +365,54 @@ fn finish(alpha: f32, beta: f32, acc: f32, c: f32) -> f32 {
     }
 }
 
-struct Tile<'a, A: Fn(usize, usize) -> f32, const F: u8> {
+struct Tile<const F: u8> {
     k: usize,
     alpha: f32,
     beta: f32,
     mode: Mode,
-    at: &'a A,
     c: *mut f32,
     ldc: usize,
 }
 
-impl<A: Fn(usize, usize) -> f32, const F: u8> Tile<'_, A, F> {
-    /// Rows `i..i+R`, columns `j0..j0+8`, B rows at `bp + p·bs`.
+impl<const F: u8> Tile<F> {
+    /// [`Self::run`] for up to [`MR`] of `left` rows.
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    unsafe fn run<const R: usize>(&self, i: usize, j0: usize, bp: *const f32, bs: usize) {
+    unsafe fn rows<const PACKED: bool>(
+        &self,
+        left: usize,
+        skip: bool,
+        i: usize,
+        j0: usize,
+        ap: *const f32,
+        lda: usize,
+        bp: *const f32,
+    ) {
+        unsafe {
+            match (left, skip) {
+                (1, false) => self.run::<1, false, PACKED>(i, j0, ap, lda, bp),
+                (1, true) => self.run::<1, true, PACKED>(i, j0, ap, lda, bp),
+                (2, false) => self.run::<2, false, PACKED>(i, j0, ap, lda, bp),
+                (2, true) => self.run::<2, true, PACKED>(i, j0, ap, lda, bp),
+                (3, false) => self.run::<3, false, PACKED>(i, j0, ap, lda, bp),
+                (3, true) => self.run::<3, true, PACKED>(i, j0, ap, lda, bp),
+                (_, false) => self.run::<MR, false, PACKED>(i, j0, ap, lda, bp),
+                (_, true) => self.run::<MR, true, PACKED>(i, j0, ap, lda, bp),
+            }
+        }
+    }
+
+    /// Rows `i..i+R`, columns `j0..j0+8`: `k` groups of [`MR`] floats at `ap` times `k`
+    /// groups of [`NR`] at `bp`. Without `PACKED`, `ap` is A itself, rows `lda` apart. `SKIP`: leave out the terms whose `a` is zero.
+    #[inline(always)]
+    unsafe fn run<const R: usize, const SKIP: bool, const PACKED: bool>(
+        &self,
+        i: usize,
+        j0: usize,
+        ap: *const f32,
+        lda: usize,
+        bp: *const f32,
+    ) {
         let cp: [*mut f32; R] =
             std::array::from_fn(|r| unsafe { self.c.add((i + r) * self.ldc + j0) });
         let mut acc = [[f32x4_splat(0.0); 2]; R];
@@ -350,24 +428,17 @@ impl<A: Fn(usize, usize) -> f32, const F: u8> Tile<'_, A, F> {
         }
         for p in 0..self.k {
             let (b0, b1) = unsafe {
-                let row = bp.add(p * bs);
+                let row = bp.add(p * NR);
                 (
                     v128_load(row as *const v128),
                     v128_load(row.add(4) as *const v128),
                 )
             };
             for r in 0..R {
-                let av = (self.at)(i + r, p);
-                let av = match self.mode {
-                    Mode::Accumulate => {
-                        let av = self.alpha * av;
-                        if av == 0.0 {
-                            continue;
-                        }
-                        av
-                    }
-                    Mode::Scale => av,
-                };
+                let av = unsafe { *ap.add(if PACKED { p * MR + r } else { r * lda + p }) };
+                if SKIP && av == 0.0 {
+                    continue;
+                }
                 let s = f32x4_splat(av);
                 acc[r][0] = term4::<F>(acc[r][0], s, b0);
                 acc[r][1] = term4::<F>(acc[r][1], s, b1);

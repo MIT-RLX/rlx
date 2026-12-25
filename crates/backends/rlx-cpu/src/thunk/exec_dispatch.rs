@@ -197,6 +197,26 @@ fn binary_row_bcast_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp, rl: u
             binary_row_bcast_avx2(l, r, o, row0, row1, rl, op);
             return;
         }
+        // One loop per common op, so that the compiler can vectorize it. A match inside the
+        // loop kept it scalar where there is no AVX2 path (wasm, ARM).
+        macro_rules! rows {
+            ($f:expr) => {{
+                for row in row0..row1 {
+                    let base = row * rl;
+                    for j in 0..rl {
+                        *o.add(base + j) = $f(*l.add(base + j), *r.add(j));
+                    }
+                }
+                return;
+            }};
+        }
+        match op {
+            BinaryOp::Add => rows!(|a: f32, b: f32| a + b),
+            BinaryOp::Sub => rows!(|a: f32, b: f32| a - b),
+            BinaryOp::Mul => rows!(|a: f32, b: f32| a * b),
+            BinaryOp::Div => rows!(|a: f32, b: f32| a / b),
+            _ => {}
+        }
         for row in row0..row1 {
             let base = row * rl;
             for j in 0..rl {
@@ -204,10 +224,7 @@ fn binary_row_bcast_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp, rl: u
                 let a = *l.add(i);
                 let b = *r.add(j);
                 *o.add(i) = match op {
-                    BinaryOp::Add => a + b,
-                    BinaryOp::Sub => a - b,
-                    BinaryOp::Mul => a * b,
-                    BinaryOp::Div => a / b,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => unreachable!(),
                     BinaryOp::Max => a.max(b),
                     BinaryOp::Min => a.min(b),
                     BinaryOp::Pow => a.powf(b),
@@ -378,6 +395,116 @@ pub fn dump_thunk_profile() {
     }
 }
 
+/// `Copy`, `ActivationInPlace`, `BinaryFull(Mul)` in a row: `act(gate) · up`, a
+/// gated MLP's middle. For a long prompt each buffer is several MB, so three
+/// passes read back from memory what the pass before wrote; here a piece at a
+/// time goes through all three. Every buffer ends up as it would have.
+struct GateRun {
+    src: usize,
+    tmp: usize,
+    up: usize,
+    out: usize,
+    len: usize,
+}
+
+impl GateRun {
+    const THUNKS: usize = 3;
+    /// A multiple of every activation kernel's lanes, so the pieces do not
+    /// change which elements its scalar tail takes.
+    const PIECE: usize = 2048;
+
+    fn at(thunks: &[Thunk], arena_len: usize) -> Option<Self> {
+        let [
+            Thunk::Copy { src, dst: tmp, len },
+            Thunk::ActivationInPlace {
+                data,
+                len: act_len,
+                act: Activation::Silu,
+            },
+            Thunk::BinaryFull {
+                lhs,
+                rhs,
+                dst: out,
+                len: mul_len,
+                lhs_len,
+                rhs_len,
+                op: BinaryOp::Mul,
+                elem_bytes: 4,
+                ..
+            },
+            ..,
+        ] = thunks
+        else {
+            return None;
+        };
+        let n = *len as usize;
+        if data != tmp
+            || lhs != tmp
+            || [act_len, mul_len, lhs_len, rhs_len]
+                .iter()
+                .any(|l| **l != *len)
+            || !crate::pool::should_parallelize(n)
+        {
+            return None;
+        }
+        let run = Self {
+            src: *src,
+            tmp: *tmp,
+            up: *rhs,
+            out: *out,
+            len: n,
+        };
+        // Buffers apart, or the very same: then a piece depends on no other.
+        let apart = |a: usize, b: usize| !arena_ranges_overlap(a, n, b, n);
+        let ok = [run.src, run.tmp, run.up, run.out]
+            .iter()
+            .all(|a| a + n * 4 <= arena_len)
+            && [run.src, run.up, run.out]
+                .iter()
+                .all(|&a| apart(a, run.tmp))
+            && [run.src, run.up]
+                .iter()
+                .all(|&a| a == run.out || apart(a, run.out));
+        ok.then_some(run)
+    }
+
+    /// # Safety
+    /// `base` is the arena [`Self::at`] was given the length of.
+    unsafe fn run(&self, base: *mut u8) {
+        let base = base as usize;
+        crate::pool::par_for(self.len.div_ceil(Self::PIECE), 1, &|off, cnt| {
+            for i in off..off + cnt {
+                let n = Self::PIECE.min(self.len - i * Self::PIECE);
+                let at = |buf: usize| (base + buf + i * Self::PIECE * 4) as *mut f32;
+                // SAFETY: inside the arena; the pieces of a buffer are disjoint,
+                // and `tmp` is apart from the others.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(at(self.src), at(self.tmp), n);
+                    crate::kernels::silu_inplace(std::slice::from_raw_parts_mut(at(self.tmp), n));
+                    mul_piece(at(self.tmp), at(self.up), at(self.out), n);
+                }
+            }
+        });
+    }
+}
+
+/// `o[i] = l[i]·r[i]`; `o` may be `r`.
+///
+/// # Safety
+/// All three hold `n` floats.
+unsafe fn mul_piece(l: *const f32, r: *const f32, o: *mut f32, n: usize) {
+    // SAFETY: the caller's.
+    unsafe {
+        #[cfg(rlx_cpu_x86)]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return binary_contig_avx2(l, r, o, 0, n, BinaryOp::Mul);
+        }
+        for i in 0..n {
+            *o.add(i) = *l.add(i) * *r.add(i);
+        }
+    }
+}
+
 /// Do the arena byte ranges `[a, a + a_elems*4)` and `[c, c + c_elems*4)`
 /// overlap at all?
 ///
@@ -496,13 +623,21 @@ pub fn execute_thunks(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     // spin instead, and this thread's share of the work is done by the worker
     // it runs on. Thread-local kernel state (MoE residency masks, counters)
     // then lives on that worker.
+    //
+    // Not on a host that is slow to wake its workers (`crate::warm`): there the
+    // caller spins through each join itself, and only regions started from
+    // outside the pool find the workers kept awake.
     #[cfg(not(target_family = "wasm"))]
     if exec_in_pool()
         && rayon::current_thread_index().is_none()
         && crate::pool::num_threads() > 1
         && !waits_on_peers(schedule)
+        && !crate::warm::enabled()
     {
-        return rayon::scope(|_| execute_thunks_here(schedule, arena_buf));
+        return rayon::scope(|_| {
+            let _busy = crate::warm::Busy::enter();
+            execute_thunks_here(schedule, arena_buf)
+        });
     }
     execute_thunks_here(schedule, arena_buf)
 }
@@ -526,6 +661,10 @@ fn exec_in_pool() -> bool {
 }
 
 fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
+    // A pool worker driving a graph must not pick up a keeper while it waits
+    // for one of the graph's joins.
+    #[cfg(not(target_family = "wasm"))]
+    let _busy = rayon::current_thread_index().map(|_| crate::warm::Busy::enter());
     crate::moe_residency::reset_gmm_counters();
     if let Some(layers) = schedule.moe_resident_layers.clone() {
         crate::moe_residency::set_per_layer_masks(Some(layers));
@@ -604,10 +743,17 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     *kv_seq as usize,
                     *heads as usize,
                 );
-                if sdpa_row_blocked(q, k, *mask_kind, *bhsd)
-                    && sdpa_sme_blocks(q, k, *head_dim as usize, *v_head_dim as usize)
+                if (sdpa_row_blocked(q, k, *mask_kind, *bhsd)
+                    && sdpa_sme_blocks(q, k, *head_dim as usize, *v_head_dim as usize))
+                    || sdpa_causal_blocks(
+                        q,
+                        k,
+                        h * (*head_dim as usize + *v_head_dim as usize),
+                        *mask_kind,
+                        *bhsd,
+                    )
                 {
-                    Some(0)
+                    Some(0) // buffers of its own
                 } else {
                     // One `q × k` score block per (batch, head): the paths
                     // below slice it as `idx * q_s * k_s`. `max(q, k)²` made
@@ -738,7 +884,13 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     .then(|| crate::thunk::plan_for(schedule).clone());
     #[cfg(feature = "wave-exec")]
     let (mut wave_cursor, mut wave_until) = (0usize, 0usize);
+    // Runs of thunks taken together ([`GateRun`]), also only without diagnostics.
+    let in_order = !trace_thunks && !write_trace && watch.is_none();
+    let mut gate_until = 0;
     for i in 0..len {
+        if i < gate_until {
+            continue;
+        }
         #[cfg(feature = "wave-exec")]
         if let Some(plan) = waves.as_deref() {
             if i < wave_until {
@@ -1898,14 +2050,13 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             ($f:expr) => {{
                                 let f = $f;
                                 if crate::pool::should_parallelize(len) {
-                                    use rayon::prelude::*;
-                                    o.par_iter_mut()
-                                        .enumerate()
-                                        .with_min_len(crate::pool::chunk_floor(len))
-                                        .for_each(|(i, out)| {
-                                            let (li, ri) = idx(i);
+                                    let chunk = crate::pool::chunk_floor(len);
+                                    crate::pool::par_chunks_mut(o, chunk, 1, |k, out| {
+                                        for (i, out) in out.iter_mut().enumerate() {
+                                            let (li, ri) = idx(k * chunk + i);
                                             *out = f(l[li], r[ri]);
-                                        });
+                                        }
+                                    });
                                 } else {
                                     for i in 0..len {
                                         let (li, ri) = idx(i);
@@ -1997,9 +2148,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     }
                                 };
                                 if crate::pool::should_parallelize(len) {
-                                    use rayon::prelude::*;
                                     let chunk = crate::pool::chunk_floor(len).next_multiple_of(4);
-                                    o.par_chunks_mut(chunk).enumerate().for_each(|(k, oc)| {
+                                    crate::pool::par_chunks_mut(o, chunk, 1, |k, oc| {
                                         let off = k * chunk;
                                         kernel(
                                             &l[off..off + oc.len()],
@@ -2027,12 +2177,15 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 ($f:expr) => {{
                                     let f = $f;
                                     if crate::pool::should_parallelize(len) {
-                                        use rayon::prelude::*;
-                                        o.par_iter_mut()
-                                            .zip(l.par_iter())
-                                            .zip(r.par_iter())
-                                            .with_min_len(crate::pool::chunk_floor(len))
-                                            .for_each(|((out, a), b)| *out = f(*a, *b));
+                                        let chunk = crate::pool::chunk_floor(len);
+                                        crate::pool::par_chunks_mut(o, chunk, 1, |k, out| {
+                                            let at = k * chunk;
+                                            let (l, r) =
+                                                (&l[at..at + out.len()], &r[at..at + out.len()]);
+                                            for ((out, a), b) in out.iter_mut().zip(l).zip(r) {
+                                                *out = f(*a, *b);
+                                            }
+                                        });
                                     } else {
                                         for i in 0..len {
                                             o[i] = f(l[i], r[i]);
@@ -2068,11 +2221,10 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                         }
                                     };
                                     if crate::pool::should_parallelize(len) {
-                                        use rayon::prelude::*;
                                         let chunk = crate::pool::chunk_floor(len);
-                                        o.par_chunks_mut(chunk)
-                                            .enumerate()
-                                            .for_each(|(k, oc)| run(k * chunk, oc));
+                                        crate::pool::par_chunks_mut(o, chunk, 1, |k, oc| {
+                                            run(k * chunk, oc)
+                                        });
                                     } else {
                                         run(0, o);
                                     }
@@ -2184,25 +2336,21 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                         }
                                     };
                                     if crate::pool::should_parallelize(len) {
-                                        use rayon::prelude::*;
-                                        o.par_chunks_mut(n_in)
-                                            .enumerate()
-                                            .with_min_len(
-                                                (crate::pool::chunk_floor(len) / n_in).max(1),
-                                            )
-                                            .for_each(row);
+                                        let min = (crate::pool::chunk_floor(len) / n_in).max(1);
+                                        crate::pool::par_chunks_mut(o, n_in, min, |k, out| {
+                                            row((k, out))
+                                        });
                                     } else {
                                         o.chunks_mut(n_in).enumerate().for_each(row);
                                     }
                                 } else if crate::pool::should_parallelize(len) {
-                                    use rayon::prelude::*;
-                                    o.par_iter_mut()
-                                        .enumerate()
-                                        .with_min_len(crate::pool::chunk_floor(len))
-                                        .for_each(|(i, out)| {
-                                            let (li, ri) = idx(i);
+                                    let chunk = crate::pool::chunk_floor(len);
+                                    crate::pool::par_chunks_mut(o, chunk, 1, |k, out| {
+                                        for (i, out) in out.iter_mut().enumerate() {
+                                            let (li, ri) = idx(k * chunk + i);
                                             *out = f(l[li], r[ri]);
-                                        });
+                                        }
+                                    });
                                 } else {
                                     for i in 0..len {
                                         let (li, ri) = idx(i);
@@ -2324,6 +2472,12 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             }
 
             Thunk::Copy { src, dst, len } => {
+                if in_order && let Some(gate) = GateRun::at(&thunks[i..], arena_buf.len()) {
+                    // SAFETY: `at` checked the ranges against the arena.
+                    unsafe { gate.run(base) };
+                    gate_until = i + GateRun::THUNKS;
+                    continue;
+                }
                 let mut len = *len as usize;
                 if *src == *dst || len == 0 {
                     continue;
@@ -2583,6 +2737,73 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         continue;
                     }
 
+                    // ── Decode (one query row) on x86-64: a task per key block ──
+                    #[cfg(rlx_cpu_x86)]
+                    if by_keys::available()
+                        && b == 1
+                        && q_s == 1
+                        && *softcap == 0.0
+                        && matches!(
+                            mask_kind,
+                            rlx_ir::op::MaskKind::Custom | rlx_ir::op::MaskKind::None
+                        )
+                    {
+                        let custom = matches!(mask_kind, rlx_ir::op::MaskKind::Custom)
+                            && !mask_data.is_empty();
+                        let live: Vec<usize> = (0..k_s)
+                            .filter(|&ki| !custom || mask_data[ki] >= mask_thr)
+                            .collect();
+                        if !live.is_empty() {
+                            let row = by_keys::Row {
+                                q: q_data,
+                                k: k_data,
+                                v: v_data,
+                                live: &live,
+                                nh,
+                                group,
+                                dh,
+                                dh_v,
+                                krs,
+                                vrs,
+                                scale,
+                            };
+                            row.attend(out_data);
+                            continue;
+                        }
+                    }
+
+                    // ── A few query rows under a bias that only hides keys ──
+                    // (a short run of tokens on a cache): each row as above, so
+                    // it comes out as it would in a step of its own.
+                    #[cfg(rlx_cpu_x86)]
+                    if by_keys::available()
+                        && b == 1
+                        && (2..=16).contains(&q_s)
+                        && *softcap == 0.0
+                        && matches!(mask_kind, rlx_ir::op::MaskKind::Bias)
+                        && let Some(live) = by_keys::seen(mask_data, nh, q_s, k_s)
+                    {
+                        let rows: Vec<_> = live
+                            .iter()
+                            .enumerate()
+                            .map(|(qi, live)| by_keys::Row {
+                                q: &q_data[qi * qrs..],
+                                k: k_data,
+                                v: v_data,
+                                live,
+                                nh,
+                                group,
+                                dh,
+                                dh_v,
+                                krs,
+                                vrs,
+                                scale,
+                            })
+                            .collect();
+                        by_keys::Row::attend_all(&rows, out_data);
+                        continue;
+                    }
+
                     // ── Decode over a long context: split the keys too ──
                     // One query row against thousands of keys (a page's
                     // features under cross-attention, a long KV cache) with
@@ -2617,7 +2838,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         }
                     }
 
-                    // ── Decode (one query row) on x86-64: a task per head ──
+                    // ── Decode (one query row) on x86-64 without FMA: a task per head ──
                     // Short rows take the sequential path below, which runs
                     // every head on one thread; long ones take the strided
                     // path, which without a BLAS is two loop-nest GEMMs. Both
@@ -2685,7 +2906,10 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     dh_v,
                                 );
                                 o.fill(0.0);
-                                for &ki in &live {
+                                for (j, &ki) in live.iter().enumerate() {
+                                    if let Some(&next) = live.get(j + PREFETCH_KEYS) {
+                                        prefetch_row(v_d, next * vrs + kv_hi * dh_v, dh_v);
+                                    }
                                     let sc = scores[ki];
                                     if sc > score_thr {
                                         let v_off = ki * vrs + kv_hi * dh_v;
@@ -2775,7 +2999,9 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     // exceeds the NEON compute cost. Use direct strided NEON
                     // with zero dispatch overhead.
                     // For batch≥2: always BLAS + par_for (parallelism wins).
-                    if b == 1 && q_s.max(k_s) <= cfg.sdpa_seq_threshold {
+                    let causal_blocks =
+                        sdpa_causal_blocks(q_s, k_s, nh * (dh + dh_v), *mask_kind, bhsd);
+                    if !causal_blocks && b == 1 && q_s.max(k_s) <= cfg.sdpa_seq_threshold {
                         // ── Sequential NEON path (zero overhead) ──
                         let scores = &mut sdpa_scores[..ss];
                         #[cfg(rlx_cpu_neon)]
@@ -3020,6 +3246,95 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                         0.0,
                                     );
                                 }
+                            });
+                        }
+                    } else if causal_blocks {
+                        // ── Causal, blocked GEMM: only the keys a row may see ──
+                        // Blocks of query rows, each scored against the keys
+                        // up to its last row's: half the work of the full
+                        // q_s×k_s matrix, in a buffer that stays in L2. The
+                        // keys left out are those the mask gives weight 0.
+                        #[cfg(all(
+                            target_arch = "x86_64",
+                            not(rlx_cpu_blas),
+                            rlx_cpu_blocked_gemm
+                        ))]
+                        {
+                            let prompt = crate::prompt_attention::Prompt {
+                                q: q_data,
+                                k: k_data,
+                                v: v_data,
+                                batch: b,
+                                q_s,
+                                k_s,
+                                nh,
+                                group,
+                                dh,
+                                dh_v,
+                                qrs,
+                                krs,
+                                vrs,
+                                scale,
+                                softcap: cap,
+                            };
+                            if prompt.supported() {
+                                prompt.attend(out_data);
+                                continue;
+                            }
+                        }
+                        #[cfg(rlx_cpu_blocked_gemm)]
+                        {
+                            let blocks = q_s.div_ceil(SDPA_CAUSAL_ROWS);
+                            let q_offset = k_s.saturating_sub(q_s);
+                            let q_addr = q_data.as_ptr() as usize;
+                            let k_addr = k_data.as_ptr() as usize;
+                            let v_addr = v_data.as_ptr() as usize;
+                            let o_addr = out_data.as_mut_ptr() as usize;
+                            crate::pool::par_claim(b * nh * blocks, &|t| {
+                                let (bh, q0) = (t / blocks, t % blocks * SDPA_CAUSAL_ROWS);
+                                let (bi, hi) = (bh / nh, bh % nh);
+                                let kv_hi = hi / group; // GQA/MQA: shared KV head
+                                let rows = SDPA_CAUSAL_ROWS.min(q_s - q0);
+                                let keys = (q_offset + q0 + rows).min(k_s);
+                                let mut sc = vec![0f32; rows * keys];
+                                crate::blas::sgemm_general(
+                                    (q_addr as *const f32).add((bi * q_s + q0) * qrs + hi * dh),
+                                    (k_addr as *const f32).add(bi * k_s * krs + kv_hi * dh),
+                                    sc.as_mut_ptr(),
+                                    rows,
+                                    keys,
+                                    dh,
+                                    scale,
+                                    0.0,
+                                    qrs,
+                                    krs,
+                                    keys,
+                                    false,
+                                    true,
+                                );
+                                apply_softcap(&mut sc, cap);
+                                for (r, row) in sc.chunks_exact_mut(keys).enumerate() {
+                                    let seen = (q_offset + q0 + r + 1).min(keys);
+                                    row[seen..].fill(mask_neg);
+                                }
+                                crate::kernels::neon_softmax(&mut sc, rows, keys);
+                                // SAFETY: a task writes its own head's columns
+                                // of its own rows.
+                                crate::blas::sgemm_general(
+                                    sc.as_ptr(),
+                                    (v_addr as *const f32).add(bi * k_s * vrs + kv_hi * dh_v),
+                                    (o_addr as *mut f32).add((bi * q_s + q0) * hs_v + hi * dh_v),
+                                    rows,
+                                    dh_v,
+                                    keys,
+                                    1.0,
+                                    0.0,
+                                    keys,
+                                    vrs,
+                                    hs_v,
+                                    false,
+                                    false,
+                                );
                             });
                         }
                     } else {
@@ -4912,11 +5227,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     }
                                 };
                                 if crate::pool::should_parallelize(total) {
-                                    use rayon::prelude::*;
-                                    out.par_chunks_mut(d1)
-                                        .with_min_len((crate::pool::chunk_floor(total) / d1).max(1))
-                                        .enumerate()
-                                        .for_each(|(i, o)| row(i, o));
+                                    let min = (crate::pool::chunk_floor(total) / d1).max(1);
+                                    crate::pool::par_chunks_mut(out, d1, min, row);
                                 } else {
                                     for (i, o) in out.chunks_mut(d1).enumerate() {
                                         row(i, o);
@@ -5407,6 +5719,307 @@ fn decode_attention_split_k(
     }
 }
 
+/// One query row of attention over blocks of keys, for a decode step.
+///
+/// A key's row holds every head, so a task per head hops a row (often a page)
+/// per key, which neither the hardware prefetcher nor the TLB likes, and query
+/// heads that share a KV head each fetch it. Here a task takes a run of keys for
+/// all heads and reads their rows in order, once. Blocks combine as in
+/// [`decode_attention_split_k`]; their size depends on the key count only, so the
+/// result does not depend on the thread count.
+#[cfg(rlx_cpu_x86)]
+mod by_keys {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+
+    /// Keys per block, at least (a multiple of 8, for the exponentials).
+    const KEYS: usize = 16;
+    /// Blocks at most: each is merged on the calling thread.
+    const BLOCKS: usize = 32;
+    /// Rows fetched ahead.
+    const AHEAD: usize = 2;
+
+    pub(super) fn available() -> bool {
+        !crate::config::portable()
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+    }
+
+    /// The keys each query row sees under `bias` (`[heads, rows, keys]`), if
+    /// every head hides the same ones and it does nothing else: 0 where seen, a
+    /// large negative where not. `None` otherwise, or if a row sees no key.
+    pub(super) fn seen(
+        bias: &[f32],
+        heads: usize,
+        rows: usize,
+        keys: usize,
+    ) -> Option<Vec<Vec<usize>>> {
+        const HIDDEN: f32 = -1e8;
+        let (first, rest) = bias.split_at_checked(rows * keys)?;
+        if !first.iter().all(|&b| b == 0.0 || b <= HIDDEN)
+            || !rest
+                .chunks_exact(rows * keys)
+                .take(heads - 1)
+                .all(|h| h == first)
+        {
+            return None;
+        }
+        first
+            .chunks_exact(keys)
+            .map(|row| {
+                let live: Vec<usize> = (0..keys).filter(|&k| row[k] == 0.0).collect();
+                (!live.is_empty()).then_some(live)
+            })
+            .collect()
+    }
+
+    /// `q` `[nh·dh]`; keys and values `krs` / `vrs` apart; `live` the unmasked keys.
+    pub(super) struct Row<'a> {
+        pub q: &'a [f32],
+        pub k: &'a [f32],
+        pub v: &'a [f32],
+        pub live: &'a [usize],
+        pub nh: usize,
+        pub group: usize,
+        pub dh: usize,
+        pub dh_v: usize,
+        pub krs: usize,
+        pub vrs: usize,
+        pub scale: f32,
+    }
+
+    #[inline(always)]
+    fn fetch(row: &[f32]) {
+        for line in row.chunks(16) {
+            // SAFETY: a hint, and the address is inside `row`.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
+        }
+    }
+
+    #[inline(always)]
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        let (a64, a_rest) = a.as_chunks::<64>();
+        let (b64, b_rest) = b.as_chunks::<64>();
+        let mut acc = [0f32; 64];
+        for (a, b) in a64.iter().zip(b64) {
+            for i in 0..64 {
+                acc[i] = a[i].mul_add(b[i], acc[i]);
+            }
+        }
+        let mut sum = [0f32; 16];
+        for i in 0..16 {
+            sum[i] = (acc[i] + acc[i + 16]) + (acc[i + 32] + acc[i + 48]);
+        }
+        let (a16, a_rest) = a_rest.as_chunks::<16>();
+        let (b16, b_rest) = b_rest.as_chunks::<16>();
+        for (a, b) in a16.iter().zip(b16) {
+            for i in 0..16 {
+                sum[i] = a[i].mul_add(b[i], sum[i]);
+            }
+        }
+        let mut tail = 0f32;
+        for (a, b) in a_rest.iter().zip(b_rest) {
+            tail = a.mul_add(*b, tail);
+        }
+        let mut four = [0f32; 4];
+        for i in 0..4 {
+            four[i] = (sum[i] + sum[i + 4]) + (sum[i + 8] + sum[i + 12]);
+        }
+        (four[0] + four[1]) + (four[2] + four[3]) + tail
+    }
+
+    impl Row<'_> {
+        /// Floats per head and block: the largest score, the exponentials' sum
+        /// relative to it, and the values weighted by them.
+        fn stride(&self) -> usize {
+            2 + self.dh_v
+        }
+
+        /// Write the heads' outputs, `[nh·dh_v]`.
+        pub(super) fn attend(&self, out: &mut [f32]) {
+            Self::attend_all(std::slice::from_ref(self), out);
+        }
+
+        /// Keys per block, and blocks.
+        fn blocks(&self) -> (usize, usize) {
+            let per = self.live.len().div_ceil(BLOCKS).next_multiple_of(KEYS);
+            (per, self.live.len().div_ceil(per))
+        }
+
+        /// The outputs of several query rows on one cache (`rows` differ in `q`
+        /// and `live` only), one after another. A task takes a block of keys for
+        /// all of them, so the cache is read once.
+        pub(super) fn attend_all(rows: &[Self], out: &mut [f32]) {
+            let Some(first) = rows.first() else { return };
+            let size = first.nh * first.stride();
+            let blocks = rows.iter().map(|r| r.blocks().1).max().unwrap_or(0);
+            let mut part = vec![0f32; rows.len() * blocks * size];
+            let base = part.as_mut_ptr() as usize;
+            let wide = std::is_x86_feature_detected!("avx512f");
+            crate::pool::par_for(blocks, 1, &|off, cnt| {
+                let mut scores = Vec::new();
+                for b in off..off + cnt {
+                    for (r, row) in rows.iter().enumerate() {
+                        let (per, n) = row.blocks();
+                        if b >= n {
+                            continue;
+                        }
+                        scores.resize(row.nh * per, 0f32);
+                        // SAFETY: each block of a row is one task's, and owns
+                        // `size` floats.
+                        let part = unsafe {
+                            let at = (r * blocks + b) * size;
+                            std::slice::from_raw_parts_mut((base as *mut f32).add(at), size)
+                        };
+                        let end = ((b + 1) * per).min(row.live.len());
+                        // SAFETY: the features were detected (`available`, `wide`).
+                        unsafe {
+                            if wide {
+                                row.block_avx512(b * per..end, per, &mut scores, part);
+                            } else {
+                                row.block_avx2(b * per..end, per, &mut scores, part);
+                            }
+                        }
+                    }
+                }
+            });
+            let outs = out.chunks_exact_mut(first.nh * first.dh_v);
+            for ((row, part), out) in rows.iter().zip(part.chunks_exact(blocks * size)).zip(outs) {
+                let part = &part[..row.blocks().1 * size];
+                // SAFETY: the features were detected.
+                unsafe {
+                    if wide {
+                        row.merge_avx512(part, size, out);
+                    } else {
+                        row.merge_avx2(part, size, out);
+                    }
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx512f,avx2,fma")]
+        fn block_avx512(
+            &self,
+            keys: std::ops::Range<usize>,
+            per: usize,
+            scores: &mut [f32],
+            part: &mut [f32],
+        ) {
+            self.block(keys, per, scores, part);
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        fn block_avx2(
+            &self,
+            keys: std::ops::Range<usize>,
+            per: usize,
+            scores: &mut [f32],
+            part: &mut [f32],
+        ) {
+            self.block(keys, per, scores, part);
+        }
+
+        /// One block of keys for every head. Needs AVX2 and FMA.
+        #[inline(always)]
+        fn block(
+            &self,
+            keys: std::ops::Range<usize>,
+            per: usize,
+            scores: &mut [f32],
+            part: &mut [f32],
+        ) {
+            use std::arch::x86_64::*;
+            let (dh, dh_v) = (self.dh, self.dh_v);
+            let n = keys.len();
+            let kv_heads = self.nh.div_ceil(self.group);
+            for (j, i) in keys.clone().enumerate() {
+                if let Some(&next) = self.live.get(i + AHEAD).filter(|_| i + AHEAD < keys.end) {
+                    fetch(&self.k[next * self.krs..][..kv_heads * dh]);
+                }
+                let row = &self.k[self.live[i] * self.krs..][..kv_heads * dh];
+                for h in 0..self.nh {
+                    let key = &row[h / self.group * dh..][..dh];
+                    scores[h * per + j] = dot(&self.q[h * dh..][..dh], key) * self.scale;
+                }
+            }
+            for (s, p) in scores
+                .chunks_exact_mut(per)
+                .zip(part.chunks_exact_mut(self.stride()))
+            {
+                let m = s[..n].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                for s in s.as_chunks_mut::<8>().0.iter_mut().take(n.div_ceil(8)) {
+                    // SAFETY: AVX2 and FMA are there; `s` holds 8 floats.
+                    unsafe {
+                        let x = _mm256_sub_ps(_mm256_loadu_ps(s.as_ptr()), _mm256_set1_ps(m));
+                        _mm256_storeu_ps(s.as_mut_ptr(), crate::kernels::avx2_exp8(x));
+                    }
+                }
+                p[0] = m;
+                p[1] = s[..n].iter().sum();
+            }
+            for (j, i) in keys.clone().enumerate() {
+                if let Some(&next) = self.live.get(i + AHEAD).filter(|_| i + AHEAD < keys.end) {
+                    fetch(&self.v[next * self.vrs..][..kv_heads * dh_v]);
+                }
+                let row = &self.v[self.live[i] * self.vrs..][..kv_heads * dh_v];
+                for (h, p) in part.chunks_exact_mut(self.stride()).enumerate() {
+                    let w = scores[h * per + j];
+                    let value = &row[h / self.group * dh_v..][..dh_v];
+                    for (o, v) in p[2..].iter_mut().zip(value) {
+                        *o = w.mul_add(*v, *o);
+                    }
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx512f,avx2,fma")]
+        fn merge_avx512(&self, part: &[f32], size: usize, out: &mut [f32]) {
+            self.merge(part, size, out);
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        fn merge_avx2(&self, part: &[f32], size: usize, out: &mut [f32]) {
+            self.merge(part, size, out);
+        }
+
+        /// A head's output is `Σ e^{m−M}·o / Σ e^{m−M}·l` over its blocks.
+        #[inline(always)]
+        fn merge(&self, part: &[f32], size: usize, out: &mut [f32]) {
+            for (h, out) in out.chunks_exact_mut(self.dh_v).take(self.nh).enumerate() {
+                let blocks = || {
+                    part.chunks_exact(size)
+                        .map(|p| &p[h * self.stride()..][..self.stride()])
+                };
+                let max = blocks().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+                let sum: f32 = blocks().map(|p| (p[0] - max).exp() * p[1]).sum();
+                out.fill(0.0);
+                for p in blocks() {
+                    let w = (p[0] - max).exp() / sum;
+                    for (o, v) in out.iter_mut().zip(&p[2..]) {
+                        *o += w * v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How many keys ahead a decode step's attention fetches. A head reads a few
+/// lines of each key's row, a page or so apart, which the hardware does not
+/// predict: after a few hundred keys the stalls were most of the time.
+#[cfg(rlx_cpu_x86)]
+const PREFETCH_KEYS: usize = 16;
+
+/// Ask for `n` floats of `data` from `at`.
+#[cfg(rlx_cpu_x86)]
+#[inline]
+fn prefetch_row(data: &[f32], at: usize, n: usize) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    for line in data[at..at + n].chunks(16) {
+        // SAFETY: a hint, and the address is inside `data`.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
+    }
+}
+
 /// `dots[j] = Σ_d q[d]·k[keys[j]·stride + off + d]`, summed in `d` order with
 /// one multiply and one add per term — exactly the scalar loop
 /// `dot += q[d] * k[d]`, so bit-identical to it. The scalar loop is a serial
@@ -5433,6 +6046,9 @@ pub(super) fn dots_by_key_lanes(
         0
     };
     for (j, group) in keys[..lanes].chunks(8).enumerate() {
+        for &ki in keys[8 * j..].iter().skip(PREFETCH_KEYS).take(8) {
+            prefetch_row(k, ki * stride + off, n);
+        }
         // A short last group repeats its last key in the spare lanes.
         let rows: [&[f32]; 8] = std::array::from_fn(|l| {
             let ki = group[l.min(group.len() - 1)];
@@ -5532,6 +6148,36 @@ pub(crate) fn sdpa_row_blocked(
         )
 }
 
+/// Query rows scored together by the causal blocked path.
+#[cfg(rlx_cpu_blocked_gemm)]
+const SDPA_CAUSAL_ROWS: usize = 64;
+
+/// Whether attention scores blocks of rows against only the keys causal
+/// masking leaves them: a longer `[B, S, H, D]` query on the blocked GEMM.
+/// With a vendor BLAS the per-head path stays (see [`sdpa_sme_blocks`]).
+///
+/// `work` is what one score costs over all heads: head width for Q·Kᵀ plus
+/// head width for scores·V. Too little of it in all goes to the paths that do
+/// not fan out, whatever `sdpa_seq_threshold` says of the lengths. Not on
+/// SME2, which has its own GEMM. The scratch sizing asks this too: these
+/// blocks bring their own buffers.
+pub(crate) fn sdpa_causal_blocks(
+    q_s: usize,
+    k_s: usize,
+    work: usize,
+    mask: rlx_ir::op::MaskKind,
+    bhsd: bool,
+) -> bool {
+    const MIN_WORK: usize = 1 << 20;
+    cfg!(all(rlx_cpu_blocked_gemm, not(rlx_cpu_amx_sme)))
+        && !bhsd
+        && matches!(mask, rlx_ir::op::MaskKind::Causal)
+        && q_s >= 8
+        && k_s >= q_s
+        && q_s.saturating_mul(k_s).saturating_mul(work) >= MIN_WORK
+        && !crate::config::portable()
+}
+
 /// Query rows per block: ~2M scores (8 MB), a multiple of 32 (the SME tile).
 /// Only the SME row-blocked attention path uses it.
 #[cfg(rlx_cpu_amx_sme)]
@@ -5616,6 +6262,68 @@ mod coalesce_tests {
 }
 
 #[cfg(test)]
+mod gate_run_tests {
+    use super::*;
+
+    /// The run leaves in every buffer what its three thunks would, also when the
+    /// product goes over the gate or `up`; buffers half over each other are left
+    /// to the thunks.
+    #[test]
+    fn matches_the_three_thunks() {
+        const N: usize = 150_001;
+        if !crate::pool::should_parallelize(N) {
+            return;
+        }
+        let thunks = |up: usize, out: usize| {
+            let len = N as u32;
+            [
+                Thunk::Copy {
+                    src: 0,
+                    dst: N * 4,
+                    len,
+                },
+                Thunk::ActivationInPlace {
+                    data: N * 4,
+                    len,
+                    act: Activation::Silu,
+                },
+                Thunk::BinaryFull {
+                    lhs: N * 4,
+                    rhs: up,
+                    dst: out,
+                    len,
+                    lhs_len: len,
+                    rhs_len: len,
+                    op: BinaryOp::Mul,
+                    out_dims_bcast: Default::default(),
+                    bcast_lhs_strides: Default::default(),
+                    bcast_rhs_strides: Default::default(),
+                    elem_bytes: 4,
+                },
+            ]
+        };
+        let start: Vec<f32> = (0..4 * N).map(|i| (i as f32 * 0.37).sin() * 5.0).collect();
+        for out in [0, 2, 3] {
+            let mut arena = start.clone();
+            let run = GateRun::at(&thunks(2 * N * 4, out * N * 4), 4 * N * 4).unwrap();
+            // SAFETY: the arena is as long as `at` was told.
+            unsafe { run.run(arena.as_mut_ptr().cast()) };
+            let mut want = start.clone();
+            let mut act = start[..N].to_vec();
+            crate::kernels::silu_inplace(&mut act);
+            want[N..2 * N].copy_from_slice(&act);
+            for i in 0..N {
+                want[out * N + i] = act[i] * start[2 * N + i];
+            }
+            assert!(arena == want, "product at buffer {out}");
+        }
+        let half = 2 * N * 4 + N * 2 / 4 * 4;
+        assert!(GateRun::at(&thunks(2 * N * 4, half), 4 * N * 4).is_none());
+        assert!(GateRun::at(&thunks(2 * N * 4, 3 * N * 4), 4 * N * 4 - 4).is_none());
+    }
+}
+
+#[cfg(test)]
 mod split_k_tests {
     use super::decode_attention_split_k;
 
@@ -5684,6 +6392,49 @@ mod split_k_tests {
             .fold(0f32, f32::max);
         assert!(worst < 1e-5, "split-K attention off by {worst:e}");
     }
+
+    /// The same over key blocks: one key, a short block, many blocks, and head
+    /// widths with and without whole registers.
+    #[cfg(rlx_cpu_x86)]
+    #[test]
+    fn key_blocks_match_softmax_attention() {
+        if !super::by_keys::available() {
+            return;
+        }
+        for (nh, nkv, dh, k_s) in [
+            (4, 2, 32, 1500),
+            (1, 1, 64, 1),
+            (6, 6, 20, 37),
+            (16, 8, 128, 500),
+        ] {
+            let (group, krs) = (nh / nkv, nkv * dh + 8);
+            let f = |i: usize, s: usize| (((i * 2654435761 + s) % 1999) as f32 / 999.5) - 1.0;
+            let q: Vec<f32> = (0..nh * dh).map(|i| f(i, 1)).collect();
+            let k: Vec<f32> = (0..k_s * krs).map(|i| f(i, 2)).collect();
+            let v: Vec<f32> = (0..k_s * krs).map(|i| f(i, 3)).collect();
+            let live: Vec<usize> = (0..k_s).filter(|i| i % 5 != 2).collect();
+            let scale = (dh as f32).powf(-0.5);
+            let mut got = vec![f32::NAN; nh * dh];
+            super::by_keys::Row {
+                q: &q,
+                k: &k,
+                v: &v,
+                live: &live,
+                nh,
+                group,
+                dh,
+                dh_v: dh,
+                krs,
+                vrs: krs,
+                scale,
+            }
+            .attend(&mut got);
+            let want = reference(&q, &k, &v, &live, nh, group, dh, krs, scale);
+            for (a, b) in got.iter().zip(&want) {
+                assert!((a - b).abs() < 1e-5, "{nh}x{dh} over {k_s}: {a} vs {b}");
+            }
+        }
+    }
 }
 
 /// Copy `n` f32s; short rows as one fixed-size move (a `memcpy` call costs
@@ -5748,6 +6499,7 @@ unsafe fn transpose_plane(
     rows: usize,
     cols: usize,
 ) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     const T: usize = 16;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let (r4, c4) = (rows / 4 * 4, cols / 4 * 4);

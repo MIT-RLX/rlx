@@ -445,9 +445,9 @@ pub unsafe fn execute_fft1d_f64(
         && (outer as u64) * (n_complex as u64) >= (1 << 15)
         && cpu_fft_parallel_enabled();
     if parallel {
-        use rayon::prelude::*;
         let p = FftArenaPtr(base);
-        (0..outer).into_par_iter().for_each_init(
+        crate::pool::par_with(
+            outer,
             || {
                 (
                     vec![0f64; n_complex],
@@ -455,7 +455,7 @@ pub unsafe fn execute_fft1d_f64(
                     scratch_template.clone(),
                 )
             },
-            move |(re, im, scratch), o| run_row(p.ptr(), re, im, scratch, o),
+            |(re, im, scratch), o| run_row(p.ptr(), re, im, scratch, o),
         );
     } else {
         let mut re = vec![0f64; n_complex];
@@ -694,9 +694,7 @@ pub fn fft1d_q32_block_parallel(
         ));
     }
     let plan = rlx_ir::fft::FftQ32Plan::new(n_complex, inverse, norm, scale)?;
-    use rayon::prelude::*;
-    data.par_chunks_exact_mut(plan.row_elems())
-        .for_each(|row| plan.run_row(row));
+    crate::pool::par_chunks_mut(data, plan.row_elems(), 1, |_, row| plan.run_row(row));
     Ok(())
 }
 
@@ -823,9 +821,9 @@ pub unsafe fn execute_fft1d_f32(
         && (outer as u64) * (n_complex as u64) >= (1 << 15)
         && cpu_fft_parallel_enabled();
     if parallel {
-        use rayon::prelude::*;
         let p = FftArenaPtr(base);
-        (0..outer).into_par_iter().for_each_init(
+        crate::pool::par_with(
+            outer,
             || {
                 (
                     vec![0f32; n_complex],
@@ -833,7 +831,7 @@ pub unsafe fn execute_fft1d_f32(
                     scratch_template.clone(),
                 )
             },
-            move |(re, im, scratch), o| run_row(p.ptr(), re, im, scratch, o),
+            |(re, im, scratch), o| run_row(p.ptr(), re, im, scratch, o),
         );
     } else {
         let mut re = vec![0f32; n_complex];
@@ -931,11 +929,11 @@ unsafe fn fft_pow2_rows_batched_f32(
     let parallel =
         groups >= 2 && (outer as u64) * (n as u64) >= (1 << 15) && cpu_fft_parallel_enabled();
     if parallel {
-        use rayon::prelude::*;
         let p = FftArenaPtr(base);
-        (0..groups).into_par_iter().for_each_init(
+        crate::pool::par_with(
+            groups,
             || (vec![[0f32; W]; n], vec![[0f32; W]; n]),
-            move |(re, im), gi| run_group(p.ptr(), re, im, gi),
+            |(re, im), gi| run_group(p.ptr(), re, im, gi),
         );
     } else {
         let mut re = vec![[0f32; W]; n];
@@ -1260,9 +1258,9 @@ pub unsafe fn execute_fft1d_c64(
         && (outer as u64) * (n_complex as u64) >= (1 << 15)
         && cpu_fft_parallel_enabled();
     if parallel {
-        use rayon::prelude::*;
         let p = FftArenaPtr(base);
-        (0..outer).into_par_iter().for_each_init(
+        crate::pool::par_with(
+            outer,
             || {
                 (
                     vec![0f32; n_complex],
@@ -1270,7 +1268,7 @@ pub unsafe fn execute_fft1d_c64(
                     scratch_template.clone(),
                 )
             },
-            move |(re, im, scratch), o| run_row(p.ptr(), re, im, scratch, o),
+            |(re, im, scratch), o| run_row(p.ptr(), re, im, scratch, o),
         );
     } else {
         let mut re = vec![0f32; n_complex];
@@ -2034,11 +2032,12 @@ pub unsafe fn execute_fft1d_pocketfft(
             }
         };
         if outer >= 8 && (outer as u64) * (n as u64) >= (1 << 15) && cpu_fft_parallel_enabled() {
-            use rayon::prelude::*;
             let p = FftArenaPtr(base);
-            (0..outer)
-                .into_par_iter()
-                .for_each_init(|| Vec::with_capacity(n), move |row, o| run(p.ptr(), row, o));
+            crate::pool::par_with(
+                outer,
+                || Vec::with_capacity(n),
+                |row, o| run(p.ptr(), row, o),
+            );
         } else {
             let mut row = Vec::with_capacity(n);
             for o in 0..outer {

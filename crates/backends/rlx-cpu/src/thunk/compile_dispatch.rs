@@ -326,7 +326,13 @@ pub fn compile_thunks_with_rng(
             (folds, skip)
         })
     };
+    // The node each thunk computes, for the fusions after the loop.
+    let mut owner: Vec<NodeId> = Vec::with_capacity(graph.len());
+    let mut previous = None;
     for node in graph.nodes() {
+        if let Some(previous) = previous.replace(node.id) {
+            owner.resize(thunks.len(), previous);
+        }
         if let Some((folds, skip)) = &gather_folds {
             if skip.contains(&node.id) {
                 thunks.push(Thunk::Nop);
@@ -1653,6 +1659,9 @@ pub fn compile_thunks_with_rng(
             (t, _) => t,
         };
         thunks.push(t);
+    }
+    if let Some(last) = previous {
+        owner.resize(thunks.len(), last);
     }
 
     let cfg = crate::config::RuntimeConfig::global();
@@ -3263,6 +3272,7 @@ pub fn compile_thunks_with_rng(
         _ => false,
     });
 
+    let readers = Readers::new(graph, &thunks, &owner);
     if should_fuse {
         // Build non-Nop index for pattern matching across Nop gaps
         let active: Vec<usize> = thunks
@@ -3273,7 +3283,8 @@ pub fn compile_thunks_with_rng(
             .collect();
 
         let mut kill = vec![false; thunks.len()]; // mark thunks to remove
-        let mut insertions: Vec<(usize, Thunk)> = Vec::new(); // (position, replacement)
+        // (position, replacement, thunk whose result it writes)
+        let mut insertions: Vec<(usize, Thunk, usize)> = Vec::new();
 
         let mut ai = 0;
         while ai < active.len() {
@@ -3292,17 +3303,20 @@ pub fn compile_thunks_with_rng(
                 // a[0] must be FusedMmBiasAct or Sgemm (QKV projection).
                 // Capture its K (input width) and N (3·qkv_hidden) so we can
                 // reject shapes the fused kernel can't represent.
-                let (hidden, qkv_w, qkv_b, has_b, qkv_k, qkv_n) = match t0 {
+                let (hidden, qkv_w, qkv_b, has_b, qkv_k, qkv_n, qkv_dst, qkv_m) = match t0 {
                     Thunk::FusedMmBiasAct {
                         a,
                         w,
                         bias,
+                        c,
+                        m,
                         k,
                         n,
                         act: None,
-                        ..
-                    } => (*a, *w, *bias, true, *k as usize, *n as usize),
-                    Thunk::Sgemm { a, b, k, n, .. } => (*a, *b, 0, false, *k as usize, *n as usize),
+                    } => (*a, *w, *bias, true, *k as usize, *n as usize, *c, *m),
+                    Thunk::Sgemm { a, b, c, m, k, n } => {
+                        (*a, *b, 0, false, *k as usize, *n as usize, *c, *m)
+                    }
                     _ => return None,
                 };
 
@@ -3352,31 +3366,36 @@ pub fn compile_thunks_with_rng(
                 };
 
                 let (_attn_real_idx, attn_t) = a(attn_ai)?;
-                let (batch, seq, heads, head_dim, mask, mask_kind, kv_seq, softcap) = match attn_t {
-                    Thunk::Attention {
-                        batch,
-                        seq,
-                        heads,
-                        head_dim,
-                        mask,
-                        mask_kind,
-                        kv_seq,
-                        softcap,
-                        ..
-                    } => (
-                        *batch, *seq, *heads, *head_dim, *mask, *mask_kind, *kv_seq, *softcap,
-                    ),
-                    _ => return None,
-                };
+                let (batch, seq, heads, head_dim, mask, mask_kind, kv_seq, softcap, scale) =
+                    match attn_t {
+                        Thunk::Attention {
+                            batch,
+                            seq,
+                            heads,
+                            head_dim,
+                            mask,
+                            mask_kind,
+                            kv_seq,
+                            softcap,
+                            scale,
+                            ..
+                        } => (
+                            *batch, *seq, *heads, *head_dim, *mask, *mask_kind, *kv_seq, *softcap,
+                            *scale,
+                        ),
+                        _ => return None,
+                    };
                 // The fused kernel synthesizes Causal / SlidingWindow in-kernel
                 // and reads the buffer for Custom; it has no additive-`Bias`
                 // path, no attention logit soft-cap (Gemma 2), and its in-kernel
                 // position math assumes prefill (`q_seq == kv_seq`, i.e. no KV
-                // cache). Fall back to the unfused Attention thunk (which honors
-                // softcap) for anything else.
+                // cache), and it scales scores by `head_dim^-0.5` only. Fall back
+                // to the unfused Attention thunk (which honors softcap and scale)
+                // for anything else.
                 if matches!(mask_kind, rlx_ir::op::MaskKind::Bias)
                     || kv_seq != seq
                     || softcap != 0.0
+                    || scale != (head_dim as f32).powf(-0.5)
                 {
                     return None;
                 }
@@ -3384,19 +3403,25 @@ pub fn compile_thunks_with_rng(
                 // Next active must be out projection (FusedMmBiasAct or Sgemm).
                 // Capture its K (qkv_hidden) and N (output width) too.
                 let (_out_real_idx, out_t) = a(attn_ai + 1)?;
-                let (out_w, out_b, out_has_b, out_dst, out_k, out_n) = match out_t {
+                let (out_w, out_b, out_has_b, out_dst, out_k, out_n, out_a, out_m) = match out_t {
                     Thunk::FusedMmBiasAct {
+                        a,
                         w,
                         bias,
                         c,
+                        m,
                         k,
                         n,
                         act: None,
-                        ..
-                    } => (*w, *bias, true, *c, *k as usize, *n as usize),
-                    Thunk::Sgemm { b: w, c, k, n, .. } => {
-                        (*w, 0, false, *c, *k as usize, *n as usize)
-                    }
+                    } => (*w, *bias, true, *c, *k as usize, *n as usize, *a, *m),
+                    Thunk::Sgemm {
+                        a,
+                        b: w,
+                        c,
+                        m,
+                        k,
+                        n,
+                    } => (*w, 0, false, *c, *k as usize, *n as usize, *a, *m),
                     _ => return None,
                 };
                 // The kernel's one `has_bias` covers both projections. A
@@ -3428,6 +3453,81 @@ pub fn compile_thunks_with_rng(
                     return None;
                 }
                 let total_active = attn_ai + 2; // number of active thunks consumed
+
+                // The thunks follow each other; that they feed each other is
+                // another matter. Q, K and V are the thirds of the projection,
+                // in that order, rotated alike.
+                if qkv_m != batch * seq || out_m != qkv_m {
+                    return None;
+                }
+                let third = |t: &Thunk, i: usize| match t {
+                    Thunk::Narrow {
+                        src,
+                        dst,
+                        outer,
+                        src_stride,
+                        inner,
+                        elem_bytes: 4,
+                        ..
+                    } if *src == qkv_dst + i * hs_us * 4
+                        && *outer == qkv_m
+                        && *inner == hs
+                        && *src_stride == 3 * hs =>
+                    {
+                        Some(*dst)
+                    }
+                    _ => None,
+                };
+                let (mut q_at, mut k_at, v_at) = (third(t1, 0)?, third(t2, 1)?, third(t3, 2)?);
+                if has_rope {
+                    let rotated = |t: Option<(usize, &Thunk)>, from: usize| match t?.1 {
+                        Thunk::Rope {
+                            src,
+                            dst,
+                            cos,
+                            sin,
+                            cos_row_stride,
+                            head_dim: width,
+                            n_rot,
+                            ..
+                        } if *src == from
+                            && (*cos, *sin) == (cos_off, sin_off)
+                            && *width == head_dim
+                            && *n_rot == head_dim
+                            && *cos_row_stride == head_dim / 2
+                            // One row a position, the same for every batch.
+                            && cl >= seq * (head_dim / 2)
+                            && (batch == 1 || cl < batch * seq * (head_dim / 2)) =>
+                        {
+                            Some(*dst)
+                        }
+                        _ => None,
+                    };
+                    (q_at, k_at) = (rotated(a(4), q_at)?, rotated(a(5), k_at)?);
+                }
+                match attn_t {
+                    Thunk::Attention {
+                        q,
+                        k,
+                        v,
+                        out,
+                        kv_heads,
+                        v_head_dim,
+                        bhsd: false,
+                        ..
+                    } if (*q, *k, *v) == (q_at, k_at, v_at)
+                        && *out == out_a
+                        && *kv_heads == heads
+                        && *v_head_dim == head_dim => {}
+                    _ => return None,
+                }
+                // Nothing of what the kernel does not write is read elsewhere.
+                let nodes: Vec<NodeId> = (0..total_active)
+                    .map(|off| owner[active[ai + off]])
+                    .collect();
+                if !readers.stay_inside(&nodes) {
+                    return None;
+                }
 
                 Some((
                     total_active,
@@ -3465,7 +3565,7 @@ pub fn compile_thunks_with_rng(
                     }
                 }
                 // Insert replacement at position of the QKV thunk
-                insertions.push((active[ai], fused_thunk));
+                insertions.push((active[ai], fused_thunk, active[ai + count - 1]));
                 ai += count;
             } else {
                 ai += 1;
@@ -3475,16 +3575,21 @@ pub fn compile_thunks_with_rng(
         // Rebuild thunk list: keep non-killed, insert fused at right positions
         if !insertions.is_empty() {
             let mut new_thunks = Vec::with_capacity(thunks.len());
+            let mut new_owner = Vec::with_capacity(thunks.len());
             let mut insert_idx = 0;
             for (i, t) in thunks.into_iter().enumerate() {
                 if insert_idx < insertions.len() && insertions[insert_idx].0 == i {
-                    new_thunks.push(insertions[insert_idx].1.clone());
+                    let (_, fused, last) = &insertions[insert_idx];
+                    new_thunks.push(fused.clone());
+                    new_owner.push(owner[*last]);
                     insert_idx += 1;
                 }
                 if !kill[i] {
                     new_thunks.push(t);
+                    new_owner.push(owner[i]);
                 }
             }
+            owner = new_owner;
             if cfg.verbose >= 1 {
                 eprintln!(
                     "[rlx] fused_attention: {} attention blocks fused",
@@ -3508,9 +3613,21 @@ pub fn compile_thunks_with_rng(
             .collect();
 
         let mut kill = vec![false; thunks.len()];
-        let mut insertions: Vec<(usize, Thunk)> = Vec::new();
+        let mut insertions: Vec<(usize, Thunk, usize)> = Vec::new();
 
         let a = |ai: usize| -> Option<&Thunk> { active.get(ai).map(|&i| &thunks[i]) };
+
+        // Whether a `FusedResidualLN` adds just these two buffers.
+        let adds = |t: &Thunk, one: usize, other: usize| match t {
+            Thunk::FusedResidualLN {
+                x, res, has_bias, ..
+            } => {
+                !has_bias
+                    && one != other
+                    && ((*x, *res) == (one, other) || (*x, *res) == (other, one))
+            }
+            _ => false,
+        };
 
         let mut ai = 0;
         while ai < active.len() {
@@ -3522,59 +3639,80 @@ pub fn compile_thunks_with_rng(
                 let ffn2 = a(ai + 3)?;
                 let rln2 = a(ai + 4)?;
 
-                let (hidden, qkv_w, qkv_b, out_w, out_b, mask, batch, seq, hs, nh, dh) = match fab {
-                    Thunk::FusedAttnBlock {
-                        hidden,
-                        qkv_w,
-                        qkv_b,
-                        out_w,
-                        out_b,
-                        mask,
-                        // FusedBertLayer applies only the per-key padding mask;
-                        // it has no synthesized causal/sliding path, so it must
-                        // not swallow a non-`Custom` attention block.
-                        mask_kind: rlx_ir::op::MaskKind::Custom,
-                        batch,
-                        seq,
-                        hs,
-                        nh,
-                        dh,
-                        // FusedBertLayer's kernel assumes hidden == hs == in == out;
-                        // only fold a same-width attention block.
-                        in_dim,
-                        out_dim,
-                        has_bias: true,
-                        has_rope: false,
-                        ..
-                    } if *in_dim == *hs && *out_dim == *hs => (
-                        *hidden, *qkv_w, *qkv_b, *out_w, *out_b, *mask, *batch, *seq, *hs, *nh, *dh,
-                    ),
+                let (hidden, qkv_w, qkv_b, out_w, out_b, mask, batch, seq, hs, nh, dh, attn) =
+                    match fab {
+                        Thunk::FusedAttnBlock {
+                            out,
+                            hidden,
+                            qkv_w,
+                            qkv_b,
+                            out_w,
+                            out_b,
+                            mask,
+                            // FusedBertLayer applies only the per-key padding mask;
+                            // it has no synthesized causal/sliding path, so it must
+                            // not swallow a non-`Custom` attention block.
+                            mask_kind: rlx_ir::op::MaskKind::Custom,
+                            batch,
+                            seq,
+                            hs,
+                            nh,
+                            dh,
+                            // FusedBertLayer's kernel assumes hidden == hs == in == out;
+                            // only fold a same-width attention block.
+                            in_dim,
+                            out_dim,
+                            has_bias: true,
+                            has_rope: false,
+                            ..
+                        } if *in_dim == *hs && *out_dim == *hs => (
+                            *hidden, *qkv_w, *qkv_b, *out_w, *out_b, *mask, *batch, *seq, *hs, *nh,
+                            *dh, *out,
+                        ),
+                        _ => return None,
+                    };
+                let (ln1_g, ln1_b, eps1, ln1) = match rln1 {
+                    Thunk::FusedResidualLN { g, b, eps, out, .. } if adds(rln1, attn, hidden) => {
+                        (*g, *b, *eps, *out)
+                    }
                     _ => return None,
                 };
-                let (ln1_g, ln1_b, eps1) = match rln1 {
-                    Thunk::FusedResidualLN { g, b, eps, .. } => (*g, *b, *eps),
-                    _ => return None,
-                };
-                let (fc1_w, fc1_b, int_dim) = match ffn1 {
+                let (fc1_w, fc1_b, int_dim, fc1) = match ffn1 {
                     Thunk::FusedMmBiasAct {
+                        a,
                         w,
                         bias,
+                        c,
+                        k,
                         n,
                         act: Some(Activation::Gelu),
                         ..
-                    } => (*w, *bias, *n),
+                    } if *a == ln1 && *k == hs => (*w, *bias, *n, *c),
                     _ => return None,
                 };
-                let (fc2_w, fc2_b) = match ffn2 {
+                let (fc2_w, fc2_b, fc2) = match ffn2 {
                     Thunk::FusedMmBiasAct {
-                        w, bias, act: None, ..
-                    } => (*w, *bias),
+                        a,
+                        w,
+                        bias,
+                        c,
+                        k,
+                        n,
+                        act: None,
+                        ..
+                    } if *a == fc1 && *k == int_dim && *n == hs => (*w, *bias, *c),
                     _ => return None,
                 };
                 let (ln2_g, ln2_b, eps2, out) = match rln2 {
-                    Thunk::FusedResidualLN { g, b, eps, out, .. } => (*g, *b, *eps, *out),
+                    Thunk::FusedResidualLN { g, b, eps, out, .. } if adds(rln2, fc2, ln1) => {
+                        (*g, *b, *eps, *out)
+                    }
                     _ => return None,
                 };
+                let nodes: Vec<NodeId> = (0..5).map(|off| owner[active[ai + off]]).collect();
+                if !readers.stay_inside(&nodes) {
+                    return None;
+                }
 
                 for off in 0..5 {
                     kill[active[ai + off]] = true;
@@ -3606,6 +3744,7 @@ pub fn compile_thunks_with_rng(
                         dh,
                         int_dim,
                     },
+                    active[ai + 4],
                 ));
                 Some(5)
             })();
@@ -3648,8 +3787,10 @@ pub fn compile_thunks_with_rng(
                     nh,
                     dh,
                     interleaved,
+                    attn,
                 ) = match a(ai)? {
                     Thunk::FusedAttnBlock {
+                        out,
                         hidden,
                         qkv_w,
                         out_w,
@@ -3684,12 +3825,15 @@ pub fn compile_thunks_with_rng(
                         *nh,
                         *dh,
                         *interleaved,
+                        *out,
                     ),
                     _ => return None,
                 };
                 // FusedResidualLN for LN1
-                let (ln1_g, ln1_b, eps1) = match a(ai + 1)? {
-                    Thunk::FusedResidualLN { g, b, eps, .. } => (*g, *b, *eps),
+                let (ln1_g, ln1_b, eps1, ln1) = match a(ai + 1)? {
+                    t @ Thunk::FusedResidualLN { g, b, eps, out, .. } if adds(t, attn, hidden) => {
+                        (*g, *b, *eps, *out)
+                    }
                     _ => return None,
                 };
                 // Consumed active thunks to remove (the kept weight `Concat`s are
@@ -3697,41 +3841,79 @@ pub fn compile_thunks_with_rng(
                 let mut kills: Vec<usize> = vec![ai, ai + 1];
                 // Optional runtime weight Concat (fc11‖fc12), then Sgemm.
                 let mut o = 2;
-                if matches!(a(ai + o)?, Thunk::Concat { .. }) {
-                    o += 1;
-                }
-                let fused_fc_w = match a(ai + o)? {
-                    Thunk::Sgemm { b: w, .. } => *w,
+                let concat_dst = match a(ai + o)? {
+                    Thunk::Concat { dst, .. } => {
+                        o += 1;
+                        Some(*dst)
+                    }
+                    _ => None,
+                };
+                let (fused_fc_w, fc1, fc1_n) = match a(ai + o)? {
+                    Thunk::Sgemm {
+                        a, b: w, c, k, n, ..
+                    } if *a == ln1 && *k == hs => (*w, *c, *n),
                     _ => return None,
                 };
                 kills.push(ai + o);
                 o += 1;
                 // FusedSwiGLU — int_dim is its half width; the exec only handles
                 // up‖gate (gate is the SECOND half), so require !gate_first.
-                let int_dim = match a(ai + o)? {
+                let (int_dim, gated) = match a(ai + o)? {
                     Thunk::FusedSwiGLU {
+                        src,
+                        dst,
                         n_half,
                         gate_first: false,
                         ..
-                    } => *n_half,
+                    } if *src == fc1 && fc1_n == 2 * n_half => (*n_half, *dst),
                     _ => return None,
                 };
                 kills.push(ai + o);
                 o += 1;
                 // Sgemm (fc2)
-                let fc2_w = match a(ai + o)? {
-                    Thunk::Sgemm { b: w, .. } => *w,
+                let (fc2_w, fc2) = match a(ai + o)? {
+                    Thunk::Sgemm {
+                        a, b: w, c, k, n, ..
+                    } if *a == gated && *k == int_dim && *n == hs => (*w, *c),
                     _ => return None,
                 };
                 kills.push(ai + o);
                 o += 1;
                 // FusedResidualLN for LN2
                 let (ln2_g, ln2_b, eps2, out) = match a(ai + o)? {
-                    Thunk::FusedResidualLN { g, b, eps, out, .. } => (*g, *b, *eps, *out),
+                    t @ Thunk::FusedResidualLN { g, b, eps, out, .. } if adds(t, fc2, ln1) => {
+                        (*g, *b, *eps, *out)
+                    }
                     _ => return None,
                 };
                 kills.push(ai + o);
+                let nodes: Vec<NodeId> = kills.iter().map(|&k| owner[active[k]]).collect();
+                if !readers.stay_inside(&nodes) {
+                    return None;
+                }
                 let consumed = o + 1;
+
+                // The kernel runs where LN2 did, after the kept `Concat`. The
+                // plan may have given that `Concat` the buffer of an attention
+                // input, dead by then in the unfused order: the kernel would
+                // read weights as hidden states.
+                if let Some(dst) = concat_dst {
+                    let f = std::mem::size_of::<f32>();
+                    let end = dst + hs as usize * 2 * int_dim as usize * f;
+                    let tokens = batch as usize * seq as usize;
+                    let read_late = [
+                        (hidden, tokens * hs as usize),
+                        (mask, tokens),
+                        (cos, cos_len as usize),
+                        (sin, cos_len as usize),
+                    ];
+                    if read_late
+                        .iter()
+                        .any(|&(at, n)| at < end && dst < at + n * f)
+                    {
+                        return None;
+                    }
+                }
 
                 for ki in kills {
                     kill[active[ki]] = true;
@@ -3769,6 +3951,7 @@ pub fn compile_thunks_with_rng(
                         int_dim,
                         interleaved,
                     },
+                    active[ai + o],
                 ));
                 Some(consumed)
             })();
@@ -3782,16 +3965,21 @@ pub fn compile_thunks_with_rng(
 
         if !insertions.is_empty() {
             let mut new_thunks = Vec::with_capacity(thunks.len());
+            let mut new_owner = Vec::with_capacity(thunks.len());
             let mut ins_idx = 0;
             for (i, t) in thunks.into_iter().enumerate() {
                 if ins_idx < insertions.len() && insertions[ins_idx].0 == i {
-                    new_thunks.push(insertions[ins_idx].1.clone());
+                    let (_, fused, last) = &insertions[ins_idx];
+                    new_thunks.push(fused.clone());
+                    new_owner.push(owner[*last]);
                     ins_idx += 1;
                 }
                 if !kill[i] {
                     new_thunks.push(t);
+                    new_owner.push(owner[i]);
                 }
             }
+            owner = new_owner;
             if cfg.verbose >= 1 {
                 eprintln!(
                     "[rlx] fused_layer: {} full transformer layers fused",
@@ -3878,6 +4066,13 @@ pub fn compile_thunks_with_rng(
             // one reader (the Rope). Anything else and rewriting would
             // skip a needed write.
             if read_offsets.get(&n_dst).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            // The Rope will read the parent later than the plan knows. And a
+            // view into the Narrow has an offset the count above misses.
+            if !slice_outlives(&thunks, narrow, j)
+                || !readers.stay_inside(&[owner[narrow], owner[j]])
+            {
                 continue;
             }
 
@@ -3984,6 +4179,12 @@ pub fn compile_thunks_with_rng(
                 } => (*src, *src_stride),
                 _ => continue,
             };
+            // The Attention will read the parents later than the plan knows.
+            if ![q_n, k_n, v_n].into_iter().all(|n| {
+                slice_outlives(&thunks, n, i) && readers.stay_inside(&[owner[n], owner[i]])
+            }) {
+                continue;
+            }
 
             if let Thunk::Attention {
                 q,
@@ -4016,6 +4217,8 @@ pub fn compile_thunks_with_rng(
         }
     }
 
+    let thunks = split_large_attention(thunks, MAX_ATTENTION_SCORES);
+
     ThunkSchedule {
         thunks,
         moe_resident: None,
@@ -4029,6 +4232,257 @@ pub fn compile_thunks_with_rng(
         #[cfg(feature = "wave-exec")]
         waves: Default::default(),
     }
+}
+
+/// Who reads each node of a graph, for fusions that leave some of what they
+/// replace unwritten.
+struct Readers {
+    users: HashMap<NodeId, Vec<NodeId>>,
+    outputs: std::collections::HashSet<NodeId>,
+    /// Nodes without a thunk of their own: views, and nodes folded into others.
+    silent: std::collections::HashSet<NodeId>,
+}
+
+impl Readers {
+    fn new(graph: &Graph, thunks: &[Thunk], owner: &[NodeId]) -> Self {
+        let mut users: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for n in graph.nodes() {
+            for &i in &n.inputs {
+                users.entry(i).or_default().push(n.id);
+            }
+        }
+        let mut silent: std::collections::HashSet<NodeId> =
+            graph.nodes().iter().map(|n| n.id).collect();
+        for (t, id) in thunks.iter().zip(owner) {
+            if !matches!(t, Thunk::Nop) {
+                silent.remove(id);
+            }
+        }
+        Self {
+            users,
+            outputs: graph.outputs.iter().copied().collect(),
+            silent,
+        }
+    }
+
+    /// Whether all but the last of `nodes` are read by `nodes` alone, directly
+    /// or through views, and none is a result of the graph.
+    fn stay_inside(&self, nodes: &[NodeId]) -> bool {
+        let Some((_, inner)) = nodes.split_last() else {
+            return true;
+        };
+        let mut open: Vec<NodeId> = inner.to_vec();
+        while let Some(id) = open.pop() {
+            if self.outputs.contains(&id) {
+                return false;
+            }
+            for &u in self.users.get(&id).into_iter().flatten() {
+                if nodes.contains(&u) {
+                    continue;
+                }
+                if !self.silent.contains(&u) {
+                    return false;
+                }
+                open.push(u);
+            }
+        }
+        true
+    }
+}
+
+/// Scores one attention may hold at once: 1 GiB of f32.
+const MAX_ATTENTION_SCORES: usize = 1 << 28;
+
+/// Cut an attention over so many queries that its scores, `batch · heads ·
+/// queries · keys`, exceed `max` into several over fewer. A query's result
+/// depends on no other query, so each block writes its own rows of the output:
+/// a video model's 16,000 tokens and 12 heads took 11 GB of scores.
+///
+/// Only where the queries are contiguous (not `[B, H, S, D]`) and the mask does
+/// not go by the query's position.
+fn split_large_attention(thunks: Vec<Thunk>, max: usize) -> Vec<Thunk> {
+    let mut out = Vec::with_capacity(thunks.len());
+    for t in thunks {
+        let Thunk::Attention {
+            batch,
+            seq,
+            kv_seq,
+            heads,
+            head_dim,
+            v_head_dim,
+            mask_kind,
+            q_row_stride,
+            k_row_stride,
+            v_row_stride,
+            bhsd: false,
+            ..
+        } = &t
+        else {
+            out.push(t);
+            continue;
+        };
+        let per_query = *heads as usize * *kv_seq as usize;
+        let (b, s) = (*batch as usize, *seq as usize);
+        let by_position = !matches!(
+            mask_kind,
+            rlx_ir::op::MaskKind::None | rlx_ir::op::MaskKind::Custom
+        );
+        if by_position
+            || b * s * per_query <= max
+            || (sdpa_row_blocked(s, *kv_seq as usize, *mask_kind, false)
+                && sdpa_sme_blocks(
+                    s,
+                    *kv_seq as usize,
+                    *head_dim as usize,
+                    *v_head_dim as usize,
+                ))
+        {
+            out.push(t);
+            continue;
+        }
+        let bytes = |rows: usize, stride: u32| rows * stride as usize * 4;
+        let (keys, q_stride) = (*kv_seq as usize, *q_row_stride);
+        let (k_stride, v_stride) = (*k_row_stride, *v_row_stride);
+        let out_stride = *heads * *v_head_dim;
+        let rows = (max / per_query.max(1)).max(1);
+        for bi in 0..b {
+            for first in (0..s).step_by(rows) {
+                let mut block = t.clone();
+                if let Thunk::Attention {
+                    q,
+                    k,
+                    v,
+                    mask,
+                    out,
+                    batch,
+                    seq,
+                    mask_kind,
+                    ..
+                } = &mut block
+                {
+                    *q += bytes(bi * s + first, q_stride);
+                    *k += bytes(bi * keys, k_stride);
+                    *v += bytes(bi * keys, v_stride);
+                    if matches!(mask_kind, rlx_ir::op::MaskKind::Custom) {
+                        *mask += bytes(bi * keys, 1);
+                    }
+                    *out += bytes(bi * s + first, out_stride);
+                    *batch = 1;
+                    *seq = rows.min(s - first) as u32;
+                }
+                out.push(block);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod split_attention_tests {
+    use super::*;
+
+    /// Two batches of 9 queries over 7 keys, in blocks of a few queries.
+    #[test]
+    fn blocks_of_queries_give_the_whole_result() {
+        let (b, s, keys, heads, dim) = (2usize, 9usize, 7usize, 3usize, 4usize);
+        for masked in [false, true] {
+            let mut g = Graph::new("t");
+            let f = |d: &[usize]| Shape::new(d, rlx_ir::DType::F32);
+            let q = g.input("q", f(&[b, s, heads * dim]));
+            let k = g.input("k", f(&[b, keys, heads * dim]));
+            let v = g.input("v", f(&[b, keys, heads * dim]));
+            let m = g.input("m", f(&[b, keys]));
+            let y = if masked {
+                g.attention(q, k, v, m, heads, dim, f(&[b, s, heads * dim]))
+            } else {
+                let none = rlx_ir::op::MaskKind::None;
+                g.attention_kind(q, k, v, heads, dim, none, f(&[b, s, heads * dim]))
+            };
+            g.set_outputs(vec![y]);
+            let plan = rlx_opt::memory::plan_memory(&g);
+            let run = |max: usize| {
+                let mut arena = Arena::from_plan(plan.clone());
+                for (n, id) in [q, k, v].into_iter().enumerate() {
+                    for (i, x) in arena.slice_mut(id).iter_mut().enumerate() {
+                        *x = ((i * (n + 3)) as f32 * 0.61).sin();
+                    }
+                }
+                for (i, x) in arena.slice_mut(m).iter_mut().enumerate() {
+                    *x = f32::from(i % 4 != 1);
+                }
+                let mut schedule = compile_thunks(&g, &arena);
+                schedule.thunks = split_large_attention(schedule.thunks, max);
+                let blocks = (schedule.thunks.iter())
+                    .filter(|t| matches!(t, Thunk::Attention { .. }))
+                    .count();
+                execute_thunks(&schedule, arena.raw_buf_mut());
+                (blocks, arena.slice(y).to_vec())
+            };
+            let (one, want) = run(usize::MAX);
+            let (many, got) = run(4 * heads * keys);
+            assert_eq!((one, many), (1, b * 3));
+            for (a, b) in got.iter().zip(&want) {
+                assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+            }
+        }
+    }
+}
+
+/// Whether what the `Narrow` at `narrow` copies is still in its source when the
+/// thunk at `reader` runs, and while that thunk writes. The memory plan keeps a
+/// source only up to its last reader in the graph, the `Narrow`, and may give its
+/// buffer to anything after that, the reader's own output included. Thunks whose
+/// writes are not listed here count as overwriting it.
+fn slice_outlives(thunks: &[Thunk], narrow: usize, reader: usize) -> bool {
+    let Thunk::Narrow {
+        src,
+        outer,
+        src_stride,
+        inner,
+        elem_bytes,
+        ..
+    } = &thunks[narrow]
+    else {
+        return false;
+    };
+    let last_row = (*outer as usize).saturating_sub(1) * *src_stride as usize;
+    let end = src + (last_row + *inner as usize) * *elem_bytes as usize;
+    narrow < reader
+        && thunks[narrow + 1..=reader].iter().all(|t| {
+            let (dst, bytes) = match t {
+                Thunk::Nop => return true,
+                Thunk::Narrow {
+                    dst,
+                    outer,
+                    dst_stride,
+                    elem_bytes,
+                    ..
+                } => (
+                    *dst,
+                    *outer as usize * *dst_stride as usize * *elem_bytes as usize,
+                ),
+                Thunk::Rope {
+                    dst,
+                    batch,
+                    seq,
+                    hidden,
+                    ..
+                } => (*dst, *batch as usize * *seq as usize * *hidden as usize * 4),
+                Thunk::Attention {
+                    out,
+                    batch,
+                    seq,
+                    heads,
+                    v_head_dim,
+                    ..
+                } => (
+                    *out,
+                    *batch as usize * *seq as usize * *heads as usize * *v_head_dim as usize * 4,
+                ),
+                _ => return false,
+            };
+            dst + bytes <= *src || end <= dst
+        })
 }
 
 /// What a `Conv3d` applies in its store beyond its bias (`conv3d_activation_fusion`).

@@ -325,7 +325,12 @@ fn physical_ram_bytes_uncached() -> Option<usize> {
             .ok()?;
         String::from_utf8(out.stdout).ok()?.trim().parse().ok()
     }
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    // A 32-bit module cannot hold more than its address space, whatever the machine has.
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(u32::MAX as usize)
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_arch = "wasm32")))]
     {
         None
     }
@@ -364,6 +369,15 @@ fn max_cache_bytes() -> Option<usize> {
             .map(|ram| (ram as f64 * DEFAULT_CACHE_RAM_FRACTION) as usize)
             .filter(|&b| b > 0),
     }
+}
+
+/// Whether the cache is on and its budget has room for `bytes` of f32 weights.
+pub(crate) fn can_hold(bytes: usize) -> bool {
+    within_budget(cache_enabled(), max_cache_bytes(), bytes)
+}
+
+fn within_budget(enabled: bool, max: Option<usize>, bytes: usize) -> bool {
+    enabled && max.is_none_or(|max| bytes <= max)
 }
 
 /// Return dense `[k×n]` weights (GGUF row-major `[n,k]` layout) for `w_bytes`.
@@ -571,6 +585,14 @@ mod tests {
         c.insert_evict(key(1), &big, 400, Some(100)); // 400 > budget 100, alone → kept
         assert_eq!(c.map.len(), 1);
         assert!(c.map.contains_key(&key(1)));
+    }
+
+    #[test]
+    fn a_stack_is_cached_only_where_it_fits() {
+        assert!(within_budget(true, Some(100), 100));
+        assert!(!within_budget(true, Some(100), 101));
+        assert!(within_budget(true, None, usize::MAX));
+        assert!(!within_budget(false, None, 1));
     }
 
     #[test]

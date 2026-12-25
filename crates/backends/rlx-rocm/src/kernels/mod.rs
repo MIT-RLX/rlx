@@ -338,6 +338,7 @@ fn current_matmul_schedule() -> MatmulScheduleChoice {
 pub fn schedule_target() -> rlx_ir::kernel_schedule::Target {
     use rlx_ir::kernel_schedule::Target;
     match crate::hip::rocm_target_arch().as_deref() {
+        Some("gfx900") => Target::ROCM_GFX900,
         Some("gfx908") => Target::ROCM_GFX908,
         Some("gfx1103") => Target::ROCM_GFX1103,
         _ => Target::PORTABLE,

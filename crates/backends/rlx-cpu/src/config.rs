@@ -87,16 +87,9 @@ impl HwInfo {
             ) {
                 info.cache_line = v.trim().parse().unwrap_or(0);
             }
-            if let Ok(v) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index0/size")
-            {
-                // Parse "32K" or "32768"
-                let s = v.trim().to_uppercase();
-                if s.ends_with('K') {
-                    info.l1d_cache = s[..s.len() - 1].parse::<usize>().unwrap_or(0) * 1024;
-                } else {
-                    info.l1d_cache = s.parse().unwrap_or(0);
-                }
-            }
+            // index0 is L1d and index1 L1i, so index2 is the unified L2.
+            info.l1d_cache = sysfs_cache_bytes(0);
+            info.l2_cache = sysfs_cache_bytes(2);
         }
 
         info
@@ -141,6 +134,20 @@ impl HwInfo {
             64
         }
     }
+}
+
+/// Size of cpu0's cache `index` in bytes ("32K", "1M" or "32768"), or 0.
+#[cfg(target_os = "linux")]
+fn sysfs_cache_bytes(index: usize) -> usize {
+    let path = format!("/sys/devices/system/cpu/cpu0/cache/index{index}/size");
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let s = text.trim();
+    let (digits, unit) = match s.as_bytes().last() {
+        Some(b'K' | b'k') => (&s[..s.len() - 1], 1024),
+        Some(b'M' | b'm') => (&s[..s.len() - 1], 1024 * 1024),
+        _ => (s, 1),
+    };
+    digits.parse::<usize>().unwrap_or(0) * unit
 }
 
 #[cfg(target_vendor = "apple")]

@@ -854,6 +854,14 @@ impl CpuExecutable {
         Some(unsafe { read_as_f32(buf.as_ptr().add(off), dtype, len) })
     }
 
+    /// The input slot that holds resident handle `name` (see `arena_handles`).
+    fn in_place_handle(&self, name: &str) -> Option<NodeId> {
+        self.arena_handles
+            .contains(name)
+            .then(|| self.input_ids.get(name).copied())
+            .flatten()
+    }
+
     /// Write inputs and execute: persistent handles first (they act as default
     /// inputs), then the explicit `inputs`, which override handles of the same
     /// name. Then sync any handle named after an output (`out{idx}`).
@@ -882,10 +890,12 @@ impl CpuExecutable {
             if let Some(&id) = self.input_ids.get(name)
                 && self.arena.has_buffer(id)
             {
-                self.write_input(id, data);
                 if self.arena_handles.remove(name) {
                     self.keep_ranges = None;
+                    let held = self.read_output(id);
+                    self.handles.insert(name.to_string(), held);
                 }
+                self.write_input(id, data);
             }
         }
 
@@ -927,12 +937,12 @@ impl CpuExecutable {
             })
             .collect();
         for (name, v) in fed {
-            if self.arena_handles.contains(&name)
-                && let Some(&id) = self.input_ids.get(&name)
-            {
-                self.write_input(id, &v);
+            match self.in_place_handle(&name) {
+                Some(id) => self.write_input(id, &v),
+                None => {
+                    self.handles.insert(name, v);
+                }
             }
-            self.handles.insert(name, v);
         }
     }
 }
@@ -1106,7 +1116,10 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     fn read_handle(&self, name: &str) -> Option<Vec<f32>> {
-        self.handles.get(name).cloned()
+        match self.in_place_handle(name) {
+            Some(id) => Some(self.read_output(id)),
+            None => self.handles.get(name).cloned(),
+        }
     }
 
     // ── Resident KV ─────────────────────────────────────────────────────
@@ -1115,14 +1128,18 @@ impl ExecutableGraph for CpuExecutable {
     // passed in and read back whole by the caller every step.
 
     fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
-        self.bind_handle(name, data);
-        if let Some(&id) = self.input_ids.get(name)
-            && self.arena.has_buffer(id)
-        {
-            self.write_input(id, data);
-            if self.arena_handles.insert(name.to_string()) {
-                self.keep_ranges = None;
-            }
+        let Some(&id) = self
+            .input_ids
+            .get(name)
+            .filter(|id| self.arena.has_buffer(**id))
+        else {
+            return self.bind_handle(name, data);
+        };
+        self.write_input(id, data);
+        // The slot is the handle: a second copy would double a long cache.
+        self.handles.insert(name.to_string(), Vec::new());
+        if self.arena_handles.insert(name.to_string()) {
+            self.keep_ranges = None;
         }
         true
     }
@@ -1146,10 +1163,31 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     fn read_gpu_handle_row(&self, name: &str, row: usize, row_inner: usize) -> Option<Vec<f32>> {
-        let h = self.handles.get(name)?;
         let start = row.checked_mul(row_inner)?;
+        if let Some(id) = self.in_place_handle(name) {
+            return self.read_node_elems(id, start, row_inner);
+        }
+        let h = self.handles.get(name)?;
         h.get(start..start.checked_add(row_inner)?)
             .map(<[f32]>::to_vec)
+    }
+
+    fn update_gpu_handle_slice(&mut self, name: &str, offset: usize, data: &[f32]) -> bool {
+        let end = offset + data.len();
+        if let Some(id) = self.in_place_handle(name) {
+            let fits = self.graph.node(id).shape.num_elements() >= Some(end);
+            self.write_input_elems(id, offset, data);
+            return fits;
+        }
+        match self
+            .handles
+            .get_mut(name)
+            .and_then(|h| h.get_mut(offset..end))
+        {
+            Some(slot) => slot.copy_from_slice(data),
+            None => return false,
+        }
+        true
     }
 
     fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
@@ -1171,16 +1209,7 @@ impl ExecutableGraph for CpuExecutable {
             let Some(row) = self.read_node_elems(out_id, src_row * row_elems, row_elems) else {
                 continue;
             };
-            if let Some(dst) = self.handles.get_mut(handle)
-                && let Some(slot) = dst.get_mut(dst_row * row_elems..(dst_row + 1) * row_elems)
-            {
-                slot.copy_from_slice(&row);
-                if self.arena_handles.contains(handle)
-                    && let Some(&id) = self.input_ids.get(handle)
-                {
-                    self.write_input_elems(id, dst_row * row_elems, &row);
-                }
-            }
+            self.update_gpu_handle_slice(handle, dst_row * row_elems, &row);
         }
         self.kv_row_feeds = feeds;
         true

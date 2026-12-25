@@ -346,6 +346,7 @@ pub(crate) fn try_run_segment(
                     for &j in rest {
                         let t = &thunks[j as usize];
                         s.spawn(move |_| {
+                            let _busy = crate::warm::Busy::enter();
                             let p = ptr;
                             exec_member(t, p.0, arena_len)
                         });

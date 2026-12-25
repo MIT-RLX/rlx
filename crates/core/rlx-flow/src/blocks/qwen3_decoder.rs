@@ -211,15 +211,29 @@ impl BlockStage for Qwen3DecoderStage {
             sink.lock().expect("qwen3 kv sink").push(k_rope);
             sink.lock().expect("qwen3 kv sink").push(v);
         }
-        let k_rep = repeat_kv(&mut gb, k_rope, nkv, dh, group);
-        let v_rep = repeat_kv(&mut gb, v, nkv, dh, group);
+        // Attention that finds a query head's shared K/V head by itself needs no
+        // repeated copy (see `Qwen3DecodeLayerStage`).
+        let (k_attn, v_attn) = if rlx_ir::env::flag("RLX_QWEN3_GQA_NATIVE_PREFILL") {
+            (k_rope, v)
+        } else {
+            (
+                repeat_kv(&mut gb, k_rope, nkv, dh, group),
+                repeat_kv(&mut gb, v, nkv, dh, group),
+            )
+        };
         if let Some(ref sink) = self.qk_sink {
+            // One K row per query head, however attention reads them.
+            let k_probe = if k_attn == k_rope {
+                repeat_kv(&mut gb, k_rope, nkv, dh, group)
+            } else {
+                k_attn
+            };
             sink.lock().expect("qwen3 qk sink").push(q_rope);
-            sink.lock().expect("qwen3 qk sink").push(k_rep);
+            sink.lock().expect("qwen3 qk sink").push(k_probe);
         }
 
         let attn_shape = shape::attention_shape(gb.shape(q_rope));
-        let attn = gb.attention_kind(q_rope, k_rep, v_rep, nh, dh, spec.mask, attn_shape);
+        let attn = gb.attention_kind(q_rope, k_attn, v_attn, nh, dh, spec.mask, attn_shape);
         let attn_out = o_w.emit(&mut gb, attn);
         let post_attn = gb.add(skip, attn_out);
         let normed_post = gb.rms_norm(post_attn, post_ln_g, zero_beta_h, spec.eps);

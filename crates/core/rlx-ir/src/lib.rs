@@ -153,6 +153,8 @@ pub mod attention_layout;
 pub mod audio;
 #[cfg(feature = "std")]
 pub mod bytes;
+#[cfg(feature = "std")]
+pub mod canonical_layout;
 pub mod capability;
 pub mod compose;
 #[cfg(feature = "std")]

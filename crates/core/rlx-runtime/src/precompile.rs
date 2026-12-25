@@ -17,7 +17,9 @@ pub fn precompile_cleanup(graph: Graph, options: &CompileOptions) -> Graph {
     // for; lowering here lets such an op run on any backend with no kernel. A
     // no-op unless the graph carries a custom op, and idempotent with the same
     // pass inside `rewrite_for_backend`.
-    let mut graph = rlx_opt::lower_custom_ops(graph);
+    let graph = rlx_opt::lower_custom_ops(graph);
+    // One axis layout for scans and attention, the one the kernels read.
+    let mut graph = rlx_ir::canonical_layout::canonicalize_layouts(graph);
     if options
         .param_bindings
         .as_ref()

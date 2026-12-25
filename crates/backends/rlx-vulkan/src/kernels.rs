@@ -168,6 +168,7 @@ impl Kernels {
         let create = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(self.pipeline_layout);
+        let t0 = std::time::Instant::now();
         let pipeline = unsafe {
             self.dev
                 .device
@@ -175,6 +176,13 @@ impl Kernels {
         }
         .map_err(|(_, e)| e)
         .unwrap_or_else(|e| panic!("vk compute_pipeline '{name}': {e}"))[0];
+
+        if rlx_ir::env::var_os("RLX_VULKAN_DEBUG").is_some() {
+            eprintln!(
+                "[rlx-vulkan] pipeline {name}: {:.1} ms",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
 
         self.modules.lock().unwrap().push(module);
         self.cache

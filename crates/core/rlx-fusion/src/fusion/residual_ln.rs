@@ -34,7 +34,7 @@ pub struct FuseResidualLN;
 /// `[1,83,512]` stream (ChatterBox S3Gen) — has a broadcast operand, so folding
 /// it would infer a `[1,1,512]` output and fail the IR verifier. Only fuse when
 /// both operands match the `Add` output shape (a true same-shape residual).
-fn add_operands_match_output(graph: &Graph, add: &rlx_ir::Node) -> bool {
+pub(super) fn add_operands_match_output(graph: &Graph, add: &rlx_ir::Node) -> bool {
     if add.inputs.len() != 2 {
         return false;
     }

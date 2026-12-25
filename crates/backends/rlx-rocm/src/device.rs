@@ -15,6 +15,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hip::{HipCtx, HipDevice, HipRuntime, HipStream};
 use crate::hipblas::{HipblasContext, HipblasRuntime};
@@ -68,7 +69,7 @@ static CTX: Mutex<Option<Arc<RocmContext>>> = Mutex::new(None);
 /// That failure genuinely cannot change within a process, so it IS worth
 /// caching — otherwise every `is_available()` on a machine with no ROCm pays
 /// for a failed `dlopen`.
-static RUNTIME_MISSING: OnceLock<bool> = OnceLock::new();
+static RUNTIME_MISSING: AtomicBool = AtomicBool::new(false);
 static BLAS: OnceLock<Option<Arc<Mutex<HipblasContext>>>> = OnceLock::new();
 static BLAS_LT: OnceLock<Option<Arc<HipblasLtContext>>> = OnceLock::new();
 static DNN: OnceLock<Option<Arc<MiopenContext>>> = OnceLock::new();
@@ -131,7 +132,7 @@ impl Drop for DeviceGuard {
 /// runtime-suspended will answer on a later call, and the first call is often
 /// what wakes it.
 pub fn rocm_context() -> Option<Arc<RocmContext>> {
-    if *RUNTIME_MISSING.get_or_init(|| false) {
+    if RUNTIME_MISSING.load(Ordering::Relaxed) {
         return None;
     }
     let mut guard = CTX.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,7 +153,7 @@ fn build_context() -> Option<Arc<RocmContext>> {
     crate::numa_guard::apply();
     let Some(runtime) = HipRuntime::load() else {
         // Only this failure is permanent.
-        let _ = RUNTIME_MISSING.set(true);
+        RUNTIME_MISSING.store(true, Ordering::Relaxed);
         return None;
     };
     unsafe {
@@ -231,11 +232,16 @@ pub fn rocm_blas() -> Option<Arc<Mutex<HipblasContext>>> {
 
 /// hipBLASLt handle for fused matmul + bias + relu/gelu. Falls
 /// back to plain hipblas sgemm + matmul_epilogue.cu when libhipblaslt
-/// isn't available.
+/// isn't available or ships no kernels for this GPU.
 pub fn rocm_blas_lt() -> Option<Arc<HipblasLtContext>> {
     BLAS_LT
         .get_or_init(|| {
             let _ctx = rocm_context()?;
+            if crate::hip::rocm_target_arch()
+                .is_some_and(|a| !crate::hipblaslt::ships_kernels_for(&a))
+            {
+                return None;
+            }
             let runtime = HipblasLtRuntime::load()?;
             let lt = HipblasLtContext::new(&runtime)?;
             Some(Arc::new(lt))

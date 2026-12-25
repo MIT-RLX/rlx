@@ -151,8 +151,11 @@ struct Case {
     build: fn() -> Graph,
     /// Producer control: op counts the unfused block must have.
     pattern: &'static [(OpKind, usize)],
-    /// Exact op counts after fusion, on every device.
+    /// Exact op counts after fusion, on every device but the CPU where `cpu`
+    /// says otherwise.
     fused: &'static [(OpKind, usize)],
+    /// The CPU's counts, where they differ.
+    cpu: Option<&'static [(OpKind, usize)]>,
 }
 
 const CASES: &[Case] = &[
@@ -174,6 +177,14 @@ const CASES: &[Case] = &[
             (OpKind::FusedSwiGLU, 1),
             (OpKind::Activation, 0),
         ],
+        // It would rebuild both weight packs on every run, so it reads the
+        // seven weights in place.
+        cpu: Some(&[
+            (OpKind::MatMul, 7),
+            (OpKind::Concat, 0),
+            (OpKind::FusedSwiGLU, 0),
+            (OpKind::Activation, 1),
+        ]),
     },
     Case {
         name: "bert_encoder_layer",
@@ -193,6 +204,7 @@ const CASES: &[Case] = &[
             (OpKind::LayerNorm, 0),
             (OpKind::Attention, 0),
         ],
+        cpu: None,
     },
 ];
 
@@ -220,7 +232,11 @@ fn block_fusions_fire_on_every_device() {
         }
         for &device in &devices {
             let after = compiled(device, &g, &CompileOptions::default());
-            for &(k, n) in case.fused {
+            let fused = case
+                .cpu
+                .filter(|_| device == Device::Cpu)
+                .unwrap_or(case.fused);
+            for &(k, n) in fused {
                 if count(&after, k) != n {
                     failures.push(format!(
                         "{} on {device:?}: expected {n}× {k:?}, got {}. Fused: {after:?}",

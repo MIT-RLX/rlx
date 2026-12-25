@@ -46,6 +46,7 @@ impl FuseResidualRmsNorm {
                 if matches!(rn_input.op, Op::Binary(BinaryOp::Add))
                     && uses.use_count(rn_input_id) == 1
                     && !is_output.contains_key(&rn_input_id)
+                    && residual_ln::add_operands_match_output(&graph, rn_input)
                 {
                     fused_away.insert(rn_input_id, ());
                 }

@@ -317,8 +317,14 @@ impl BlockStage for Qwen3DecodeLayerStage {
             )
         };
         if let Some(ref sink) = self.qk_out {
+            // One K row per query head, however attention reads them.
+            let k_probe = if k_attn == new_k {
+                repeat_kv(&mut gb, new_k, nkv, dh, spec.kv_group_size)
+            } else {
+                k_attn
+            };
             sink.lock().expect("qwen3 decode qk out").push(q_rope);
-            sink.lock().expect("qwen3 decode qk out").push(k_attn);
+            sink.lock().expect("qwen3 decode qk out").push(k_probe);
         }
 
         let attn_shape = shape::attention_shape(gb.shape(q_rope));

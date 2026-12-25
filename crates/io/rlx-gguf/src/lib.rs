@@ -804,6 +804,9 @@ impl GgufFile {
             .get("general.alignment")
             .and_then(MetaValue::as_u64)
             .unwrap_or(DEFAULT_ALIGNMENT);
+        if alignment == 0 {
+            bail!("general.alignment is 0");
+        }
 
         // Must be decided before the tensor loop: fork-private type ids
         // (142/143) resolve differently per dialect.
@@ -825,10 +828,20 @@ impl GgufFile {
                 };
                 shape.push(d as usize);
             }
+            // Every size below is a product of these: no type takes more than
+            // eight bytes a value, so past this none of them can wrap round.
+            let fits = |n: usize, &d: &usize| n.checked_mul(d);
+            if shape.iter().try_fold(8usize, fits).is_none() {
+                bail!("tensor {name}: shape {shape:?} is larger than memory can hold");
+            }
             let dtype_raw = read_u32(r)?;
             let dtype = GgmlType::from_u32_dialect(dtype_raw, dialect)
                 .with_context(|| format!("tensor {name}: dtype"))?;
             let offset = read_u64(r)?;
+            // Leaves room for the data segment's own offset and any size.
+            if offset > i64::MAX as u64 / 2 {
+                bail!("tensor {name}: offset {offset} is past the end of any file");
+            }
             tensors.insert(
                 name.clone(),
                 GgufTensor {
@@ -1530,16 +1543,19 @@ fn dequant_f32_raw(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if bytes.len() != n * 4 {
         bail!("F32: {} bytes for {n} elements", bytes.len());
     }
-    let f: &[f32] = bytemuck::cast_slice(bytes);
-    Ok(f.to_vec())
+    // A damaged file can place the tensor at any offset, so nothing here may assume alignment.
+    let f = bytes.chunks_exact(4);
+    Ok(f.map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
 }
 
 fn dequant_f16(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if bytes.len() != n * 2 {
         bail!("F16: {} bytes for {n} elements", bytes.len());
     }
-    let h: &[half::f16] = bytemuck::cast_slice(bytes);
-    Ok(h.iter().map(|x| x.to_f32()).collect())
+    let h = bytes.chunks_exact(2);
+    Ok(h.map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+        .collect())
 }
 
 /// Widen `n` little-endian bf16 values to f32 (exact).
@@ -1547,21 +1563,57 @@ pub fn dequant_bf16(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if bytes.len() != n * 2 {
         bail!("BF16: {} bytes for {n} elements", bytes.len());
     }
-    let h: &[half::bf16] = bytemuck::cast_slice(bytes);
-    Ok(h.iter().map(|x| x.to_f32()).collect())
+    let h = bytes.chunks_exact(2);
+    Ok(h.map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32())
+        .collect())
 }
 
+/// The f16 at the start of `b`. Scaling the exponent in f32 is exact for every finite
+/// value, subnormals included, and far cheaper than `half`'s conversion in software:
+/// a block of 32 weights has one of these, which dominated its dot in wasm.
+#[inline]
 pub(crate) fn read_f16_le(b: &[u8]) -> f32 {
-    half::f16::from_le_bytes([b[0], b[1]]).to_f32()
+    let h = u32::from(u16::from_le_bytes([b[0], b[1]]));
+    if h & 0x7c00 == 0x7c00 {
+        return half::f16::from_bits(h as u16).to_f32(); // infinite or NaN
+    }
+    const TWO_112: f32 = f32::from_bits(0x7780_0000);
+    let magnitude = f32::from_bits((h & 0x7fff) << 13) * TWO_112;
+    f32::from_bits(magnitude.to_bits() | (h & 0x8000) << 16)
 }
 
-/// Dequant one Q8_0 block (`2 + QK8_0` bytes → `QK8_0` f32 values).
-pub fn dequant_q8_0_block(block: &[u8], out: &mut [f32]) {
-    assert!(block.len() >= 2 + QK8_0 && out.len() >= QK8_0);
-    let d = read_f16_le(&block[..2]);
-    let qs = &block[2..2 + QK8_0];
-    for (o, &q) in out.iter_mut().zip(qs.iter()).take(QK8_0) {
-        *o = d * (q as i8) as f32;
+/// Defines a block dequantizer whose body is also compiled for AVX2, taken
+/// where the CPU has it: the same operations in wider lanes, so the same bits.
+macro_rules! dequantizer {
+    ($(#[$doc:meta])* $name:ident($block:ident, $out:ident: $ty:ty) $body:block) => {
+        $(#[$doc])*
+        pub fn $name($block: &[u8], $out: &mut $ty) {
+            #[inline(always)]
+            fn body($block: &[u8], $out: &mut $ty) $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                fn avx2($block: &[u8], $out: &mut $ty) {
+                    body($block, $out)
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: just detected.
+                    return unsafe { avx2($block, $out) };
+                }
+            }
+            body($block, $out)
+        }
+    };
+}
+
+dequantizer! {
+    /// Dequant one Q8_0 block (`2 + QK8_0` bytes → `QK8_0` f32 values).
+    dequant_q8_0_block(block, out: [f32]) {
+        assert!(block.len() >= 2 + QK8_0 && out.len() >= QK8_0);
+        let d = read_f16_le(&block[..2]);
+        for (o, &q) in out[..QK8_0].iter_mut().zip(&block[2..2 + QK8_0]) {
+            *o = d * (q as i8) as f32;
+        }
     }
 }
 
@@ -1749,32 +1801,27 @@ pub const Q4K_BLOCK_BYTES: usize = 2 + 2 + K_SCALE_SIZE + QK_K / 2;
 /// Byte size of one packed `block_q8_K` (f32 d + 256 i8 + 16 i16 bsums).
 pub const Q8K_BLOCK_BYTES: usize = 4 + QK_K + (QK_K / 16) * 2;
 
-/// Dequantize one Q4_K super-block (144 bytes) into `out` (256 f32s).
-pub fn dequant_q4_k_block(block: &[u8], out: &mut [f32; QK_K]) {
-    let d = read_f16_le(&block[0..2]);
-    let dmin = read_f16_le(&block[2..4]);
-    let scales = &block[4..4 + K_SCALE_SIZE];
-    let qs = &block[4 + K_SCALE_SIZE..];
-    let mut is = 0usize;
-    let mut out_i = 0usize;
-    for j in (0..8).step_by(2) {
-        let (sc0, m0) = get_scale_min_k4(j, scales);
-        let (sc1, m1) = get_scale_min_k4(j + 1, scales);
-        let d0 = d * sc0 as f32;
-        let m0f = dmin * m0 as f32;
-        let d1 = d * sc1 as f32;
-        let m1f = dmin * m1 as f32;
-        for l in 0..32 {
-            let q = qs[is + l];
-            out[out_i] = d0 * (q & 0x0F) as f32 - m0f;
-            out_i += 1;
+dequantizer! {
+    /// Dequantize one Q4_K super-block (144 bytes) into `out` (256 f32s).
+    dequant_q4_k_block(block, out: [f32; QK_K]) {
+        let (d, dmin) = (read_f16_le(&block[0..2]), read_f16_le(&block[2..4]));
+        let scales = &block[4..4 + K_SCALE_SIZE];
+        let qs = &block[4 + K_SCALE_SIZE..][..QK_K / 2];
+        for (j, out) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let (sc, m) = get_scale_min_k4(j, scales);
+            let (scale, min) = (d * sc as f32, dmin * m as f32);
+            // Two groups share 32 bytes: low nibbles, then high.
+            let qs = &qs[j / 2 * 32..][..32];
+            if j % 2 == 0 {
+                for (o, q) in out.iter_mut().zip(qs) {
+                    *o = scale * (q & 0x0F) as f32 - min;
+                }
+            } else {
+                for (o, q) in out.iter_mut().zip(qs) {
+                    *o = scale * (q >> 4) as f32 - min;
+                }
+            }
         }
-        for l in 0..32 {
-            let q = qs[is + l];
-            out[out_i] = d1 * (q >> 4) as f32 - m1f;
-            out_i += 1;
-        }
-        is += 32;
     }
 }
 
@@ -1821,6 +1868,586 @@ pub fn q4_k_dot_f32(block: &[u8], x: &[f32]) -> f32 {
         is += 32;
     }
     sum
+}
+
+/// Dot a row of contiguous Q4_K super-blocks with `x` (`len % QK_K == 0`):
+/// the sum of [`q4_k_dot_f32`] over the row, by [`row_dot_f32`]'s kernel where
+/// the CPU has one. That sums in lanes, so the last bits differ.
+pub fn q4_k_row_dot_f32(row: &[u8], x: &[f32]) -> f32 {
+    if let Some(dot) = row_dot_f32(GgmlType::Q4K) {
+        return dot(row, x);
+    }
+    assert!(x.len().is_multiple_of(QK_K));
+    assert!(row.len() >= x.len() / QK_K * Q4K_BLOCK_BYTES);
+    row.as_chunks::<Q4K_BLOCK_BYTES>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<QK_K>().0)
+        .map(|(block, x)| q4_k_dot_f32(block, x))
+        .sum()
+}
+
+/// A packed weight row dotted with an f32 activation of whole blocks.
+pub type RowDot = fn(&[u8], &[f32]) -> f32;
+
+/// The kernel that dots a packed row with f32 activations without writing the
+/// weights out first (AVX-512, AVX2, NEON or wasm simd128), or `None` where this CPU or `ty` has
+/// none. Equal to dequantizing and dotting, up to the order of the sum.
+pub fn row_dot_f32(ty: GgmlType) -> Option<RowDot> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return row_dot_x86::avx512::kernel(ty);
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            return row_dot_x86::avx2::kernel(ty);
+        }
+    }
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    return row_dot_lanes::kernel(ty);
+    #[allow(unreachable_code)]
+    {
+        let _ = ty;
+        None
+    }
+}
+
+/// A packed weight row of `k` dotted with several f32 activations:
+/// `out[r] = row · x[r · k..][..k]`, with `k = x.len() / out.len()`.
+pub type RowsDot = fn(&[u8], &[f32], &mut [f32]);
+
+/// Like [`row_dot_f32`], for a few activations at once: each weight is unpacked
+/// one time for up to four of them. `None` where this CPU or `ty` has no such
+/// kernel. Each sum is that of the one-row kernel, to the bit. Q8_0 takes `k` in
+/// multiples of 64.
+pub fn rows_dot_f32(ty: GgmlType) -> Option<RowsDot> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("f16c")
+    {
+        return row_dot_x86::avx512::rows_kernel(ty);
+    }
+    let _ = ty;
+    None
+}
+
+#[cfg(any(
+    test,
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+mod row_dot_lanes;
+
+/// [`row_dot_f32`]'s kernels, one body for both widths: each scheme unpacks 16
+/// codes to bytes, and `madd16` adds `(code · scale - min) · x` to a sum.
+#[cfg(target_arch = "x86_64")]
+mod row_dot_x86 {
+    use super::{GgmlType, K_SCALE_SIZE, Q4K_BLOCK_BYTES, QK_K, QK8_0, RowDot};
+    use std::arch::x86_64::*;
+
+    const Q5K_BLOCK_BYTES: usize = Q4K_BLOCK_BYTES + QK_K / 8;
+    const Q6K_BLOCK_BYTES: usize = QK_K / 2 + QK_K / 4 + QK_K / 16 + 2;
+    const Q8_0_BLOCK_BYTES: usize = 2 + QK8_0;
+
+    /// 16 bytes of `b` from `at`.
+    #[inline(always)]
+    fn load(b: &[u8], at: usize) -> __m128i {
+        let b: &[u8; 16] = b[at..at + 16].try_into().unwrap();
+        // SAFETY: 16 readable bytes, and SSE2 is part of x86_64.
+        unsafe { _mm_loadu_si128(b.as_ptr().cast()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "f16c")]
+    fn f16_at(b: &[u8], at: usize) -> f32 {
+        let bits = i32::from(u16::from_le_bytes([b[at], b[at + 1]]));
+        _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits)))
+    }
+
+    /// The scales and mins of the 8 groups of a Q4_K / Q5_K block
+    /// ([`get_scale_min_k4`] for each), four 6-bit fields to a word.
+    #[inline(always)]
+    pub fn scales_mins(s: &[u8]) -> ([u8; 8], [u8; 8]) {
+        let [a, b, c] = [0, 4, 8].map(|i| u32::from_le_bytes(s[i..i + 4].try_into().unwrap()));
+        let six = |w: u32| w & 0x3F3F_3F3F;
+        let top = |w: u32| (w >> 2) & 0x3030_3030;
+        let four = |w: u32| w & 0x0F0F_0F0F;
+        let join = |lo: u32, hi: u32| (u64::from(hi) << 32 | u64::from(lo)).to_le_bytes();
+        (
+            join(six(a), four(c) | top(a)),
+            join(six(b), four(c >> 4) | top(b)),
+        )
+    }
+
+    /// Blocks whose scales are worked out in one pass, before the pass over their
+    /// codes. In a single pass the compiler keeps a block's scales in a register
+    /// and shuffles each one out, on the port the codes are unpacked on; from
+    /// memory a broadcast is only a load.
+    const RUN: usize = 8;
+
+    /// Ask for the block 4 KB on: the hardware prefetcher stops at a page's end
+    /// and starts late in the next.
+    #[inline(always)]
+    fn prefetch<const BYTES: usize>(block: &[u8; BYTES]) {
+        for at in (0..BYTES).step_by(64) {
+            // SAFETY: a hint; the address need not be readable.
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().wrapping_add(4096 + at).cast());
+            }
+        }
+    }
+
+    /// The scales, then the mins, of a Q4_K / Q5_K block's 8 groups.
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    fn k_scales(block: &[u8], out: &mut [f32; 16]) {
+        let (scales, mins) = scales_mins(&block[4..4 + K_SCALE_SIZE]);
+        let (s, m) = out.split_at_mut(8);
+        times_u8(f16_at(block, 0), scales, s.try_into().unwrap());
+        times_u8(f16_at(block, 2), mins, m.try_into().unwrap());
+    }
+
+    /// `d · s` for 8 unsigned bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn times_u8(d: f32, s: [u8; 8], out: &mut [f32; 8]) {
+        let s = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(s)));
+        // SAFETY: 8 floats of room.
+        unsafe {
+            _mm256_storeu_ps(
+                out.as_mut_ptr(),
+                _mm256_mul_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(d)),
+            );
+        }
+    }
+
+    /// `d · s` for 16 signed bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn times_i8(d: f32, s: __m128i, out: &mut [f32; 16]) {
+        let d = _mm256_set1_ps(d);
+        for (out, s) in out
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip([s, _mm_unpackhi_epi64(s, s)])
+        {
+            let s = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s));
+            // SAFETY: 8 floats of room.
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr(), _mm256_mul_ps(s, d)) };
+        }
+    }
+
+    macro_rules! row_dots {
+        ($feat:literal, $q4_k:expr) => {
+            /// The kernel for `ty`. Call only where the CPU has this module's
+            /// features.
+            pub fn kernel(ty: GgmlType) -> Option<RowDot> {
+                macro_rules! checked {
+                    ($f:expr, $elems:expr, $bytes:expr) => {
+                        |row, x| {
+                            assert!(x.len().is_multiple_of($elems));
+                            assert!(row.len() >= x.len() / $elems * $bytes);
+                            // SAFETY: `kernel`'s caller detected the features.
+                            unsafe { $f(row, x) }
+                        }
+                    };
+                }
+                Some(match ty {
+                    GgmlType::Q4K => {
+                        checked!($q4_k, QK_K, Q4K_BLOCK_BYTES)
+                    }
+                    GgmlType::Q5K => {
+                        checked!(q45_k::<true, Q5K_BLOCK_BYTES>, QK_K, Q5K_BLOCK_BYTES)
+                    }
+                    GgmlType::Q6K => checked!(q6_k, QK_K, Q6K_BLOCK_BYTES),
+                    GgmlType::Q8_0 => checked!(q8_0, QK8_0, Q8_0_BLOCK_BYTES),
+                    _ => return None,
+                })
+            }
+
+            /// 8 groups of 32, two to every 32 bytes (low, then high nibbles),
+            /// each with a scale and a min. Q5_K keeps the fifth bit of group
+            /// `j` in bit `j` of 32 more bytes.
+            #[target_feature(enable = $feat)]
+            fn q45_k<const FIFTH: bool, const BYTES: usize>(row: &[u8], x: &[f32]) -> f32 {
+                let low = _mm_set1_epi8(0x0F);
+                let mut acc = [zero(); 4];
+                let mut scales = [[0f32; 16]; RUN];
+                let blocks = row.as_chunks::<BYTES>().0.chunks(RUN);
+                for (blocks, x) in blocks.zip(x.as_chunks::<QK_K>().0.chunks(RUN)) {
+                    for (s, block) in scales.iter_mut().zip(blocks) {
+                        k_scales(block, s);
+                    }
+                    for ((block, x), scales) in blocks.iter().zip(x).zip(&scales) {
+                        prefetch(block);
+                        let (scales, mins) = scales.split_at(8);
+                        let (qh, qs) =
+                            block[4 + K_SCALE_SIZE..].split_at(if FIFTH { QK_K / 8 } else { 0 });
+                        for (j, x) in x.as_chunks::<32>().0.iter().enumerate() {
+                            let (scale, min) = (splat(scales[j]), splat(mins[j]));
+                            for (h, x) in x.as_chunks::<16>().0.iter().enumerate() {
+                                let q = load(qs, j / 2 * 32 + 16 * h);
+                                let q = if j % 2 == 0 {
+                                    q
+                                } else {
+                                    _mm_srli_epi16::<4>(q)
+                                };
+                                let mut q = _mm_and_si128(q, low);
+                                if FIFTH {
+                                    let bit = _mm_set1_epi8((1u8 << j) as i8);
+                                    let set =
+                                        _mm_cmpeq_epi8(_mm_and_si128(load(qh, 16 * h), bit), bit);
+                                    q = _mm_or_si128(q, _mm_and_si128(set, _mm_set1_epi8(16)));
+                                }
+                                let a = &mut acc[j % 2 * 2 + h];
+                                *a = madd16(*a, q, scale, min, x);
+                            }
+                        }
+                    }
+                }
+                sum(acc)
+            }
+
+            /// 16 groups of 16 with a signed scale each. Every 128 codes are the
+            /// low nibbles of 64 bytes, then the high ones, and their top bits
+            /// two at a time in 32 more.
+            #[target_feature(enable = $feat)]
+            fn q6_k(row: &[u8], x: &[f32]) -> f32 {
+                let (low, top) = (_mm_set1_epi8(0x0F), _mm_set1_epi8(0x30));
+                let bias = _mm_set1_epi8(32);
+                let mut acc = [zero(); 4];
+                let mut scales = [[0f32; 16]; RUN];
+                let blocks = row.as_chunks::<Q6K_BLOCK_BYTES>().0.chunks(RUN);
+                for (blocks, x) in blocks.zip(x.as_chunks::<QK_K>().0.chunks(RUN)) {
+                    for (s, block) in scales.iter_mut().zip(blocks) {
+                        let sc = &block[QK_K / 2 + QK_K / 4..];
+                        times_i8(f16_at(sc, QK_K / 16), load(sc, 0), s);
+                    }
+                    for ((block, x), scales) in blocks.iter().zip(x).zip(&scales) {
+                        prefetch(block);
+                        let (ql, qh) = block.split_at(QK_K / 2);
+                        // Straight-line in `p`, the quarter of the 128: a loop over it
+                        // keeps the sums in memory and halves the speed.
+                        for (h, x) in x.as_chunks::<128>().0.iter().enumerate() {
+                            let x = x.as_chunks::<16>().0;
+                            for s in 0..2 {
+                                let (q0, q1) =
+                                    (load(ql, h * 64 + s * 16), load(ql, h * 64 + 32 + s * 16));
+                                let hi = load(qh, h * 32 + s * 16);
+                                let code = |lo, hi| {
+                                    let q = _mm_or_si128(
+                                        _mm_and_si128(lo, low),
+                                        _mm_and_si128(hi, top),
+                                    );
+                                    _mm_sub_epi8(q, bias)
+                                };
+                                let scale = |p: usize| splat(scales[h * 8 + p * 2 + s]);
+                                let q = code(q0, _mm_slli_epi16::<4>(hi));
+                                acc[0] = madd16(acc[0], q, scale(0), splat(0.0), &x[s]);
+                                let q = code(q1, _mm_slli_epi16::<2>(hi));
+                                acc[1] = madd16(acc[1], q, scale(1), splat(0.0), &x[2 + s]);
+                                let q = code(_mm_srli_epi16::<4>(q0), hi);
+                                acc[2] = madd16(acc[2], q, scale(2), splat(0.0), &x[4 + s]);
+                                let q = code(_mm_srli_epi16::<4>(q1), _mm_srli_epi16::<2>(hi));
+                                acc[3] = madd16(acc[3], q, scale(3), splat(0.0), &x[6 + s]);
+                            }
+                        }
+                    }
+                }
+                sum(acc)
+            }
+
+            /// 32 signed bytes and one scale. Two blocks at a time, written out
+            /// so that the four sums stay in registers.
+            #[target_feature(enable = $feat)]
+            fn q8_0(row: &[u8], x: &[f32]) -> f32 {
+                let mut acc = [zero(); 4];
+                let (xs, last) = x.as_chunks::<{ 2 * QK8_0 }>();
+                let blocks = row.as_chunks::<{ 2 * Q8_0_BLOCK_BYTES }>().0;
+                for (b, x) in blocks.iter().zip(xs) {
+                    prefetch(b);
+                    let x = x.as_chunks::<16>().0;
+                    let scale = splat(f16_at(b, 0));
+                    acc[0] = madd16(acc[0], load(b, 2), scale, splat(0.0), &x[0]);
+                    acc[1] = madd16(acc[1], load(b, 18), scale, splat(0.0), &x[1]);
+                    let scale = splat(f16_at(b, Q8_0_BLOCK_BYTES));
+                    acc[2] = madd16(acc[2], load(b, 36), scale, splat(0.0), &x[2]);
+                    acc[3] = madd16(acc[3], load(b, 52), scale, splat(0.0), &x[3]);
+                }
+                if let [x0, x1] = last.as_chunks::<16>().0 {
+                    let b = &row[xs.len() * 2 * Q8_0_BLOCK_BYTES..];
+                    let scale = splat(f16_at(b, 0));
+                    acc[0] = madd16(acc[0], load(b, 2), scale, splat(0.0), x0);
+                    acc[1] = madd16(acc[1], load(b, 18), scale, splat(0.0), x1);
+                }
+                sum(acc)
+            }
+        };
+    }
+
+    pub mod avx512 {
+        use super::*;
+        type Acc = __m512;
+
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        fn zero() -> Acc {
+            _mm512_setzero_ps()
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        fn splat(v: f32) -> __m512 {
+            _mm512_set1_ps(v)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        fn madd16(acc: Acc, q: __m128i, scale: __m512, min: __m512, x: &[f32; 16]) -> Acc {
+            let q = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q));
+            // SAFETY: `x` is 16 floats.
+            let x = unsafe { _mm512_loadu_ps(x.as_ptr()) };
+            _mm512_fmadd_ps(_mm512_fmsub_ps(q, scale, min), x, acc)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        fn sum(a: [Acc; 4]) -> f32 {
+            _mm512_reduce_add_ps(_mm512_add_ps(
+                _mm512_add_ps(a[0], a[1]),
+                _mm512_add_ps(a[2], a[3]),
+            ))
+        }
+
+        /// Q4_K: a group has 16 possible weights, so they are computed once and
+        /// looked up by code, two groups (low and high nibbles) to a load. The
+        /// same weights as `q45_k`, in half the time. Dots `M` activations of
+        /// `k` with each weight it looks up; each sum is the one `M = 1` gives.
+        ///
+        /// # Safety
+        /// `x` holds `M · k` floats and `row` `k` packed weights, `k` of whole
+        /// blocks.
+        #[target_feature(enable = "avx512f")]
+        unsafe fn q4_k_rows<const M: usize>(row: &[u8], x: *const f32, k: usize) -> [f32; M] {
+            let codes = _mm512_setr_ps(
+                0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15.,
+            );
+            let mut acc = [[zero(); 4]; M];
+            let mut scales = [[0f32; 16]; RUN];
+            let blocks = &row.as_chunks::<Q4K_BLOCK_BYTES>().0[..k / QK_K];
+            let mut at = 0;
+            for blocks in blocks.chunks(RUN) {
+                for (s, block) in scales.iter_mut().zip(blocks) {
+                    k_scales(block, s);
+                }
+                for (block, scales) in blocks.iter().zip(&scales) {
+                    prefetch(block);
+                    let (scales, mins) = scales.split_at(8);
+                    let qs = &block[4 + K_SCALE_SIZE..];
+                    for p in 0..4 {
+                        let table =
+                            |j: usize| _mm512_fmsub_ps(codes, splat(scales[j]), splat(mins[j]));
+                        let (lo, hi) = (table(2 * p), table(2 * p + 1));
+                        // The lookup reads the low 4 bits of a lane.
+                        let q0 = _mm512_cvtepu8_epi32(load(qs, 32 * p));
+                        let q1 = _mm512_cvtepu8_epi32(load(qs, 32 * p + 16));
+                        let w = [
+                            _mm512_permutexvar_ps(q0, lo),
+                            _mm512_permutexvar_ps(q1, lo),
+                            _mm512_permutexvar_ps(_mm512_srli_epi32::<4>(q0), hi),
+                            _mm512_permutexvar_ps(_mm512_srli_epi32::<4>(q1), hi),
+                        ];
+                        // SAFETY: `at + 64 <= k`, by the caller's contract.
+                        unsafe { madd4::<M, 16>(&mut acc, w, x.wrapping_add(at), k) };
+                        at += 64;
+                    }
+                }
+            }
+            acc.map(|a| sum(a))
+        }
+
+        /// `acc[r][c] += w[c] · x[r · k + c · STEP..][..16]` for every `r` and `c`.
+        ///
+        /// # Safety
+        /// Those floats are readable.
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        unsafe fn madd4<const M: usize, const STEP: usize>(
+            acc: &mut [[Acc; 4]; M],
+            w: [__m512; 4],
+            x: *const f32,
+            k: usize,
+        ) {
+            for (r, acc) in acc.iter_mut().enumerate() {
+                for (c, acc) in acc.iter_mut().enumerate() {
+                    // SAFETY: the caller's contract.
+                    let x = unsafe { _mm512_loadu_ps(x.add(r * k + STEP * c)) };
+                    *acc = _mm512_fmadd_ps(w[c], x, *acc);
+                }
+            }
+        }
+
+        /// [`q8_0`] for `M` activations of `k`, as [`q4_k_rows`].
+        ///
+        /// # Safety
+        /// As there, with `k` a multiple of 64.
+        #[target_feature(enable = "avx512f")]
+        unsafe fn q8_0_rows<const M: usize>(row: &[u8], x: *const f32, k: usize) -> [f32; M] {
+            let mut acc = [[zero(); 4]; M];
+            let blocks = &row.as_chunks::<{ 2 * Q8_0_BLOCK_BYTES }>().0[..k / 64];
+            for (i, b) in blocks.iter().enumerate() {
+                prefetch(b);
+                let (s0, s1) = (splat(f16_at(b, 0)), splat(f16_at(b, Q8_0_BLOCK_BYTES)));
+                let w = |at, scale| {
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(load(b, at))), scale)
+                };
+                let w = [w(2, s0), w(18, s0), w(36, s1), w(52, s1)];
+                // SAFETY: `64 · (i + 1) <= k`, by the caller's contract.
+                unsafe { madd4::<M, 16>(&mut acc, w, x.wrapping_add(64 * i), k) };
+            }
+            acc.map(|a| sum(a))
+        }
+
+        /// [`q6_k`] for `M` activations of `k`, as [`q4_k_rows`].
+        ///
+        /// # Safety
+        /// As there.
+        #[target_feature(enable = "avx512f")]
+        unsafe fn q6_k_rows<const M: usize>(row: &[u8], x: *const f32, k: usize) -> [f32; M] {
+            let (low, top) = (_mm_set1_epi8(0x0F), _mm_set1_epi8(0x30));
+            let bias = _mm_set1_epi8(32);
+            let mut acc = [[zero(); 4]; M];
+            let mut scales = [0f32; 16];
+            let blocks = &row.as_chunks::<Q6K_BLOCK_BYTES>().0[..k / QK_K];
+            for (i, block) in blocks.iter().enumerate() {
+                prefetch(block);
+                let sc = &block[QK_K / 2 + QK_K / 4..];
+                times_i8(f16_at(sc, QK_K / 16), load(sc, 0), &mut scales);
+                let (ql, qh) = block.split_at(QK_K / 2);
+                for h in 0..2 {
+                    for s in 0..2 {
+                        let (q0, q1) = (load(ql, h * 64 + s * 16), load(ql, h * 64 + 32 + s * 16));
+                        let hi = load(qh, h * 32 + s * 16);
+                        let w = |p: usize, lo, hi| {
+                            let q = _mm_or_si128(_mm_and_si128(lo, low), _mm_and_si128(hi, top));
+                            let q = _mm512_cvtepi8_epi32(_mm_sub_epi8(q, bias));
+                            _mm512_mul_ps(_mm512_cvtepi32_ps(q), splat(scales[h * 8 + p * 2 + s]))
+                        };
+                        let w = [
+                            w(0, q0, _mm_slli_epi16::<4>(hi)),
+                            w(1, q1, _mm_slli_epi16::<2>(hi)),
+                            w(2, _mm_srli_epi16::<4>(q0), hi),
+                            w(3, _mm_srli_epi16::<4>(q1), _mm_srli_epi16::<2>(hi)),
+                        ];
+                        let at = i * QK_K + h * 128 + s * 16;
+                        // SAFETY: `at + 3 · 32 + 16 <= k`, by the caller's contract.
+                        unsafe { madd4::<M, 32>(&mut acc, w, x.wrapping_add(at), k) };
+                    }
+                }
+            }
+            acc.map(|a| sum(a))
+        }
+
+        /// The [`RowsDot`](super::super::RowsDot) for `ty`. Call only where the
+        /// CPU has AVX-512F and F16C.
+        pub fn rows_kernel(ty: GgmlType) -> Option<super::super::RowsDot> {
+            macro_rules! rows {
+                ($f:ident, $elems:expr, $bytes:expr) => {
+                    |row, x, out| {
+                        let k = x.len() / out.len().max(1);
+                        assert!(x.len() == k * out.len() && k.is_multiple_of($elems));
+                        assert!(row.len() >= k / $elems * $bytes);
+                        let mut done = 0;
+                        while done < out.len() {
+                            let at = x[done * k..].as_ptr();
+                            let out = &mut out[done..];
+                            // SAFETY: `rows_kernel`'s caller detected the
+                            // features; the lengths were just checked.
+                            done += unsafe {
+                                match out.len() {
+                                    1 => put(out, $f::<1>(row, at, k)),
+                                    2 => put(out, $f::<2>(row, at, k)),
+                                    3 => put(out, $f::<3>(row, at, k)),
+                                    _ => put(out, $f::<4>(row, at, k)),
+                                }
+                            };
+                        }
+                    }
+                };
+            }
+            fn put<const M: usize>(out: &mut [f32], v: [f32; M]) -> usize {
+                out[..M].copy_from_slice(&v);
+                M
+            }
+            Some(match ty {
+                GgmlType::Q4K => rows!(q4_k_rows, QK_K, Q4K_BLOCK_BYTES),
+                GgmlType::Q6K => rows!(q6_k_rows, QK_K, Q6K_BLOCK_BYTES),
+                GgmlType::Q8_0 => rows!(q8_0_rows, 2 * QK8_0, 2 * Q8_0_BLOCK_BYTES),
+                _ => return None,
+            })
+        }
+
+        #[target_feature(enable = "avx512f")]
+        fn q4_k(row: &[u8], x: &[f32]) -> f32 {
+            // SAFETY: `checked!` checked the lengths.
+            unsafe { q4_k_rows::<1>(row, x.as_ptr(), x.len())[0] }
+        }
+
+        row_dots!("avx512f", q4_k);
+    }
+
+    pub mod avx2 {
+        use super::*;
+        type Acc = [__m256; 2];
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma,f16c")]
+        fn zero() -> Acc {
+            [_mm256_setzero_ps(); 2]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma,f16c")]
+        fn splat(v: f32) -> __m256 {
+            _mm256_set1_ps(v)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma,f16c")]
+        fn madd16(acc: Acc, q: __m128i, scale: __m256, min: __m256, x: &[f32; 16]) -> Acc {
+            let q = [q, _mm_unpackhi_epi64(q, q)].map(|q| _mm256_cvtepi8_epi32(q));
+            // SAFETY: `x` is 16 floats.
+            let x = unsafe {
+                [
+                    _mm256_loadu_ps(x.as_ptr()),
+                    _mm256_loadu_ps(x.as_ptr().add(8)),
+                ]
+            };
+            let part = |i: usize| {
+                let w = _mm256_fmsub_ps(_mm256_cvtepi32_ps(q[i]), scale, min);
+                _mm256_fmadd_ps(w, x[i], acc[i])
+            };
+            [part(0), part(1)]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma,f16c")]
+        fn sum(a: [Acc; 4]) -> f32 {
+            let [a, b, c, d] = a.map(|a| _mm256_add_ps(a[0], a[1]));
+            let s = _mm256_add_ps(_mm256_add_ps(a, b), _mm256_add_ps(c, d));
+            let s = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps::<1>(s));
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)))
+        }
+
+        row_dots!("avx2,fma,f16c", q45_k::<false, Q4K_BLOCK_BYTES>);
+    }
 }
 
 /// Quantize an f32 activation row (`len % QK_K == 0`) into contiguous Q8_K blocks.
@@ -1897,67 +2524,66 @@ pub fn q4_k_dot_q8_k(q4: &[u8], q8: &[u8]) -> f32 {
     d * yd * sumi as f32 - dmin * yd * sumi_min as f32
 }
 
-/// Dequantize one Q5_K super-block (176 bytes) into `out`.
-pub fn dequant_q5_k_block(block: &[u8], out: &mut [f32; QK_K]) {
-    let d = read_f16_le(&block[0..2]);
-    let dmin = read_f16_le(&block[2..4]);
-    let scales = &block[4..4 + K_SCALE_SIZE];
-    let qh = &block[4 + K_SCALE_SIZE..4 + K_SCALE_SIZE + QK_K / 8];
-    let qs = &block[4 + K_SCALE_SIZE + QK_K / 8..];
-    let mut is = 0usize;
-    let mut out_i = 0usize;
-    let mut u1: u8 = 1;
-    let mut u2: u8 = 2;
-    for j in (0..8).step_by(2) {
-        let (sc0, m0) = get_scale_min_k4(j, scales);
-        let (sc1, m1) = get_scale_min_k4(j + 1, scales);
-        let d0 = d * sc0 as f32;
-        let m0f = dmin * m0 as f32;
-        let d1 = d * sc1 as f32;
-        let m1f = dmin * m1 as f32;
-        for l in 0..32 {
-            let lo = qs[is + l] & 0x0F;
-            let hi = if qh[l] & u1 != 0 { 16 } else { 0 };
-            out[out_i] = d0 * (lo + hi) as f32 - m0f;
-            out_i += 1;
+dequantizer! {
+    /// Dequantize one Q5_K super-block (176 bytes) into `out`.
+    dequant_q5_k_block(block, out: [f32; QK_K]) {
+        let (d, dmin) = (read_f16_le(&block[0..2]), read_f16_le(&block[2..4]));
+        let scales = &block[4..4 + K_SCALE_SIZE];
+        let qh = &block[4 + K_SCALE_SIZE..][..QK_K / 8];
+        let qs = &block[4 + K_SCALE_SIZE + QK_K / 8..][..QK_K / 2];
+        for (j, out) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let (sc, m) = get_scale_min_k4(j, scales);
+            let (scale, min) = (d * sc as f32, dmin * m as f32);
+            // The fifth bit of group j is bit j of `qh`.
+            let (qs, bit) = (&qs[j / 2 * 32..][..32], 1u8 << j);
+            let group = out.iter_mut().zip(qs.iter().zip(qh));
+            if j % 2 == 0 {
+                for (o, (q, h)) in group {
+                    let hi = if h & bit != 0 { 16 } else { 0 };
+                    *o = scale * ((q & 0x0F) | hi) as f32 - min;
+                }
+            } else {
+                for (o, (q, h)) in group {
+                    let hi = if h & bit != 0 { 16 } else { 0 };
+                    *o = scale * ((q >> 4) | hi) as f32 - min;
+                }
+            }
         }
-        for l in 0..32 {
-            let lo = qs[is + l] >> 4;
-            let hi = if qh[l] & u2 != 0 { 16 } else { 0 };
-            out[out_i] = d1 * (lo + hi) as f32 - m1f;
-            out_i += 1;
-        }
-        is += 32;
-        u1 <<= 2;
-        u2 <<= 2;
     }
 }
 
-/// Dequantize one Q6_K super-block (210 bytes) into `out`.
-pub fn dequant_q6_k_block(block: &[u8], out: &mut [f32; QK_K]) {
-    let ql_len = QK_K / 2;
-    let qh_len = QK_K / 4;
-    let sc_len = QK_K / 16;
-    let ql = &block[0..ql_len];
-    let qh = &block[ql_len..ql_len + qh_len];
-    let sc = &block[ql_len + qh_len..ql_len + qh_len + sc_len];
-    let d = read_f16_le(&block[ql_len + qh_len + sc_len..]);
-    for h in 0..2 {
-        let dst_base = h * 128;
-        let ql_off = h * 64;
-        let qh_off_h = h * 32;
-        let sc_off = h * 8;
-        for l in 0..32 {
-            let is = l / 16;
-            let qh_b = qh[qh_off_h + l];
-            let q1 = ((ql[ql_off + l] & 0x0F) | ((qh_b & 3) << 4)) as i32 - 32;
-            let q2 = ((ql[ql_off + l + 32] & 0x0F) | (((qh_b >> 2) & 3) << 4)) as i32 - 32;
-            let q3 = ((ql[ql_off + l] >> 4) | (((qh_b >> 4) & 3) << 4)) as i32 - 32;
-            let q4 = ((ql[ql_off + l + 32] >> 4) | (((qh_b >> 6) & 3) << 4)) as i32 - 32;
-            out[dst_base + l] = d * sc[sc_off + is] as i8 as f32 * q1 as f32;
-            out[dst_base + l + 32] = d * sc[sc_off + is + 2] as i8 as f32 * q2 as f32;
-            out[dst_base + l + 64] = d * sc[sc_off + is + 4] as i8 as f32 * q3 as f32;
-            out[dst_base + l + 96] = d * sc[sc_off + is + 6] as i8 as f32 * q4 as f32;
+dequantizer! {
+    /// Dequantize one Q6_K super-block (210 bytes) into `out`.
+    dequant_q6_k_block(block, out: [f32; QK_K]) {
+        let (ql, rest) = block.split_at(QK_K / 2);
+        let (qh, rest) = rest.split_at(QK_K / 4);
+        let (sc, d) = rest.split_at(QK_K / 16);
+        let d = read_f16_le(d);
+        // The 6-bit values first, in bytes: each 128 are the low nibbles of 64
+        // bytes, then the high ones, and their top bits two at a time in 32.
+        let mut q = [0u8; QK_K];
+        for (h, q) in q.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            let (lo, hi) = ql[h * 64..][..64].split_at(32);
+            let qh = &qh[h * 32..][..32];
+            for l in 0..32 {
+                q[l] = (lo[l] & 0x0F) | ((qh[l] & 3) << 4);
+            }
+            for l in 0..32 {
+                q[l + 32] = (hi[l] & 0x0F) | (((qh[l] >> 2) & 3) << 4);
+            }
+            for l in 0..32 {
+                q[l + 64] = (lo[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+            }
+            for l in 0..32 {
+                q[l + 96] = (hi[l] >> 4) | ((qh[l] >> 6) << 4);
+            }
+        }
+        let groups = out.as_chunks_mut::<16>().0.iter_mut();
+        for ((out, q), sc) in groups.zip(q.as_chunks::<16>().0).zip(sc) {
+            let scale = d * *sc as i8 as f32;
+            for (o, q) in out.iter_mut().zip(q) {
+                *o = scale * (*q as i32 - 32) as f32;
+            }
         }
     }
 }
@@ -2492,6 +3118,78 @@ mod tests {
             (got - expected).abs() < 1e-4,
             "dot={got} expected={expected}"
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn scales_unpacked_together_match_one_at_a_time() {
+        let mut s = [0u8; K_SCALE_SIZE];
+        for round in 0..200u32 {
+            for (i, b) in s.iter_mut().enumerate() {
+                *b = ((round * 12 + i as u32).wrapping_mul(2_654_435_761) >> 24) as u8;
+            }
+            let (scales, mins) = row_dot_x86::scales_mins(&s);
+            for j in 0..8 {
+                assert_eq!((scales[j], mins[j]), get_scale_min_k4(j, &s));
+            }
+        }
+    }
+
+    #[test]
+    fn every_f16_reads_as_half_does() {
+        for h in 0..=u16::MAX {
+            let (got, want) = (
+                read_f16_le(&h.to_le_bytes()),
+                half::f16::from_bits(h).to_f32(),
+            );
+            assert_eq!(got.to_bits(), want.to_bits(), "{h:#06x}");
+        }
+    }
+
+    /// Every kernel this CPU has agrees with the dequantized row, an odd
+    /// number of blocks included.
+    #[test]
+    fn row_dots_match_dequant_dot() {
+        for (ty, k) in [
+            (GgmlType::Q4K, 5 * QK_K),
+            (GgmlType::Q5K, 5 * QK_K),
+            (GgmlType::Q6K, 5 * QK_K),
+            (GgmlType::Q8_0, 37 * QK8_0),
+            (GgmlType::Q4_0, 37 * QK8_0),
+        ] {
+            let w: Vec<f32> = (0..k).map(|i| (i as f32 * 0.37).sin() - 0.2).collect();
+            let packed = crate::quantize(&w, ty).unwrap();
+            let x: Vec<f32> = (0..k).map(|i| (i as f32 * 0.11).cos() + 0.1).collect();
+            let deq = dequant_typed(ty, &packed, k, "w").unwrap();
+            let want: f64 = deq.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+            let mut got: Vec<f32> = row_dot_f32(ty).iter().map(|dot| dot(&packed, &x)).collect();
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                got.extend(row_dot_x86::avx2::kernel(ty).map(|dot| dot(&packed, &x)));
+            }
+            got.push(row_dot_lanes::kernel(ty).unwrap()(&packed, &x));
+            if ty == GgmlType::Q4K {
+                got.push(q4_k_row_dot_f32(&packed, &x));
+            }
+            if let Some(dot) = rows_dot_f32(ty).filter(|_| x.len().is_multiple_of(64)) {
+                // Six activations, the last this one; each gets the one-row bits.
+                let mut xs: Vec<f32> = (0..5 * x.len()).map(|i| (i as f32 * 0.7).sin()).collect();
+                xs.extend(&x);
+                let mut sums = [0f32; 6];
+                dot(&packed, &xs, &mut sums);
+                let one = row_dot_f32(ty).unwrap();
+                for (x, s) in xs.chunks_exact(x.len()).zip(sums) {
+                    assert_eq!(s, one(&packed, x), "{ty:?}");
+                }
+                got.push(sums[5]);
+            }
+            for g in got {
+                assert!((g as f64 - want).abs() < 1e-3, "{ty:?}: {g} vs {want}");
+            }
+        }
     }
 
     #[test]

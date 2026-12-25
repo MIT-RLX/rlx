@@ -1637,7 +1637,6 @@ pub fn dequant_grouped_matmul_affine_bt(
     bits: u32,
     group_size: usize,
 ) {
-    use rayon::prelude::*;
     debug_assert_eq!(out.len(), m * n, "output buffer must be m×n");
     let slab = w_bytes.len() / num_experts.max(1);
     let n_groups = k / group_size.max(1);
@@ -1648,7 +1647,7 @@ pub fn dequant_grouped_matmul_affine_bt(
     // slower than the same matmul on a native CPU stage (which is rayon-parallel).
     // Each row dequant-matmuls its expert's slab independently → embarrassingly
     // parallel; write to disjoint `out` chunks.
-    out.par_chunks_mut(n).enumerate().for_each(|(r, out_row)| {
+    crate::pool::par_chunks_mut(out, n, 1, |r, out_row| {
         let e = (idx[r] as usize).min(num_experts.saturating_sub(1));
         let w_slab = &w_bytes[e * slab..(e + 1) * slab];
         let s_slab = &scales[e * sb..(e + 1) * sb];

@@ -572,6 +572,35 @@ mod tests {
         ));
     }
 
+    /// The fused kernels read both operands at the full shape, so an add that broadcasts
+    /// one of them (a bias) must stay as it is: it was read past its end.
+    #[test]
+    fn fuse_residual_rms_norm_skips_a_broadcast_add() {
+        for bias_first in [false, true] {
+            let mut g = Graph::new("bias_then_rms");
+            let x = g.input("x", f32_shape(&[1, 15, 384]));
+            let bias = g.param("bias", f32_shape(&[384]));
+            let gamma = g.param("gamma", f32_shape(&[384]));
+            let beta = g.param("beta", f32_shape(&[384]));
+            let (a, b) = if bias_first { (bias, x) } else { (x, bias) };
+            let add = g.binary(BinaryOp::Add, a, b, f32_shape(&[1, 15, 384]));
+            let rn = g.add_node(
+                Op::RmsNorm {
+                    axis: -1,
+                    eps: 1e-6,
+                },
+                vec![add, gamma, beta],
+                f32_shape(&[1, 15, 384]),
+            );
+            g.set_outputs(vec![rn]);
+            let fused = FuseResidualRmsNorm.run(g);
+            assert!(matches!(
+                fused.node(fused.outputs[0]).op,
+                Op::RmsNorm { .. }
+            ));
+        }
+    }
+
     /// Qwen/Bonsai post-attn: `h+=attn; n=rms(h); h+=ffn(n)` — add dst stays
     /// live, so FuseResidualRmsNorm must refuse.
     #[test]

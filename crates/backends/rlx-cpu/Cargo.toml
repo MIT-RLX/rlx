@@ -29,7 +29,8 @@ default = ["blas"]
 # ports (add `rlx-libm/libm` for Apple's own libm on macOS). Off (default):
 # `fastmath` (NEON, <= 1.33 ulp over all f32) and the pure-Rust `libm` crate.
 parity = []
-blas = []
+# Where no BLAS is found at build time the fallback is `portable-gemm`.
+blas = ["portable-gemm"]
 # A spinning worker pool for small graphs (`spin_pool`): a run wakes it once
 # and its split steps (FFT rows, fused gathers, transposes) hand chunks to
 # workers that spin for the length of the run, a sub-microsecond hand-off
@@ -42,13 +43,13 @@ blas-mkl = ["blas"]
 # throughput for byte-equivalent output — useful for parity tests
 # and reproducibility-critical workloads.
 parity-gemm = ["dep:gemm"]
-# BLAS-less builds only (no `rlx_cpu_blas`: the PS5, cross targets, aarch64
-# Linux without OpenBLAS): the GEMM fallback runs the `gemm` crate's
-# cache-blocked, runtime-dispatched AVX2/FMA/NEON kernels instead of a plain
+# BLAS-less builds only (no `rlx_cpu_blas`: the PS5, cross targets, Linux
+# without OpenBLAS): the GEMM fallback runs the `gemm` crate's
+# cache-blocked, runtime-dispatched AVX-512/AVX2/FMA/NEON kernels instead of a plain
 # loop nest — 4–9× on prefill-shaped GEMMs and ~40× on transposed-B (attention
 # QKᵀ) on an AVX2 core. Small-m products keep the loop, which is faster there.
 # No effect when a real BLAS is linked.
-portable-gemm = ["dep:gemm"]
+portable-gemm = ["dep:gemm", "gemm/x86-v4"]
 # No native libraries at all: overrides `blas` (no Accelerate / OpenBLAS /
 # MKL link), vector exp/tanh/log in Rust instead of Accelerate's vForce, the
 # `gemm` crate's pure-Rust kernels for GEMM, rlx-ir's BNNS stubs, and

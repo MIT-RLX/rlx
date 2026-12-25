@@ -536,6 +536,15 @@ impl Target {
         max_warps: 32,
         features: Features::Static(&[Feature::CoopMatrix { m: 16, n: 16, k: 4 }]),
     };
+    /// Vega 10 (gfx900: Radeon Pro Vega 56 / 64, RX Vega).
+    ///
+    /// The LDS and thread budget of gfx908, without its matrix cores.
+    pub const ROCM_GFX900: Self = Self {
+        name: "gfx900",
+        max_shared_bytes: 64 * 1024,
+        max_warps: 32,
+        features: Features::Static(&[]),
+    };
     /// RDNA3 integrated GPU (gfx1103, the 780M on the same rig).
     ///
     /// Same 64 KiB LDS; no matrix cores exposed through the paths rlx uses, so

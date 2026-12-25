@@ -15,6 +15,10 @@ if [ -z "${VK_ICD_FILENAMES:-}" ]; then
     fi
 fi
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+# rlx skips software adapters by default; validating on one is the point here.
+# And with no device at all, fail rather than skip every test.
+export RLX_VULKAN_ALLOW_SOFTWARE="${RLX_VULKAN_ALLOW_SOFTWARE:-1}"
+export RLX_REQUIRE_DEVICE="${RLX_REQUIRE_DEVICE:-1}"
 
 # Keep Linux build artifacts out of the (macOS) host target/. Mount a volume
 # here to cache across runs — see README.

@@ -334,6 +334,27 @@ pub static ISSUES: &[KnownIssue] = &[
                 && !f.dir_nonempty("/etc/vulkan/icd.d")
         }),
     },
+    KnownIssue {
+        id: "RLX-VULKAN-002",
+        title: "No GPU is visible: only software Vulkan (llvmpipe) at most",
+        severity: Severity::Info,
+        symptom: "[rlx-vulkan] skipping software adapter \"llvmpipe …\"",
+        cause: "Vulkan drivers are installed but there is no /dev/dri: a machine without a \
+                GPU, or a container it was not passed to. Docker Desktop on macOS cannot \
+                pass the Mac's GPU to a container at all.",
+        fix: "Linux host: `docker run --device /dev/dri` (add `--device /dev/kfd` for ROCm, \
+              `--gpus all` for NVIDIA). On a Mac run rlx outside Docker for Metal; in the \
+              container use the CPU backend. RLX_VULKAN_ALLOW_SOFTWARE=1 runs the Vulkan \
+              path on llvmpipe for testing.",
+        detect: Some(|f| {
+            f.status(Device::Vulkan) == Some(DeviceStatus::Unavailable)
+                && (f.dir_nonempty("/usr/share/vulkan/icd.d")
+                    || f.dir_nonempty("/etc/vulkan/icd.d"))
+                && !f.exists("/dev/dri")
+                && !f.exists("/dev/nvidia0")
+                && !f.exists("/dev/dxg")
+        }),
+    },
     // ── Environment ─────────────────────────────────────────────────────────
     KnownIssue {
         id: "RLX-ENV-001",
@@ -601,6 +622,11 @@ mod tests {
         let mut f = facts("vulkan001");
         f.devices = vec![dev(Device::Vulkan, DeviceStatus::Unavailable, "")];
         v.push(("RLX-VULKAN-001", f));
+
+        let mut f = facts("vulkan002");
+        touch(&f.root, "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json", "{}");
+        f.devices = vec![dev(Device::Vulkan, DeviceStatus::Unavailable, "")];
+        v.push(("RLX-VULKAN-002", f));
 
         let mut f = facts("env001");
         f.env = vec![("RLX_DISPATCH_REPOT".into(), "1".into())]; // env-lint: ignore

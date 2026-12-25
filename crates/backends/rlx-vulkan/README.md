@@ -44,6 +44,9 @@ ICD exists: **desktop Linux/Windows NVIDIA/AMD/Intel and Android Adreno/Mali.**
 | `shaders.rs` | embedded SPIR-V blobs (generated from `shaders/`) |
 | `backend.rs` | `VulkanExecutable`: legalize → schedule of dispatches → run |
 
+Software adapters (llvmpipe / lavapipe) are skipped, as the CPU backend is
+faster; `RLX_VULKAN_ALLOW_SOFTWARE=1` keeps them for testing.
+
 Every tensor is an f32 slot in the activation arena; each schedule step is one
 compute pipeline + push constants + a workgroup count. A global shader-memory
 barrier separates dispatches; one submit per `run`; outputs read back from the

@@ -127,11 +127,24 @@ impl GgufPackedParams {
 /// One packed linear weight: quantized bytes + bias.
 #[derive(Debug, Clone)]
 pub struct GgufPackedLinear {
+    /// Empty from a source that gives sizes only, for a graph whose weights
+    /// another executable already holds ([`Self::stored_bytes`]).
     pub w_q: Vec<u8>,
     pub scheme: rlx_ir::quant::QuantScheme,
     pub in_dim: usize,
     pub out_dim: usize,
     pub bias: Vec<f32>,
+}
+
+impl GgufPackedLinear {
+    /// Size of the packed weight, also when `w_q` was left empty.
+    pub fn stored_bytes(&self) -> usize {
+        if !self.w_q.is_empty() {
+            return self.w_q.len();
+        }
+        let block = (self.scheme.gguf_block_size() as usize).max(1);
+        self.out_dim * self.in_dim / block * self.scheme.gguf_block_bytes() as usize
+    }
 }
 
 /// A packed **MoE expert bank**: `num_experts` contiguous `[out_dim, in_dim]`

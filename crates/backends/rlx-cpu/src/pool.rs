@@ -98,6 +98,8 @@ pub fn par_range<F: Fn(usize) + Sync + Send>(n: usize, f: F) {
     }
     #[cfg(not(target_family = "wasm"))]
     {
+        crate::warm::touch();
+        let _busy = crate::warm::Busy::enter(); // across the join
         (0..n).into_par_iter().for_each(f);
     }
 }
@@ -204,13 +206,98 @@ pub fn par_for<F: Fn(usize, usize) + Sync>(total: usize, min_per_thread: usize, 
         // cannot oversubscribe with worker-local sgemm / elementwise work.
         crate::blas::ensure_blas_threads(1);
         let chunk = total.div_ceil(n_threads);
-        (0..n_threads).into_par_iter().for_each(|t| {
+        let run = |t: usize| {
             let off = t * chunk;
             if off < total {
                 f(off, (off + chunk).min(total) - off);
             }
-        });
+        };
+        if crate::warm::enabled() {
+            crate::warm::fan_out(n_threads, &run);
+        } else {
+            crate::warm::touch();
+            let _busy = crate::warm::Busy::enter(); // across the join
+            (0..n_threads).into_par_iter().for_each(|t| {
+                let _busy = crate::warm::Busy::enter();
+                run(t);
+            });
+        }
     }
+}
+
+/// `f(i, chunk)` for every `chunk`-long piece of `data` (the last may be
+/// shorter), at least `min_chunks` of them to a task. Rayon's `par_chunks_mut`
+/// through [`par_for`], so that it keeps the workers awake where waking them is
+/// slow: there a bare `par_iter` costs up to milliseconds whatever it computes.
+pub fn par_chunks_mut<T: Send>(
+    data: &mut [T],
+    chunk: usize,
+    min_chunks: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let len = data.len();
+    let base = data.as_mut_ptr() as usize;
+    par_for(len.div_ceil(chunk), min_chunks, &|off, cnt| {
+        for i in off..off + cnt {
+            let at = i * chunk;
+            // SAFETY: `par_for` gives each index to one task, and the pieces are
+            // disjoint parts of `data`, which stays borrowed until it returns.
+            let piece = unsafe {
+                std::slice::from_raw_parts_mut((base as *mut T).add(at), chunk.min(len - at))
+            };
+            f(i, piece);
+        }
+    });
+}
+
+/// `f(scratch, i)` for `i` in `0..n`, with one `init()` scratch per task.
+pub(crate) fn par_with<S>(n: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) + Sync) {
+    par_for(n, 1, &|off, cnt| {
+        let mut scratch = init();
+        for i in off..off + cnt {
+            f(&mut scratch, i);
+        }
+    });
+}
+
+/// Run `f(0..n)` with the workers taking the next index as they finish one, so
+/// a worker that is held up (a VM's vCPU losing its core) delays its own index
+/// and not a fixed share of the range. For more indices than workers; results
+/// must not depend on which thread runs what.
+#[cfg(rlx_cpu_blocked_gemm)]
+pub(crate) fn par_claim(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let next = AtomicUsize::new(0);
+    par_for(n.min(num_threads()), 1, &|_, _| {
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= n {
+                break;
+            }
+            f(i);
+        }
+    });
+}
+
+/// Whether the current thread is already inside a parallel region, so a
+/// kernel it calls should not fan out again.
+#[inline]
+pub fn in_parallel() -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    return crate::warm::in_parallel();
+    #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+    return rayon::current_thread_index().is_some();
+    #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+    false
+}
+
+/// Whether waking the workers measured slow on this host ([`crate::warm`]).
+#[inline]
+pub(crate) fn slow_host() -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    return crate::warm::slow_host();
+    #[cfg(target_family = "wasm")]
+    false
 }
 
 #[cfg(test)]
@@ -237,6 +324,22 @@ mod tests {
         });
 
         assert!(total.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn par_chunks_mut_covers_every_piece_once() {
+        for (len, chunk, min) in [(0, 4, 1), (3, 4, 1), (4096, 7, 1), (4097, 64, 3)] {
+            let mut v = vec![0usize; len];
+            par_chunks_mut(&mut v, chunk, min, |i, piece| {
+                for (j, x) in piece.iter_mut().enumerate() {
+                    *x += i * chunk + j + 1;
+                }
+            });
+            assert!(
+                v.iter().enumerate().all(|(i, x)| *x == i + 1),
+                "{len} {chunk}"
+            );
+        }
     }
 
     #[test]

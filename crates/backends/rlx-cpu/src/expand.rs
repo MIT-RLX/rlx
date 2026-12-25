@@ -54,6 +54,9 @@ const INLINED_HERE: &[OpKind] = &[
 /// Call after fusion / LIR→graph and before `compile_thunks` / memory plan.
 pub fn prepare_graph_for_thunks(graph: Graph) -> Graph {
     let graph = expand_cpu_nop_fused(graph);
+    // Scan / While bodies and hand-built graphs get here without the compiler's
+    // own pass.
+    let graph = rlx_ir::canonical_layout::canonicalize_layouts(graph);
     let graph = fuse_strided_softmax(graph);
     let graph = fold_conv3d_bias_add(graph);
     // I32 / U32 stay integers; f32-computing ops get casts around them.
@@ -410,7 +413,10 @@ pub fn fuse_strided_softmax(g: Graph) -> Graph {
         let f32_all = [&x.shape, &t1.shape, &s.shape, &t2.shape]
             .iter()
             .all(|sh| sh.dtype() == rlx_ir::DType::F32);
+        // In `Transpose -> Softmax -> Transpose -> Softmax -> Transpose` the
+        // middle transpose ends the first group, so it cannot open a second.
         if p1 != perm
+            || replace.contains_key(&t1_id)
             || !single(t1_id)
             || !single(s_id)
             || !f32_all
@@ -542,6 +548,36 @@ pub fn fold_conv3d_bias_add(g: Graph) -> Graph {
     }
     out.set_outputs(g.outputs.iter().map(|i| id_map[i]).collect());
     out
+}
+
+#[cfg(test)]
+mod shared_transpose_tests {
+    use super::*;
+    use rlx_ir::infer::GraphExt;
+    use rlx_ir::{DType, Shape};
+
+    /// Two softmaxes between three transposes: the middle one belongs to the
+    /// first group, and the second stays as it is.
+    #[test]
+    fn groups_that_share_a_transpose_are_not_both_folded() {
+        let mut g = Graph::new("t");
+        let mut x = g.input("x", Shape::new(&[2, 3, 4], DType::F32));
+        x = g.transpose_(x, vec![0, 2, 1]);
+        for _ in 0..2 {
+            x = g.sm(x, -1);
+            x = g.transpose_(x, vec![0, 2, 1]);
+        }
+        g.set_outputs(vec![x]);
+        let out = fuse_strided_softmax(g);
+        let axes: Vec<i32> = (out.nodes().iter())
+            .filter_map(|n| match n.op {
+                Op::Softmax { axis } => Some(axis),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(axes, [1, -1]);
+        assert!(rlx_ir::verify::verify_all(&out).is_empty());
+    }
 }
 
 #[cfg(test)]

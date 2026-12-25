@@ -329,6 +329,7 @@ impl FlowCtx<'_> {
         weight_key: &str,
         packed: GgufPackedLinear,
     ) -> Result<FlowValue> {
+        let wq_shape = Shape::new(&[packed.stored_bytes()], DType::U8);
         let GgufPackedLinear {
             w_q,
             scheme,
@@ -336,7 +337,6 @@ impl FlowCtx<'_> {
             ..
         } = packed;
         let wq_key = format!("{weight_key}\0q");
-        let wq_shape = Shape::new(&[w_q.len()], DType::U8);
         let wq_id = self.hir().param(&wq_key, wq_shape);
         self.state.typed_params.push((wq_key, w_q, DType::U8));
         self.state
@@ -388,6 +388,7 @@ impl FlowCtx<'_> {
         dtype: DType,
     ) -> Result<LinearWeight> {
         if let Some(packed) = self.weights.take_packed(key)? {
+            let wq_shape = Shape::new(&[packed.stored_bytes()], DType::U8);
             let GgufPackedLinear {
                 w_q,
                 scheme,
@@ -395,9 +396,7 @@ impl FlowCtx<'_> {
                 ..
             } = packed;
             let wq_key = format!("{key}\0q");
-            let wq = self
-                .hir()
-                .param(&wq_key, Shape::new(&[w_q.len()], DType::U8));
+            let wq = self.hir().param(&wq_key, wq_shape);
             self.state.typed_params.push((wq_key, w_q, DType::U8));
             return Ok(LinearWeight::Packed {
                 wq,
@@ -451,10 +450,9 @@ impl FlowCtx<'_> {
                         bytes.extend_from_slice(&p.w_q);
                     }
                     let out_dim: usize = dims.iter().sum();
+                    let stored = parts.iter().map(|p| p.stored_bytes()).sum();
                     let wq_key = format!("{}\0fused", keys[0]);
-                    let wq = self
-                        .hir()
-                        .param(&wq_key, Shape::new(&[bytes.len()], DType::U8));
+                    let wq = self.hir().param(&wq_key, Shape::new(&[stored], DType::U8));
                     self.state.typed_params.push((wq_key, bytes, DType::U8));
                     Ok(FusedProj::Fused {
                         weight: LinearWeight::Packed {
@@ -472,7 +470,7 @@ impl FlowCtx<'_> {
                         let wq_key = format!("{}\0q", keys[i]);
                         let wq = self
                             .hir()
-                            .param(&wq_key, Shape::new(&[p.w_q.len()], DType::U8));
+                            .param(&wq_key, Shape::new(&[p.stored_bytes()], DType::U8));
                         self.state.typed_params.push((wq_key, p.w_q, DType::U8));
                         ws.push(LinearWeight::Packed {
                             wq,

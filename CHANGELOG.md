@@ -42,8 +42,172 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   the site's top bar and theme (`site.css` / `site.js`; pages served on their
   own get only the theme switch). The old `cluster.html`, `vision-bench.html`
   and `qwen/chat.html` URLs redirect. Canvas charts read theme colors.
+- **`rlx-vulkan` skips software adapters** (llvmpipe / lavapipe), as
+  `rlx-wgpu` does, so a container without a GPU falls back to the faster CPU
+  backend. `RLX_VULKAN_ALLOW_SOFTWARE=1` keeps them; CI jobs that test on
+  lavapipe must set it. `cargo rlx doctor` explains the case (RLX-VULKAN-002).
+- **`rlx-cpu`: `blas` includes `portable-gemm`**, used only where no BLAS is
+  linked. Products of 8 rows or more (and 2048 multiply-adds) then sum in
+  another order than the loop nest, so a row shard under 8 rows can differ from
+  the whole product in the last bits, as with a vendor BLAS. GGUF matmuls and
+  causal attention take the same kernels there.
+- **CPU graphs no longer concatenate weights** (Q/K/V, gate/up). The pack was
+  zeroed and rebuilt before every run. `RLX_NO_WEIGHT_CONCAT_FUSION=0` restores
+  it, and with it the `FusedNomicLayer` kernel, which is matched on the pack.
+
+### Performance
+
+- `rlx-cpu`: a depthwise convolution along one axis (Conformer and codec layers)
+  runs a vector at a time instead of one value per row, bit for bit the same: 256
+  channels × 500 steps, kernel 31, 33.5 → 0.6 ms; 512 × 4000, kernel 7, 149 → 2.9 ms
+  (one thread).
+- `rlx-cpu`: Add, Sub, Mul and Div with a broadcast row have a loop of their own
+  that can vectorize where there is no AVX2 path, as in wasm and on ARM. Not
+  measured on its own.
+- wasm32: f32 matrix products take several panels of B per pass and read A where
+  it is, or, transposed or scaled, from a copy by rows: 1.6 to 2 times as fast on
+  the shapes of speech models, bit for bit the same (V8, one thread).
+- wasm32 and AArch64 without a BLAS: a packed Q4_0, Q4_K, Q5_K, Q6_K or Q8_0 weight
+  times one row runs in SIMD lanes instead of one sum. In V8, Q8_0 goes from 1.1 to 4.0
+  billion weights a second; AArch64 is compiled, not timed. In wasm four rows or
+  more go through the f32 tiles, a strip at a time (Q8_0: 3.8 to 6.2).
+- **rlx-cpu: one-row f32 matmuls without a BLAS** (a decode step's linears) share
+  out the weight's rows instead of its columns, so each worker reads memory
+  straight through, and products from 0.5M multiply-adds on are split at all. On
+  hosts slow to wake their workers, such as a VM. GPT-2 (f32, 16 vCPUs, other
+  jobs running): 40-42 ms per token against 49-76.
+- **`rlx-cpu`: GGUF matmuls of 2 to 16 rows on AVX-512 without a BLAS.** One pass
+  over the packed weights serves up to four rows (`rlx_gguf::rows_dot_f32`),
+  bit-equal to one row at a time; they used to be unpacked for a prompt's
+  kernel. A 101 MB Q4_K matrix, 8-core Xeon: 4 rows 92–116 → 4.7 ms, 8 rows
+  23 → 10 ms. Causal attention for that many rows reads the cached keys once.
+  `rlx_runtime::cpu_few_rows_match_one` says whether the build has this.
+- **CPU GPU-handle API**: a resident buffer lives once, in the arena, and
+  `update_gpu_handle_slice` works on the CPU backend.
+- **`rlx-cpu`: faster GGUF prompts on AVX-512 without a BLAS.** Packed matmuls
+  of 8 rows or more unpack the weights straight into the kernel's layout and
+  read the activations in place (`panel_gemm`), where each strip used to pack
+  both again. First token, 28 layers of Qwen3-0.6B size, 8-core Xeon, medians:
+  Q4_K 60 tokens 248 → 206 ms, 128 tokens 379 → 285 ms; Q6_K and Q8_0 at 128
+  tokens 368 → 285 and 389 → 304 ms. At 500 tokens it is within 5% of before.
+- **`rlx-cpu`: the rest of a prompt.** Causal attention packs each K/V head once
+  for all rows and heads that read it (`prompt_attention`, AVX-512 without a
+  BLAS), the packed matmul works in pieces twice as deep, `RmsNorm` sums in 16
+  lanes, and a gated MLP's copy, SiLU and product go through the cache together.
+  First token, same model, Q4_K: 20 tokens 129 → 112 ms, 128 tokens 281 → 251 ms,
+  500 tokens 963 → 837 ms. Outputs differ from before in the last bits.
+- **`CompileCache::remove`** drops one entry, for callers that bound memory more
+  tightly than by count.
+- **`rlx-cpu`: decode over a long context.** A decode step's attention splits
+  the cached keys into blocks and not into heads, so that each thread reads the
+  cache in order and once (x86-64 with FMA). A step after 500 tokens, Q4_K:
+  24.0 → 21.5 ms; short contexts are unchanged. Outputs differ from before in the
+  last bits, and do not depend on the thread count.
+- **`rlx-cpu`: FFTs and large elementwise ops keep the workers warm too.**
+  Broadcast and scalar binary ops, F64 ops, activations, fused gathers, FFT rows
+  and the affine MoE matmul called Rayon directly, and paid a thread wake-up
+  (about a millisecond on a VM) per op. They now go through `pool`, with the
+  same results. Docker Desktop, 8-core Xeon, medians: FFT of 64 × 512 1.2–1.4 →
+  0.06–0.07 ms, 256 × 1024 4.2–5.0 → 0.25–0.76 ms; a 256k-element op run on its
+  own 1.7 → 0.02 ms. The opt-in int8 Q4_K decode (`RLX_Q4K_FUSED_MIN_N`) had the
+  same fault; with it fixed a step is 19 ms there, against 14 ms for the exact
+  default, so it does not pay on AVX-512 without VNNI.
+- **`rlx-gguf`: faster packed row dots**, same results bit for bit. The groups'
+  scales are worked out a few blocks ahead, so that they are broadcast from
+  memory and not shuffled out of a register, and the weights are prefetched
+  across page ends. Per weight on an AVX-512 Xeon, one thread: Q4_K 0.087 →
+  0.058 ns (rows of 3072), Q5_K, Q6_K and Q8_0 about 15% less. A decode step of
+  a 28-layer Qwen3-0.6B-sized model: Q4_K 13 → 11 ms, Q6_K 20 → 17, Q8_0
+  20 → 18 at best.
+- **`rlx-cpu` keeps its workers warm reliably on a VM.** The start-up wake-up
+  measurement could be passed by one worker that was still awake; the process
+  then parked its workers between regions and ran 5–20x slower to its end (5 of
+  24 runs on a busy Docker Desktop host). It now times a broadcast to every
+  worker and takes the median.
+- **`rlx-cpu`: short GGUF prompts without a BLAS** (x86-64, AVX2 or AVX-512).
+  Up to 64 rows, packed matmuls take dot products along the weight rows instead
+  of packing them for the blocked GEMM: 8 rows × 1024 × 3072 6.8 → 2.3 ms on one
+  thread, 32 rows 7.8 → 4.4 ms. Prefill of 20 tokens, 28 layers, Q4_K: ~250 →
+  ~190 ms. Decode attention over a long context prefetches its keys and values
+  (~20% less attention time at 500 tokens).
+- **`rlx-cpu` in a VM or container** (8-core AVX-512 Xeon, Docker Desktop, no
+  OpenBLAS; Qwen3-0.6B geometry, 4 layers, f32): prefill of 128 tokens
+  1.0–1.3 s → 0.07–0.11 s, of 512 tokens 2.8–3.2 s → 0.18–0.37 s, decode step
+  142–190 ms → 30–46 ms (medians; the host is shared, hence the ranges). From
+  blocked GEMM without a BLAS, workers kept awake where waking them is slow
+  (`RLX_CPU_KEEP_WARM`) and claiming GEMM strips one by one, causal attention
+  scored in blocks against only the keys a row may see, RmsNorm over the pool,
+  weights read in place, and a prefetching matrix-vector loop.
+- **Packed GGUF on `rlx-cpu` without a BLAS** (same host and geometry, through
+  `Qwen3Runner`, quiet host): Q4_K first token of a 500-token prompt 2.1 s →
+  0.16 s, of a 20-token prompt 0.86 s → 0.04 s, decode step 40–50 ms → 6.5–8 ms;
+  Q8_0 5.1 s → 0.16 s for 500 tokens. Prefill dequantizes strips of the weight
+  into the blocked GEMM; Q4_K, Q5_K, Q6_K and Q8_0 decode have AVX-512 and AVX2
+  kernels (`rlx_gguf::row_dot_f32`) that dot a packed row in place, which made
+  Q8_0 decode 3x faster and Q6_K 1.4x, and Q4_K looks its weights up by code on
+  AVX-512 (1.4x per weight; a 28-layer decode step 21 → 17 ms); Q4_K, Q5_K and Q6_K blocks dequantize
+  2.5–3x faster on AVX2, to the same bits.
+- **`rlx-vulkan` first dispatch**: shaders no longer zero-fill `shared` arrays,
+  which drivers expanded into one store per element. RADV (Mesa 22.3, Vega 10)
+  compiles `attention_tiled` in 0.25 s instead of over 4 minutes and
+  `dequant_matmul_mlx` in 0.24 s instead of 69 s.
 
 ### Fixed
+
+- **`rlx-cpu`: large 2-D convolutions no longer fall back to the scalar loop.** One
+  whose im2col buffer would be too large now runs in tiles. The autoencoder of
+  Qwen-Image 2.1 decodes 512 × 512 pixels in about 10 s, where it had not finished
+  after 8 minutes.
+- **`rlx-cpu`: attention whose inner results are read elsewhere could be wrong**,
+  silently. On up to 64 rows, the projection, attention and output projection were
+  fused wherever they followed each other, also when another layer or an output of
+  the graph read the attention itself, which was then never written. The fusion,
+  and the whole-layer ones built on it, now follow the data.
+- **`rlx-cpu`: a softmax over an inner axis could panic at compile time** when two of
+  them shared a transpose ("no entry found for key").
+- **`rlx-cpu`: long unmasked attention no longer needs memory for all its scores at
+  once.** Over 1 GiB of them, it runs a block of queries at a time. Attention in
+  `[B, H, S, D]`, or with a causal or additive mask, is not split.
+- **Rank-4 attention mixed heads with positions when the sequence was as long as
+  the head count**, silently. `[B, S, H, D]` and `[B, H, S, D]` operands were told
+  apart by which axis is `num_heads` long, and both are then. The key's shape, or
+  the reshape that split the heads, now settles it, for every backend and for the
+  gradients (`rlx_ir::canonical_layout`). A graph input of such a shape is still
+  read as `[B, H, S, D]`.
+- **`Cumsum`, `CumProd` and `CumMax` run along any axis.** All but the last
+  panicked on the CPU and on Metal, and the gradient of `Cumsum` ran along the
+  last axis whichever was asked for.
+- **`rlx-gguf`: tensor sizes that do not fit an integer are an error.** The product
+  of a damaged file's dimensions wrapped round to a small size.
+- **`rlx-cpu` with a BLAS: MoE expert stacks larger than the f32 weight cache** are
+  multiplied from the packed weights. Each expert was cached on its own, so a
+  stack that did not fit pushed itself out on every step.
+- **`rlx-fusion`: an add that broadcasts, followed by RmsNorm, gave wrong numbers**,
+  silently. `FuseResidualRmsNorm` folded `rms_norm(x + bias)` with a bias of one
+  row as if both had the full shape, and the kernel read past the bias. It now
+  asks for equal shapes, as the LayerNorm fusion does.
+- **`rlx-gguf`: a damaged file could panic.** `general.alignment = 0` divided by
+  zero; it is an error now. F32, F16 and BF16 tensors are read at any address
+  instead of panicking when the file puts one at an odd offset.
+- **`rlx-cpu`: the f32 cache of packed weights had no limit in wasm32**, where the
+  size of memory is unknown. It takes a quarter of the 4 GB address space at most.
+- **`rlx-cpu`: attention over a split Q‖K‖V projection could be wrong**, silently.
+  The fused block of small batches (up to 64 rows) ignored `score_scale`. On
+  longer inputs, attention and RoPE read the projection in place of the
+  `Narrow`s that split it, after the memory plan may have given its buffer to
+  their own output; they now do so only where nothing has written there.
+- **`rlx-cpu`: bus error on shared weights in a container.** They were kept in
+  `/dev/shm`, 64 MB under Docker by default, so a packed GGUF larger than that
+  crashed at load. Linux now uses `memfd_create`, which has no such limit.
+- **`rlx-cpu`: `FusedNomicLayer` could read weights as hidden states** where the
+  memory plan reused an input's buffer before the fused kernel ran. It is not
+  fused then.
+- **`rlx-rocm` on ROCm 6 runtimes without the HIP development package**: seven
+  kernels (half casts, fused GGUF GEMVs, blocked conv3d) did not compile — they
+  used `__shfl_down_sync`, new in ROCm 7, or `hip/hip_fp16.h`. A device-free
+  test now compiles every kernel for gfx900, gfx908 and gfx1103.
+- **`rlx-rocm` on Vega and RDNA1/2**: hipBLASLt, which has no kernels there, is
+  not tried before hipBLAS. A missing HIP runtime is now looked for once.
 
 - **f64 serving loops (`prefill_logits` → `decode_logits`) under
   `NumberFormat::F64` / `F64x2`, and any decode loop on MLX.** A decode step's

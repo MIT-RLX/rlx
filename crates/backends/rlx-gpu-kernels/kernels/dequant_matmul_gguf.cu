@@ -10,15 +10,12 @@
 
 // 64-bit weight-base index: packed 27B arenas exceed 4 GiB, so a u32
 // `w_word + (rel>>2)` truncates and the GEMV reads the wrong bytes.
-// Portable full-lane shuffle mask. HIP static_asserts that the mask is a
-// 64-BIT integer (AMD wavefronts are 64 lanes), so the CUDA-idiomatic
-// `0xFFFFFFFFu` fails to compile under hipRTC with
-// "The mask must be a 64-bit integer" — which kept this whole translation
-// unit, and therefore the fused GEMV, off ROCm entirely.
+// Shuffle down within a 32-lane warp. HIP's `_sync` form wants a 64-bit mask
+// where it exists, and does not exist before ROCm 7.
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
-#define RLX_SHFL_ALL_LANES 0xFFFFFFFFFFFFFFFFull
+#define RLX_SHFL_DOWN(v, s) __shfl_down((v), (s), 32)
 #else
-#define RLX_SHFL_ALL_LANES 0xFFFFFFFFu
+#define RLX_SHFL_DOWN(v, s) __shfl_down_sync(0xFFFFFFFFu, (v), (s), 32)
 #endif
 
 __device__ __forceinline__ unsigned int rd_byte(
@@ -543,8 +540,8 @@ extern "C" __global__ void dequant_matmul_gguf_q4k_gemv_warp(
     // Warp-shuffle reduce acc and comp separately, then combine (mirrors the
     // block kernel's smem_acc[0] + smem_comp[0]).
     for (unsigned int off = WARP >> 1u; off > 0u; off >>= 1u) {
-        acc += __shfl_down_sync(RLX_SHFL_ALL_LANES, acc, off);
-        comp += __shfl_down_sync(RLX_SHFL_ALL_LANES, comp, off);
+        acc += RLX_SHFL_DOWN(acc, off);
+        comp += RLX_SHFL_DOWN(comp, off);
     }
     if (lane == 0u) {
         arena[out_off + j] = acc + comp;
@@ -793,8 +790,8 @@ __device__ __forceinline__ void gguf_dot8(
 __device__ __forceinline__ float row32_sum(float acc, float comp) {
     #pragma unroll
     for (unsigned int s = 16u; s > 0u; s >>= 1u) {
-        float a2 = __shfl_down_sync(RLX_SHFL_ALL_LANES, acc, s, 32);
-        float c2 = __shfl_down_sync(RLX_SHFL_ALL_LANES, comp, s, 32);
+        float a2 = RLX_SHFL_DOWN(acc, s);
+        float c2 = RLX_SHFL_DOWN(comp, s);
         float ssum = acc + a2;
         float err = (fabsf(acc) >= fabsf(a2)) ? ((acc - ssum) + a2) : ((a2 - ssum) + acc);
         acc = ssum;
