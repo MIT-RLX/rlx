@@ -364,6 +364,26 @@ th {
 	align-items: center;
 	gap: 1.25rem;
 }
+.topbar-menu {
+	display: flex;
+	align-items: center;
+	gap: 1.25rem;
+}
+.menu-button {
+	display: none;
+	place-items: center;
+	padding: 0.3rem;
+	background: none;
+	border: none;
+	border-radius: 6px;
+	color: var(--fg);
+	cursor: pointer;
+}
+.arch-hint {
+	display: none;
+	color: var(--fg-muted);
+	font-size: 0.8rem;
+}
 
 /* Images with a light and a dark variant follow the resolved theme. */
 .theme-dark {
@@ -445,6 +465,9 @@ th {
 	align-items: center;
 	gap: 0.4rem;
 }
+.sheet-head {
+	display: none;
+}
 .sidebar a.sidebar-home,
 .prose .edit a {
 	display: flex;
@@ -500,6 +523,7 @@ th {
 	background: transparent;
 	border: none;
 	text-align: center;
+	overflow-x: auto;
 }
 .prose .edit {
 	border-top: 1px solid var(--border);
@@ -524,15 +548,43 @@ th {
 	.sidebar {
 		display: none;
 	}
+	/* Contents opens as a full-screen sheet, scrolling on its own. */
 	.sidebar.open {
 		display: block;
-		position: static;
+		position: fixed;
+		inset: 0;
+		z-index: 30;
 		max-height: none;
+		padding: 0 1rem 2rem;
+		background: var(--bg);
+		overscroll-behavior: contain;
+	}
+	.sidebar .sheet-head {
+		display: flex;
+		position: sticky;
+		top: 0;
+		z-index: 1;
+		align-items: center;
+		justify-content: space-between;
+		margin: 0 -1rem 0.5rem;
+		padding: 0.6rem 1rem;
+		background: var(--bg);
 		border-bottom: 1px solid var(--border);
+		font-weight: 600;
+	}
+	.sheet-head button {
+		display: grid;
+		place-items: center;
+		padding: 0.3rem;
+		background: none;
+		border: none;
+		color: var(--fg);
+		cursor: pointer;
 	}
 	.sidebar-toggle {
 		display: inline-flex;
-		margin-top: 1rem;
+		justify-self: start;
+		margin-top: 0.75rem;
 		background: var(--bg-soft);
 		border: 1px solid var(--border);
 		border-radius: 6px;
@@ -543,22 +595,192 @@ th {
 	.two {
 		grid-template-columns: minmax(0, 1fr);
 	}
-	.topbar nav {
-		gap: 1rem;
+	/* Phones: logo, search and a menu button; the links and the theme
+	   switch fold into a panel under the bar. */
+	.topbar {
+		padding: 0.6rem 1rem;
 	}
-	/* Phones: the bar's links collapse to their icons. */
-	.topbar nav a span {
+	.topbar-end {
+		gap: 0.5rem;
+	}
+	.menu-button {
+		display: grid;
+	}
+	.topbar-menu {
+		display: none;
 		position: absolute;
-		width: 1px;
-		height: 1px;
-		overflow: hidden;
-		clip-path: inset(50%);
+		top: 100%;
+		left: 0;
+		right: 0;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 0.75rem;
+		padding: 0.5rem 1rem 1rem;
+		background: var(--bg);
+		border-bottom: 1px solid var(--border);
+		box-shadow: 0 12px 24px rgb(0 0 0 / 0.18);
 	}
-	.topbar nav a svg {
+	.topbar-menu.open {
+		display: flex;
+	}
+	.topbar-menu nav {
+		flex-direction: column;
+		gap: 0;
+	}
+	.topbar-menu nav a {
+		gap: 0.75rem;
+		padding: 0.8rem 0.25rem;
+		border-bottom: 1px solid var(--border);
+		color: var(--fg);
+		font-size: 1.05rem;
+	}
+	.topbar-menu nav a svg {
 		width: 20px;
 		height: 20px;
+		color: var(--fg-muted);
+	}
+	.topbar-menu nav a[aria-current='page'],
+	.topbar-menu nav a[aria-current='page'] svg {
+		color: var(--accent);
+	}
+	.topbar-menu .theme-switch {
+		align-self: flex-start;
+	}
+	.topbar-menu .theme-switch button {
+		width: 44px;
+		height: 32px;
+	}
+
+	/* Landing */
+	.wrap {
+		padding: 1.75rem 1rem;
+	}
+	.hero {
+		padding: 2.5rem 1.25rem 1rem;
+	}
+	.eyebrow {
+		font-size: 0.75rem;
+	}
+	.lede {
+		font-size: 1.02rem;
+	}
+	.actions {
+		flex-direction: column;
+		align-items: stretch;
+		margin-top: 1.5rem;
+	}
+	.actions .button {
+		justify-content: center;
+		padding: 0.75rem 1rem;
+	}
+	.grid {
+		grid-template-columns: minmax(0, 1fr);
+		gap: 0.75rem;
+	}
+	/* Cards: icon beside the title, so six cards take less scrolling. */
+	.card {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		column-gap: 0.75rem;
+		align-items: center;
+		padding: 1rem;
+	}
+	.card .card-icon {
+		margin: 0;
+	}
+	.card h3 {
+		margin: 0;
+	}
+	.card p {
+		grid-column: 1 / -1;
+		margin-top: 0.6rem;
+	}
+	.demo .runs {
+		margin-top: 0.6rem;
+	}
+	pre {
+		font-size: 0.78rem;
+		padding: 0.8rem;
+	}
+	/* Hardware table: one block per backend instead of three thin columns. */
+	.hw thead {
+		display: none;
+	}
+	.hw,
+	.hw tbody,
+	.hw tr,
+	.hw td {
+		display: block;
+		width: 100%;
+	}
+	.hw tr {
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		margin-bottom: 0.5rem;
+		padding: 0.6rem 0.75rem;
+	}
+	.hw td {
+		border: none;
+		padding: 0.1rem 0;
+	}
+	.hw td:first-child {
+		margin-bottom: 0.2rem;
+	}
+	.hw td:last-child {
+		color: var(--fg-muted);
+		font-size: 0.875rem;
+	}
+	/* The architecture diagram stays legible: it scrolls sideways. */
+	.arch-scroll {
+		overflow-x: auto;
+		margin: 0 -1rem;
+		padding: 0 1rem;
+	}
+	.arch-scroll .arch {
+		width: 720px;
+		max-width: none;
+	}
+	.arch-hint {
+		display: block;
+	}
+	/* Citation formats: one row that scrolls, not three rows of tabs. */
+	.cite-tabs {
+		flex-wrap: nowrap;
+		overflow-x: auto;
+		scrollbar-width: none;
+	}
+	.cite-tabs button {
+		flex: none;
+	}
+	.cite-styled {
+		font-size: 0.92rem;
+	}
+
+	/* Docs */
+	.docs {
+		gap: 0;
+		padding: 0 1rem;
+	}
+	.prose {
+		padding: 1.25rem 0 3rem;
+	}
+	.prose h1 {
+		font-size: 1.7rem;
+	}
+	.prose h2 {
+		font-size: 1.3rem;
+	}
+	.prose :not(pre) > code {
+		overflow-wrap: anywhere;
+	}
+	.prose .anchor {
+		display: none;
+	}
+	.error-page {
+		padding: 3.5rem 1.25rem 3rem;
 	}
 }
+
 
 /* highlight.js */
 .hljs-keyword,
@@ -831,3 +1053,4 @@ kbd {
 		border-radius: 0;
 	}
 }
+

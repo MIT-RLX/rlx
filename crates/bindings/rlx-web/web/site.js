@@ -95,6 +95,7 @@
       '<div class="end"><nav>' +
       `<a href="${siteRoot}docs/">Docs</a>` +
       `<a href="${siteRoot}demos/" aria-current="page">Demos</a>` +
+      '<a href="https://docs.rs/rlx" title="API reference on docs.rs">API</a>' +
       '<a href="https://arxiv.org/abs/2609.37916">Paper</a>' +
       '<a href="https://github.com/MIT-RLX/rlx">GitHub</a>' +
       "</nav></div>";

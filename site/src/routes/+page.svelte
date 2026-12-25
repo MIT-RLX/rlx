@@ -147,7 +147,7 @@
 	<section class="wrap">
 		<h2>Supported hardware</h2>
 		<div class="table-scroll">
-			<table>
+			<table class="hw">
 				<thead><tr><th>Feature</th><th>Backend</th><th>Platforms</th></tr></thead>
 				<tbody>
 					{#each hardware as [feature, backend, platforms] (feature)}
@@ -168,8 +168,11 @@
 	<section class="wrap">
 		<h2>Architecture</h2>
 		<!-- Both variants ship; CSS shows the one matching the resolved theme. -->
-		<img class="arch theme-light" src={archLight} alt={archAlt} />
-		<img class="arch theme-dark" src={archDark} alt={archAlt} />
+		<div class="arch-scroll">
+			<img class="arch theme-light" src={archLight} alt={archAlt} />
+			<img class="arch theme-dark" src={archDark} alt={archAlt} />
+		</div>
+		<span class="arch-hint">Swipe sideways to see the whole diagram.</span>
 		<p>
 			Every op runs <strong>natively</strong> when the backend claims it, is
 			<strong>lowered</strong> to portable primitives when it doesn't, or fails compile with a

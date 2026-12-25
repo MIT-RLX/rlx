@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import BookOpen from '@lucide/svelte/icons/book-open';
+	import Braces from '@lucide/svelte/icons/braces';
 	import Gauge from '@lucide/svelte/icons/gauge';
 	import House from '@lucide/svelte/icons/house';
 	import Menu from '@lucide/svelte/icons/menu';
@@ -19,13 +20,34 @@
 	const groups = $derived(data.nav.map((g) => ({ ...g, Icon: groupIcons[g.name] ?? BookOpen })));
 </script>
 
+<svelte:window onkeydown={(e) => e.key === 'Escape' && (open = false)} />
+
 <div class="docs">
-	<button class="sidebar-toggle" type="button" onclick={() => (open = !open)} aria-expanded={open}>
-		{#if open}<X size={16} aria-hidden="true" /> Close{:else}<Menu size={16} aria-hidden="true" /> Contents{/if}
+	<button
+		class="sidebar-toggle"
+		type="button"
+		onclick={() => (open = true)}
+		aria-expanded={open}
+		aria-controls="docs-sidebar"
+	>
+		<Menu size={16} aria-hidden="true" /> Contents
 	</button>
-	<aside class={["sidebar", { open }]}>
-		<a class="sidebar-home" href={data.home} aria-current={page.url.pathname === data.home ? 'page' : undefined}
-			><House size={15} aria-hidden="true" /> Overview</a
+	<aside id="docs-sidebar" class={['sidebar', { open }]}>
+		<!-- Phones: the list opens as a full-screen sheet with its own header. -->
+		<div class="sheet-head">
+			<span>Contents</span>
+			<button type="button" onclick={() => (open = false)} aria-label="Close contents">
+				<X size={22} aria-hidden="true" />
+			</button>
+		</div>
+		<a
+			class="sidebar-home"
+			href={data.home}
+			aria-current={page.url.pathname === data.home ? 'page' : undefined}
+			onclick={() => (open = false)}><House size={15} aria-hidden="true" /> Overview</a
+		>
+		<a class="sidebar-home" href="https://docs.rs/rlx"
+			><Braces size={15} aria-hidden="true" /> API reference (docs.rs)</a
 		>
 		{#each groups as group (group.name)}
 			<h4><group.Icon size={14} aria-hidden="true" /> {group.name}</h4>
