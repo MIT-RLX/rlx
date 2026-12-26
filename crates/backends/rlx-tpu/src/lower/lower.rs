@@ -1199,6 +1199,13 @@ impl<'a> LowerCtx<'a> {
             // Direct HLO opcodes.
             Activation::Floor => self.entry.unary("floor", x, shape),
             Activation::Ceil => self.entry.unary("ceil", x, shape),
+            // trunc(x) = sign(x) · floor(|x|): HLO has floor/ceil but no trunc.
+            Activation::Trunc => {
+                let ax = self.entry.unary("abs", x, shape.clone());
+                let fl = self.entry.unary("floor", ax, shape.clone());
+                let sg = self.entry.unary("sign", x, shape.clone());
+                self.entry.binary("multiply", sg, fl, shape)
+            }
             Activation::Sign => self.entry.unary("sign", x, shape),
             // softplus(x) = log(1 + eˣ).
             Activation::Softplus => {

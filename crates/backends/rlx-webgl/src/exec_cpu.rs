@@ -48,6 +48,7 @@ pub(crate) fn act_f(act: Act, x: f32) -> f32 {
         Act::Mish => x * softplus(x).tanh(),
         Act::Softsign => x / (1.0 + x.abs()),
         Act::LogSigmoid => x.min(0.0) - (-x.abs()).exp().ln_1p(),
+        Act::Trunc => x.trunc(),
     }
 }
 
@@ -134,7 +135,7 @@ pub(crate) fn act_df(act: Act, x: f32) -> f32 {
         }
         Act::Atan => 1.0 / (1.0 + x * x),
         Act::Round => 1.0,
-        Act::Floor | Act::Ceil | Act::Sign => 0.0,
+        Act::Floor | Act::Ceil | Act::Sign | Act::Trunc => 0.0,
         Act::Elu => {
             if x > 0.0 {
                 1.0

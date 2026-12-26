@@ -26,7 +26,7 @@ const HEAD: &str = "#version 300 es\nprecision highp float; precision highp int;
 // Activation forward/derivative — must match `exec_cpu::act_f` / `act_df`.
 // Codes: 0 Relu 1 Neg 2 Exp 3 Log 4 Sqrt 5 Rsqrt 6 Sigmoid 7 Tanh 8 Abs 9 Sin 10 Cos 11 Silu 12 Recip
 // 13 Gelu 14 GeluApprox 15 Softplus 16 Tan 17 Atan 18 Round 19 Floor 20 Ceil 21 Sign 22 Elu
-// 23 Erf 24 HardSwish 25 HardSigmoid 26 Mish 27 Softsign 28 LogSigmoid.
+// 23 Erf 24 HardSwish 25 HardSigmoid 26 Mish 27 Softsign 28 LogSigmoid 29 Trunc.
 const ACT_FNS: &str = r#"
 float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
 float erfAS(float x) {
@@ -67,6 +67,7 @@ float actF(int k, float x) {
     else if (k == 26) return x * tanh(softplusf(x));
     else if (k == 27) return x / (1.0 + abs(x));
     else if (k == 28) return min(x, 0.0) - log(1.0 + exp(-abs(x)));
+    else if (k == 29) return trunc(x);
     else return 1.0 / x;
 }
 float actDF(int k, float x) {
@@ -91,7 +92,7 @@ float actDF(int k, float x) {
     else if (k == 16) { float c = cos(x); return 1.0 / (c * c); }
     else if (k == 17) return 1.0 / (1.0 + x * x);
     else if (k == 18) return 1.0;
-    else if (k == 19 || k == 20 || k == 21) return 0.0;
+    else if (k == 19 || k == 20 || k == 21 || k == 29) return 0.0;
     else if (k == 22) return x > 0.0 ? 1.0 : exp(x);
     else if (k == 23) return 1.1283792 * exp(-x * x);
     else if (k == 24) return (clamp(x + 3.0, 0.0, 6.0) + x * inside(x, -3.0, 3.0)) / 6.0;
@@ -515,6 +516,7 @@ fn act_code(a: Act) -> i32 {
         Act::Mish => 26,
         Act::Softsign => 27,
         Act::LogSigmoid => 28,
+        Act::Trunc => 29,
     }
 }
 
@@ -1533,6 +1535,10 @@ impl GlBackend {
         );
         if !self.complete.borrow().contains(&(w, h)) {
             if gl.check_framebuffer_status(GL::FRAMEBUFFER) != GL::FRAMEBUFFER_COMPLETE {
+                // A context the browser dropped (it keeps only so many live:
+                // 16 in Chrome and Safari, fewer in a worker) fails every
+                // check; say so, so the caller knows to make a new one.
+                self.check_alive()?;
                 return Err(WebglError("framebuffer incomplete".into()));
             }
             self.complete.borrow_mut().insert((w, h));

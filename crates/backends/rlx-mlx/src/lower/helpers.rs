@@ -1961,6 +1961,7 @@ pub(crate) fn eval_elementwise_region_on_inputs(
                     Activation::Atan => ops::unary(x, MlxUnary::Atan)?,
                     Activation::Recip => ops::unary(x, MlxUnary::Reciprocal)?,
                     Activation::Floor => ops::unary(x, MlxUnary::Floor)?,
+                    Activation::Trunc => ops::unary(x, MlxUnary::Trunc)?,
                     Activation::Ceil => ops::unary(x, MlxUnary::Ceil)?,
                     Activation::Sign => ops::unary(x, MlxUnary::Sign)?,
                     Activation::Softplus => ops::unary(x, MlxUnary::Softplus)?,
@@ -3303,8 +3304,8 @@ pub(crate) fn activation_backward_compose(
             let neg_dy = ops::unary(dy, MlxUnary::Neg)?;
             ops::div(&neg_dy, &x2)
         }
-        Floor | Ceil | Sign | Softplus | Elu | Erf | HardSwish | HardSigmoid | Mish | Softsign
-        | LogSigmoid => {
+        Floor | Ceil | Trunc | Sign | Softplus | Elu | Erf | HardSwish | HardSigmoid | Mish
+        | Softsign | LogSigmoid => {
             panic!("rlx-mlx: no native backward for {kind:?} (decomposed on other backends)")
         }
     }

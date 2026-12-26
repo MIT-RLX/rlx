@@ -390,6 +390,16 @@ incremental = true
 #
 # `-Zbuild-std` users: the profile's `panic = "abort"` needs
 # `-Zbuild-std=std,panic_abort`, which the build script passes.
+# The browser bundles (`crates/bindings/rlx-web/build.py`): one codegen unit
+# and fat LTO shrink the wasm, which is also what a browser has to compile
+# before a demo can start. Safari compiles large modules noticeably slower.
+[profile.web]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+
 [profile.apple]
 inherits = "release"
 opt-level = 3

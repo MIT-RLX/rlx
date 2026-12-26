@@ -151,6 +151,7 @@ pub(crate) fn evaluate(
                     Activation::Atan => v.atan(),
                     Activation::Recip => 1.0 / v,
                     Activation::Floor => v.floor(),
+                    Activation::Trunc => v.trunc(),
                     Activation::Ceil => v.ceil(),
                     Activation::Sign => {
                         if v > 0.0 {

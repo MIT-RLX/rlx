@@ -6367,6 +6367,7 @@ dependencies = [
 name = "rlx-web"
 version = "0.2.20"
 dependencies = [
+ "js-sys",
  "rlx-autodiff",
  "rlx-ir",
  "rlx-opt",

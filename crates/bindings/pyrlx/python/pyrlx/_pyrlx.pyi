@@ -36,7 +36,7 @@ ActivationName = Literal[
     "tanh", "exp", "log", "sqrt", "rsqrt", "neg", "abs",
     "sin", "cos", "tan", "atan", "recip", "round", "floor", "ceil", "sign",
     "softplus", "elu", "erf", "hard_swish", "hard_sigmoid", "mish",
-    "softsign", "log_sigmoid",
+    "softsign", "log_sigmoid", "trunc",
 ]
 
 BinaryOpName = Literal[

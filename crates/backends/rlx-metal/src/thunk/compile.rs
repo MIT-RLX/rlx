@@ -26,6 +26,7 @@ fn activation_backward_op_id(act: Activation) -> u32 {
     match act {
         Activation::Floor
         | Activation::Ceil
+        | Activation::Trunc
         | Activation::Sign
         | Activation::Softplus
         | Activation::Elu

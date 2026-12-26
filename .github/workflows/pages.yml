@@ -103,8 +103,17 @@ jobs:
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
 
-      - name: Build the wasm bundle (CPU + WebGPU + WebGL2)
-        run: python3 crates/bindings/rlx-web/build.py --all
+      # build.py runs wasm-opt on release bundles: a smaller module, and less
+      # for the browser (Safari especially) to compile before a demo starts.
+      - name: Install binaryen (wasm-opt)
+        run: |
+          curl -sSfL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar xz
+          echo "$PWD/binaryen-version_133/bin" >> "$GITHUB_PATH"
+
+      # Plain and SIMD builds; web/rlx-load.js picks SIMD where the browser
+      # validates it.
+      - name: Build the wasm bundles (CPU + WebGPU + WebGL2; plain + SIMD)
+        run: python3 crates/bindings/rlx-web/build.py --all --simd-variant
 
       # rlx-models pins published rlx; patch every crate of this checkout in,
       # so the chat is built from the same rlx as the rest of the site.

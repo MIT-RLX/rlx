@@ -1081,6 +1081,8 @@ unary_ops! {
     floor => Floor,
     /// `ceil(x)`.
     ceil => Ceil,
+    /// `trunc(x)`: toward zero (piecewise-constant gradient).
+    trunc => Trunc,
     /// `sign(x)` = -1/0/+1.
     sign => Sign,
     /// Softplus `ln(1 + eˣ)`.

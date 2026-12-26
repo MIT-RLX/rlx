@@ -91,6 +91,8 @@ pub enum Intr {
     Abs,
     Floor,
     Ceil,
+    /// Toward zero.
+    Trunc,
     /// Round half-to-even (matches ONNX `Round` and the CPU kernel).
     Round,
     /// `sign(x)` with `sign(0) == 0`.
@@ -303,6 +305,7 @@ pub fn activation_expr(act: Activation) -> Sx {
         Activation::Recip => div(lit(1.0), x()),
         Activation::Floor => call(Intr::Floor, x()),
         Activation::Ceil => call(Intr::Ceil, x()),
+        Activation::Trunc => call(Intr::Trunc, x()),
         Activation::Sign => call(Intr::Sign, x()),
         Activation::Softplus => softplus(),
         // elu (alpha=1): x>0 ? x : exp(x)-1
@@ -369,6 +372,7 @@ pub fn eval(sx: &Sx, xv: f32) -> f32 {
                     Intr::Abs => v.abs(),
                     Intr::Floor => v.floor(),
                     Intr::Ceil => v.ceil(),
+                    Intr::Trunc => v.trunc(),
                     Intr::Round => v.round_ties_even(),
                     Intr::Sign => {
                         if v > 0.0 {
@@ -546,7 +550,7 @@ fn diff(sx: &Sx) -> Sx {
                     mul(lit(TWO_OVER_SQRT_PI), call(Intr::Exp, neg(mul(aa(), aa())))),
                     da(),
                 ),
-                Intr::Floor | Intr::Ceil | Intr::Round | Intr::Sign => lit(0.0),
+                Intr::Floor | Intr::Ceil | Intr::Trunc | Intr::Round | Intr::Sign => lit(0.0),
             }
         }
         // A select routes to whichever branch's derivative; the condition
@@ -970,6 +974,10 @@ impl Lang {
             (_, Intr::Ceil) => match self {
                 Cuda => "ceilf",
                 _ => "ceil",
+            },
+            (_, Intr::Trunc) => match self {
+                Cuda => "truncf",
+                _ => "trunc",
             },
             // ties-to-even
             (_, Intr::Round) => match self {
@@ -1446,6 +1454,7 @@ mod tests {
             Activation::Recip => 1.0 / x,
             Activation::Floor => x.floor(),
             Activation::Ceil => x.ceil(),
+            Activation::Trunc => x.trunc(),
             Activation::Sign => {
                 if x > 0.0 {
                     1.0
@@ -1598,7 +1607,17 @@ mod tests {
         assert!(ocl.contains("erf(") && !ocl.contains("erff("));
         assert!(ocl.contains("rsqrt(") && opencl_activation_backward_module().contains(") * dy"));
         // Every case + a default must be present.
-        assert_eq!(wgsl_activation_module(r).matches("case ").count(), 29);
+        assert_eq!(wgsl_activation_module(r).matches("case ").count(), 30);
+        // Trunc: `truncf` on CUDA, `trunc` everywhere else.
+        assert!(cuda_activation_module(r).contains("truncf("));
+        for m in [
+            wgsl_activation_module(r),
+            msl_activation_module(r),
+            glsl_activation_module(r),
+            ocl.clone(),
+        ] {
+            assert!(m.contains("trunc("));
+        }
         // Vulkan's gelu-first scheme puts gelu at 0 and relu at 3.
         let g = glsl_activation_module(OpcodeScheme::GeluFirst);
         assert!(g.contains("case 0u: {") && g.contains("// Gelu"));

@@ -54,6 +54,7 @@ fn main() {
         UnaryOp::Gelu,
         UnaryOp::Floor,
         UnaryOp::Ceil,
+        UnaryOp::Trunc,
         UnaryOp::Round,
         UnaryOp::Sign,
         UnaryOp::Softplus,

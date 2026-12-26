@@ -58,6 +58,9 @@ pub enum Act {
     Softsign,
     /// `min(x, 0) − ln(1 + e^-|x|)`.
     LogSigmoid,
+    /// Toward zero (`Activation::Trunc`); also what `Op::Cast` from a float
+    /// to an integer type is on this f32 arena (integers are exact f32 here).
+    Trunc,
 }
 
 /// How [`Step::ScatterRuntime`] folds an update into its output element.
@@ -814,6 +817,7 @@ pub(crate) fn map_act(a: Activation) -> Result<Act> {
         Activation::Atan => Act::Atan,
         Activation::Round => Act::Round,
         Activation::Floor => Act::Floor,
+        Activation::Trunc => Act::Trunc,
         Activation::Ceil => Act::Ceil,
         Activation::Sign => Act::Sign,
         Activation::Elu => Act::Elu,
@@ -1675,6 +1679,22 @@ fn lower(graph: &Graph) -> Result<Plan> {
                         out,
                         src: input_slot(0)?,
                         idx: identity(),
+                    });
+                } else if dst.is_int() && (src_dt.is_int() || src_dt == DType::Bool) {
+                    // Integers are exact f32 values here: int→int is a copy.
+                    b.emit(Step::Gather {
+                        out,
+                        src: input_slot(0)?,
+                        idx: identity(),
+                    });
+                } else if dst.is_int() && src_dt.is_float() {
+                    // float→int truncates toward zero, as Rust's `as` does
+                    // (in range: an f32 holds integers exactly to 2^24). Qwen3.5's
+                    // graphs cast positions this way; WebGL could not run them.
+                    b.emit(Step::Unary {
+                        out,
+                        a: input_slot(0)?,
+                        act: Act::Trunc,
                     });
                 } else {
                     return Err(WebglError(format!(

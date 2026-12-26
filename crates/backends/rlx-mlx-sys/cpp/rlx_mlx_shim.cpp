@@ -910,6 +910,10 @@ int rlx_mlx_op_unary(
                 case RLX_MLX_UN_RECIPROCAL: return mc::reciprocal(x);
                 case RLX_MLX_UN_FLOOR:   return mc::floor(x);
                 case RLX_MLX_UN_CEIL:    return mc::ceil(x);
+                // trunc(x): toward zero — ceil below 0, floor above (exact).
+                case RLX_MLX_UN_TRUNC:
+                    return mc::where(mc::less(x, mc::array(0.0f, x.dtype())),
+                                     mc::ceil(x), mc::floor(x));
                 case RLX_MLX_UN_SIGN:    return mc::sign(x);
                 // softplus(x) = log(1 + eˣ), stable via logaddexp(x, 0).
                 case RLX_MLX_UN_SOFTPLUS:

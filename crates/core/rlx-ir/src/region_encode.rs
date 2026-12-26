@@ -117,6 +117,7 @@ pub fn activation_sub(a: Activation) -> u32 {
         Activation::Mish => 26,
         Activation::Softsign => 27,
         Activation::LogSigmoid => 28,
+        Activation::Trunc => 29,
     }
 }
 

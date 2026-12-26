@@ -149,7 +149,9 @@ pub fn activation_deriv_wrt_x(
         }
         Activation::Round => scalar_const(0.0, shape, g),
         // Piecewise-constant: zero (sub)gradient.
-        Activation::Floor | Activation::Ceil | Activation::Sign => scalar_const(0.0, shape, g),
+        Activation::Floor | Activation::Ceil | Activation::Sign | Activation::Trunc => {
+            scalar_const(0.0, shape, g)
+        }
         // softplus'(x) = sigmoid(x).
         Activation::Softplus => g.activation(Activation::Sigmoid, x, shape.clone()),
         // ELU'(x) = 1 (x>0) else eˣ  ==  min(eˣ, 1).

@@ -164,7 +164,7 @@ def test_every_activation_and_binary_op_parses_by_name():
     acts = ["gelu", "gelu_approx", "silu", "relu", "sigmoid", "tanh", "exp", "log", "sqrt",
             "rsqrt", "neg", "abs", "sin", "cos", "tan", "atan", "recip", "round", "floor",
             "ceil", "sign", "softplus", "elu", "erf", "hard_swish", "hardSigmoid", "mish",
-            "softsign", "log-sigmoid"]
+            "softsign", "log-sigmoid", "trunc"]
     bins = ["add", "sub", "mul", "div", "max", "min", "pow", "mod", "bit_and", "bitOr",
             "bitxor", "shl", "shr", "atan2", "%", "**", "<<"]
     for name in acts:

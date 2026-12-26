@@ -245,7 +245,9 @@ fn lower_activation_backward(
             lower_gelu_approx_backward(g, x, dy, out_shape)
         }
         // Piecewise-constant: zero gradient.
-        Activation::Floor | Activation::Ceil | Activation::Sign => broadcast_scalar(g, 0.0, x),
+        Activation::Floor | Activation::Ceil | Activation::Sign | Activation::Trunc => {
+            broadcast_scalar(g, 0.0, x)
+        }
         // softplus'(x) = sigmoid(x).
         Activation::Softplus => {
             let s = g.activation(Activation::Sigmoid, x, shape::unary_shape(g.shape(x)));

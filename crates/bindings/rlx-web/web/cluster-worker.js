@@ -14,7 +14,7 @@
 // All protocol logic lives in `cluster-protocol.js` so it can be tested in Node
 // without a browser; this file is only the browser wiring.
 
-import init, * as rlx from "./pkg/rlx_web.js";
+import { loadRlx, startWebgpu } from "./rlx-load.js";
 import { createRank } from "./cluster-protocol.js";
 import { channelBus, proxyBus } from "./cluster-bus.js";
 
@@ -23,6 +23,8 @@ import { channelBus, proxyBus } from "./cluster-bus.js";
 const id = crypto.getRandomValues(new Uint32Array(1))[0] >>> 0;
 
 let node = null;
+// The wasm module (SIMD build where the browser has it), loaded on start.
+let rlx = null;
 
 /// A frame the bus could not decode is a lost round, which shows up as a
 /// stalled cohort rather than an error — so it goes to the UI.
@@ -33,12 +35,13 @@ const busError = (text) => self.postMessage({ t: "log", text: `bus: ${text}` });
 /// constructed: `ClusterWorker::new` probes availability rather than assuming
 /// it, so without this it would correctly refuse to compile for WebGPU.
 async function buildRank(want, model, batch, seed) {
-  const tryGpu = want === "webgpu" || want === "auto";
-  if (tryGpu && typeof rlx.init_webgpu === "function") {
-    try {
-      await rlx.init_webgpu();
-    } catch (e) {
-      self.postMessage({ t: "log", text: `init_webgpu failed: ${e?.message ?? e}` });
+  // "auto" starts on WebGL2 (or CPU) unless WebGPU comes up within a
+  // moment: a slow or missing adapter must not hold the rank back. Asking for
+  // WebGPU by name waits for it.
+  if (want === "webgpu" || want === "auto") {
+    const ok = await startWebgpu(rlx, want === "auto" ? 2500 : 15000);
+    if (!ok && want === "auto" && typeof rlx.init_webgpu === "function" && self.navigator?.gpu) {
+      self.postMessage({ t: "log", text: "WebGPU not ready in time — starting on WebGL2 / CPU" });
     }
   }
   try {
@@ -79,7 +82,7 @@ self.onmessage = async (ev) => {
 
   if (m.t === "start") {
     if (!node) {
-      await init();
+      rlx ??= await loadRlx();
       let rank = await buildRank(m.backend ?? "auto", m.model, m.batch, m.seed);
       const bad = await validate(rank);
       if (bad) {

@@ -268,6 +268,7 @@ typedef enum {
     RLX_MLX_UN_MISH = 23,
     RLX_MLX_UN_SOFTSIGN = 24,
     RLX_MLX_UN_LOGSIGMOID = 25,
+    RLX_MLX_UN_TRUNC = 26,
 } rlx_mlx_unary_t;
 int rlx_mlx_op_unary(rlx_mlx_array_t* a, rlx_mlx_unary_t kind, rlx_mlx_array_t** out);
 

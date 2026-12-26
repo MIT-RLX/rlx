@@ -77,6 +77,7 @@ extern "C" __global__ void fused_binary_unary(
             case 26: { float sp = fmaxf(v, 0.0f) + logf(1.0f + expf(-fabsf(v))); v = v * tanhf(sp); } break; // Mish
             case 27: v = v / (1.0f + fabsf(v)); break;                       // Softsign
             case 28: v = fminf(v, 0.0f) - logf(1.0f + expf(-fabsf(v))); break; // LogSigmoid
+            case 29: v = truncf(v); break;                                   // Trunc
         }
     }
 

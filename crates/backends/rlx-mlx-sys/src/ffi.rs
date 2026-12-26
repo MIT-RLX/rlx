@@ -64,6 +64,7 @@ pub enum MlxUnary {
     Mish = 23,
     Softsign = 24,
     LogSigmoid = 25,
+    Trunc = 26,
 }
 
 // Mirror rlx_mlx_reduce_t.

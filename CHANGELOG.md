@@ -25,6 +25,18 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`Activation::Trunc`** — round toward zero (`-2.7 → -2`), what a
+  float → integer `Op::Cast` does to the value; zero gradient. Opcode 29 in
+  both GPU schemes. Kernels from the rlxsl manifest (`Intr::Trunc`: `truncf`
+  on CUDA, `trunc` in WGSL / MSL / GLSL / OpenCL) reach CUDA, ROCm, wgpu,
+  Vulkan, oneAPI and Metal; native on CPU and XDNA (float → int → float);
+  composed exactly on MLX (`where(x<0, ceil, floor)`) and on TPU HLO and
+  CoreML MIL (`sign(x)·floor(|x|)`), which have no trunc op. Reachable by name
+  (`"trunc"`) from every binding and as `Tensor::trunc`. Out of region fusion
+  like the other recent scalar activations. Checked bit-exact against CPU on
+  Metal, MLX and wgpu (`activation_batch_parity`), on CoreML
+  (`coreml_ops::trunc_rounds_toward_zero`), and by rlxsl's eval-vs-std guard.
+
 - **Project site on GitHub Pages** (`site/`, SvelteKit, deployed by
   `.github/workflows/pages.yml`). A landing page; every `docs/**/*.md`
   rendered at build time with cross-doc links rewritten (links outside
@@ -38,6 +50,15 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- **The rlx-web demos run in Web Workers** (`index-worker.js`,
+  `vision-worker.js`; the tab cluster already did): the page only draws, so
+  it stays responsive while the bundle compiles and the backends run. The
+  forward/backward page was frozen for 2.8 s at load and is now ready in
+  0.3 s with no main-thread task over 50 ms (headless Chrome). Backends start
+  WebGL2-first: WebGL2 needs no setup, WebGPU initializes in the background
+  (`web/rlx-load.js`), and the cluster's `auto` takes WebGPU only if it is up
+  within 2.5 s. The Qwen3.5 chat (rlx-models-web) falls back to WebGL2 where
+  the browser has no WebGPU adapter, instead of failing.
 - **The rlx-web browser demos moved to `demos/app/` on the Pages site**, with
   the site's top bar and theme (`site.css` / `site.js`; pages served on their
   own get only the theme switch). The old `cluster.html`, `vision-bench.html`
@@ -45,6 +66,19 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- **`rlx-webgl` stopped for good when the browser dropped its context.** A
+  page or worker keeps only so many live WebGL contexts (16 in Chrome and
+  Safari, 4 in a headless Chrome worker) and evicts the oldest past that; the
+  shared backend's next draw failed `framebuffer incomplete` and the run
+  panicked (vision bench: WebGL training of `mnist-mlp` after another model).
+  The runtime now replaces a backend whose context is lost before handing it
+  out, and retries a run once on a fresh context when the context was lost
+  during it (params re-upload automatically); `rlx-webgl` reports a lost
+  context as such rather than as an incomplete framebuffer.
+- **`rlx-webgl` rejected casts to integer types** (`cast to I32 unsupported`),
+  so Qwen3.5 could not compile for WebGL2. float → int now truncates toward
+  zero (`Activation::Trunc`, GLSL `trunc`), int → int is a copy; parity test
+  `composite_parity::cast_float_to_int_truncates`.
 - **f64 serving loops (`prefill_logits` → `decode_logits`) under
   `NumberFormat::F64` / `F64x2`, and any decode loop on MLX.** A decode step's
   KV cache declares a spare row for `Op::KvAppend` and is fed only the rows it
@@ -66,6 +100,17 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   Qwen3-0.6B serving vs a float64 reference: CPU and MLX f64 1.7e-6 (f32
   3e-4). Metal still runs f32 and f64 alike at ~1e-2 (prefill 8e-2) while its
   whole-sequence graph reaches 1e-7 — a separate, open issue.
+
+### Performance
+
+- **Browser bundle: `web` profile + wasm-opt.** `build.py` release builds use
+  a new `[profile.web]` (fat LTO, one codegen unit, stripped debuginfo) and
+  then `wasm-opt -O3` when binaryen is installed: `rlx_web_bg.wasm`
+  11.5 → 7.4 MB (2.7 → 2.3 MB gzip). `--simd-variant` adds a SIMD build
+  (`web/pkg-simd`, 7.7 MB) that `web/rlx-load.js` loads where the browser
+  validates wasm SIMD: vision-bench CPU training cifar-cnn 134 → 295 steps/s,
+  resnet 34 → 92 (headless Chrome, Apple M-series). The Pages workflow
+  installs binaryen and builds both.
 
 ## [0.2.20] — 2026-12-11
 

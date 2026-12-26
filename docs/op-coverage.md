@@ -50,18 +50,18 @@ fallback. Blank = not lowered (graph fails legalization on that device).
 
 ### Coverage at a glance
 
-| Backend | Ops claimed | of 190 |
+| Backend | Ops claimed | of 192 |
 |---------|------------:|-------:|
-| CPU  | **179** | reference (full OpKind surface; fused/control expand before thunks) |
+| CPU  | **181** | reference (full OpKind surface; fused/control expand before thunks) |
 | MLX  | **170** | broadest GPU surface (control flow + scan + conv-bwd + QAT + GroupNorm fwd+bwd + Im2Col + ArgMax/Min) |
 | MTL  | **182** | Apple GPU inference + core training-bwd (Mamba `SelectiveScan`, `Sample`, `Reverse`, `ArgMax/Min`, **native fused `Gru`/`Rnn`/`Mamba2`**) |
 | WGPU  | **172** | cross-platform inference + partial training-bwd (vision trio + `Reverse` + `ArgMax/Min` + **native WGSL `Gru`/`Rnn`/`Mamba2`**) |
 | CUDA  | **175** | full OpKind surface (+ native `Mamba2`/`Gru`/`Rnn`/`FftButterflyStage`/`QMatMul`/`QConv2d`; DenseSolve via cuSOLVER) |
 | ROCm  | **173** | mirrors CUDA (shared `.cu` + hipSOLVER DenseSolve) |
-| TPU  | **163** | full OpKind surface (HLO compose for norms/QAT/conv-bwd/MaxPool/Attention bwd/AxialRope/Im2Col/ConvTranspose/PerTensor-FP8 Scaled* + host for SPD / splat / FftButterfly / DenseSolve) |
-| ANE  | **165** | static inference compiler + hybrid host segments (linalg batch host-staged; `CumProd`/`CumMax` still lag) |
+| TPU  | **162** | full OpKind surface (HLO compose for norms/QAT/conv-bwd/MaxPool/Attention bwd/AxialRope/Im2Col/ConvTranspose/PerTensor-FP8 Scaled* + host for SPD / splat / FftButterfly / DenseSolve) |
+| ANE  | **167** | static inference compiler + hybrid host segments (linalg batch host-staged; `CumProd`/`CumMax` still lag) |
 
-*(Total **190** `OpKind`s. `Mamba2` still unfuses on ANE; `Gru`/`Rnn`/`Lstm` are native host.)*
+*(Total **192** `OpKind`s. `Mamba2` still unfuses on ANE; `Gru`/`Rnn`/`Lstm` are native host.)*
 
 **EXTRA backends, not in the 8-column matrix:** **Vulkan** (**170**) and **OneAPI** (**161**) — native SPIR-V/OpenCL for norms/fused/RNN/vision-bwd/FFT/I8 quant + host/unfuse for specialty ops.
 

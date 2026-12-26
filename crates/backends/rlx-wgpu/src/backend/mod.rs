@@ -3080,6 +3080,7 @@ fn apply_activation_host(act: Activation, data: &[f32]) -> Vec<f32> {
             Activation::Recip => 1.0 / x,
             Activation::Floor => x.floor(),
             Activation::Ceil => x.ceil(),
+            Activation::Trunc => x.trunc(),
             Activation::Sign => {
                 if x > 0.0 {
                     1.0

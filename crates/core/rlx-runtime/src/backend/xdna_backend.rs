@@ -216,6 +216,7 @@ fn map_activation(a: &rlx_ir::op::Activation) -> Result<UnaryOp, String> {
         A::Gelu | A::GeluApprox => UnaryOp::Gelu,
         A::Floor => UnaryOp::Floor,
         A::Ceil => UnaryOp::Ceil,
+        A::Trunc => UnaryOp::Trunc,
         A::Round => UnaryOp::Round,
         A::Sign => UnaryOp::Sign,
         A::Softplus => UnaryOp::Softplus,

@@ -1534,6 +1534,8 @@ pub enum UnaryOp {
     Gelu,
     Floor,
     Ceil,
+    /// Toward zero.
+    Trunc,
     Round,
     Sign,
     Softplus,
@@ -1782,6 +1784,7 @@ impl UnaryOp {
             UnaryOp::Gelu => "gelu",
             UnaryOp::Floor => "floor",
             UnaryOp::Ceil => "ceil",
+            UnaryOp::Trunc => "trunc",
             UnaryOp::Round => "round",
             UnaryOp::Sign => "sign",
             UnaryOp::Softplus => "softplus",
@@ -1844,6 +1847,8 @@ impl UnaryOp {
             // ── rounding / sign (pure arith: float→int→float + cmpf/select) ──
             // NOTE: %cz not %c0 — the scaffold already binds %c0 (loop index).
             UnaryOp::Floor => "          %fi = arith.fptosi %x : f32 to i32\n          %ff = arith.sitofp %fi : i32 to f32\n          %cm1 = arith.constant -1.0 : f32\n          %cz = arith.constant 0.0 : f32\n          %gt = arith.cmpf ogt, %ff, %x : f32\n          %adj = arith.select %gt, %cm1, %cz : f32\n          %y = arith.addf %ff, %adj : f32\n".to_string(),
+            // float → int → float is trunc itself (in i32 range).
+            UnaryOp::Trunc => "          %fi = arith.fptosi %x : f32 to i32\n          %y = arith.sitofp %fi : i32 to f32\n".to_string(),
             UnaryOp::Ceil => "          %fi = arith.fptosi %x : f32 to i32\n          %ff = arith.sitofp %fi : i32 to f32\n          %c1p = arith.constant 1.0 : f32\n          %cz = arith.constant 0.0 : f32\n          %lt = arith.cmpf olt, %ff, %x : f32\n          %adj = arith.select %lt, %c1p, %cz : f32\n          %y = arith.addf %ff, %adj : f32\n".to_string(),
             UnaryOp::Round => "          %half = arith.constant 0.5 : f32\n          %xh = arith.addf %x, %half : f32\n          %fi = arith.fptosi %xh : f32 to i32\n          %ff = arith.sitofp %fi : i32 to f32\n          %cm1 = arith.constant -1.0 : f32\n          %cz = arith.constant 0.0 : f32\n          %gt = arith.cmpf ogt, %ff, %xh : f32\n          %adj = arith.select %gt, %cm1, %cz : f32\n          %y = arith.addf %ff, %adj : f32\n".to_string(),
             UnaryOp::Sign => "          %cz = arith.constant 0.0 : f32\n          %c1p = arith.constant 1.0 : f32\n          %cm1 = arith.constant -1.0 : f32\n          %gt = arith.cmpf ogt, %x, %cz : f32\n          %lt = arith.cmpf olt, %x, %cz : f32\n          %pp = arith.select %gt, %c1p, %cz : f32\n          %y = arith.select %lt, %cm1, %pp : f32\n".to_string(),
@@ -1924,6 +1929,7 @@ impl UnaryOp {
             }
             UnaryOp::Floor => x.floor(),
             UnaryOp::Ceil => x.ceil(),
+            UnaryOp::Trunc => x.trunc(),
             UnaryOp::Round => (x + 0.5).floor(),
             UnaryOp::Sign => {
                 if x > 0.0 {

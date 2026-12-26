@@ -140,6 +140,12 @@ def check_ascii_prologue(page: Path) -> str | None:
     return None
 
 
+# References a page may make to a file that is legitimately absent: the SIMD
+# bundle exists only after `build.py --simd-variant`, and rlx-load.js falls
+# back to `pkg/` when importing it fails.
+OPTIONAL_REFS = {"./pkg-simd/rlx_web.js"}
+
+
 def verify(out: Path) -> list[tuple[str, str]]:
     """Every local reference in the output must resolve inside the output.
 
@@ -162,6 +168,8 @@ def verify(out: Path) -> list[tuple[str, str]]:
             if not ref or ref.startswith("data:"):
                 continue
             ref = ref.split("?")[0].split("#")[0]
+            if ref in OPTIONAL_REFS:
+                continue
             if not (path.parent / ref).exists():
                 missing.append((ref, str(path.relative_to(out))))
     return missing
@@ -297,8 +305,10 @@ def main() -> int:
     for entry in entries:
         files |= discover(WEB / entry)
     # The wasm glue loads its `.wasm` through `new URL(…, import.meta.url)`,
-    # which no static scan can see — copy the package wholesale.
-    for extra in (WEB / "pkg").glob("*"):
+    # which no static scan can see — copy the package wholesale. `pkg-simd/`
+    # (build.py --simd-variant) is the build rlx-load.js picks where the
+    # browser has wasm SIMD; without it every browser loads `pkg/`.
+    for extra in [*(WEB / "pkg").glob("*"), *(WEB / "pkg-simd").glob("*")]:
         # `.d.ts` is a development artifact; a deployed page never reads it.
         if extra.suffix in {".js", ".wasm"} and not extra.name.endswith(".d.ts"):
             files.add(extra.resolve())

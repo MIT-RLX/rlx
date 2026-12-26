@@ -168,7 +168,7 @@ extern "C" __global__ void elementwise_region(
             // 10=Neg, 11=Abs, 12=Sin, 13=Cos, 14=Tan, 15=Atan, 16=Round,
             // 17=Recip, 18=Floor, 19=Ceil, 20=Sign, 21=Softplus, 22=Elu,
             // 23=Erf, 24=HardSwish, 25=HardSigmoid, 26=Mish, 27=Softsign,
-            // 28=LogSigmoid. (12..28 were missing → identity → broke fused
+            // 28=LogSigmoid, 29=Trunc. (12..28 were missing → identity → broke fused
             // Sin/Cos/Round, e.g. the StyleTTS2/Kokoro harmonic source.)
             if      (op_sub == 3u) result = fmaxf(lhs, 0.0f);
             else if (op_sub == 0u) { result = gelu_erf(lhs); }
@@ -199,6 +199,7 @@ extern "C" __global__ void elementwise_region(
             else if (op_sub == 26u) { float sp = fmaxf(lhs, 0.0f) + logf(1.0f + expf(-fabsf(lhs))); result = lhs * tanhf(sp); }
             else if (op_sub == 27u) result = lhs / (1.0f + fabsf(lhs));
             else if (op_sub == 28u) result = fminf(lhs, 0.0f) - logf(1.0f + expf(-fabsf(lhs)));
+            else if (op_sub == 29u) result = truncf(lhs);
             else                    result = lhs;
         } else if (op_kind == 1u) {
             // Cast — at the f32-arena layer this is identity. The

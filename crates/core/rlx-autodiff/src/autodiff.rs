@@ -1533,6 +1533,7 @@ fn vjp_activation(
             // backend without a per-backend backward kernel.
             Activation::Floor
             | Activation::Ceil
+            | Activation::Trunc
             | Activation::Sign
             | Activation::Softplus
             | Activation::Elu

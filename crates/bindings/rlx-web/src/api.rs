@@ -260,8 +260,12 @@ pub fn preferred_backend() -> String {
 fn bench_now() -> f32 {
     #[cfg(target_arch = "wasm32")]
     {
-        web_sys::window()
-            .and_then(|w| w.performance())
+        // `performance` from the global scope, so this also times correctly in
+        // a Web Worker (no `window` there; `window()` would read 0 forever).
+        use wasm_bindgen::JsCast;
+        js_sys::Reflect::get(&js_sys::global(), &"performance".into())
+            .ok()
+            .and_then(|p| p.dyn_into::<web_sys::Performance>().ok())
             .map(|p| p.now() as f32 / 1000.0)
             .unwrap_or(0.0)
     }

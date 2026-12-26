@@ -13034,6 +13034,7 @@ macro_rules! scalar_activation_kernels {
 scalar_activation_kernels! {
     Floor,       "floor";
     Ceil,        "ceil";
+    Trunc,       "trunc";
     Sign,        "sign";
     Softplus,    "softplus";
     Elu,         "elu";

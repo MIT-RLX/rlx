@@ -144,7 +144,7 @@ impl ReduceOp {
 
 impl Activation {
     /// Every [`Activation`] variant, for exhaustive test/parity fan-out.
-    pub const ALL: [Activation; 29] = [
+    pub const ALL: [Activation; 30] = [
         Activation::Gelu,
         Activation::GeluApprox,
         Activation::Silu,
@@ -174,12 +174,13 @@ impl Activation {
         Activation::Mish,
         Activation::Softsign,
         Activation::LogSigmoid,
+        Activation::Trunc,
     ];
 
     /// "Relu-first" activation opcode: CUDA / wgpu / ROCm **forward** unary
     /// kernels, and **every** backend's activation-*backward* kernel
     /// (`activation_backward.{cu,comp,cl}` + Metal). `Relu=0 … Gelu=9 …
-    /// Recip=17 … LogSigmoid=28`.
+    /// Recip=17 … LogSigmoid=28, Trunc=29`.
     pub const fn opcode_relu_first(self) -> u32 {
         match self {
             Activation::Relu => 0,
@@ -211,12 +212,13 @@ impl Activation {
             Activation::Mish => 26,
             Activation::Softsign => 27,
             Activation::LogSigmoid => 28,
+            Activation::Trunc => 29,
         }
     }
 
     /// "Gelu-first" activation opcode: Vulkan and oneAPI **forward** unary
     /// kernels (`act_id`). `Gelu=0, GeluApprox=1, Silu=2, Relu=3 …
-    /// LogSigmoid=28`. Note `Round=16, Recip=17` (swapped vs enum order).
+    /// LogSigmoid=28, Trunc=29`. Note `Round=16, Recip=17` (swapped vs enum order).
     pub const fn opcode_gelu_first(self) -> u32 {
         match self {
             Activation::Gelu => 0,
@@ -248,6 +250,7 @@ impl Activation {
             Activation::Mish => 26,
             Activation::Softsign => 27,
             Activation::LogSigmoid => 28,
+            Activation::Trunc => 29,
         }
     }
 }
@@ -314,7 +317,7 @@ mod tests {
         assert_eq!(BinaryOp::ALL.len(), 14);
         assert_eq!(CmpOp::ALL.len(), 6);
         assert_eq!(ReduceOp::ALL.len(), 5);
-        assert_eq!(Activation::ALL.len(), 29);
+        assert_eq!(Activation::ALL.len(), 30);
     }
 
     /// Pin the *exact* opcode of every variant to the value its GPU shader
@@ -350,6 +353,7 @@ mod tests {
         assert_eq!(Activation::Gelu.opcode_relu_first(), 9);
         assert_eq!(Activation::Recip.opcode_relu_first(), 17);
         assert_eq!(Activation::LogSigmoid.opcode_relu_first(), 28);
+        assert_eq!(Activation::Trunc.opcode_relu_first(), 29);
         // Gelu-first (Vulkan/oneAPI forward) — note Round=16, Recip=17.
         assert_eq!(Activation::Gelu.opcode_gelu_first(), 0);
         assert_eq!(Activation::Relu.opcode_gelu_first(), 3);
@@ -357,5 +361,6 @@ mod tests {
         assert_eq!(Activation::Round.opcode_gelu_first(), 16);
         assert_eq!(Activation::Recip.opcode_gelu_first(), 17);
         assert_eq!(Activation::LogSigmoid.opcode_gelu_first(), 28);
+        assert_eq!(Activation::Trunc.opcode_gelu_first(), 29);
     }
 }

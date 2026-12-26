@@ -5034,6 +5034,7 @@ fn activation_backward_matches_numerical_per_kind() {
                 Activation::Atan => x.atan(),
                 Activation::Recip => 1.0 / x,
                 Activation::Floor => x.floor(),
+                Activation::Trunc => x.trunc(),
                 Activation::Ceil => x.ceil(),
                 Activation::Sign => {
                     if x > 0.0 {

@@ -838,7 +838,7 @@ build-cluster-site out="examples/tab-cluster":
 # QWEN = rlx-models-web's web/ (after `just web-models-build` in rlx-models)
 # adds the Qwen3.5 chat at demos/app/qwen/, as CI does.
 build-pages out="_site" qwen="":
-    python3 crates/bindings/rlx-web/build.py --all
+    python3 crates/bindings/rlx-web/build.py --all --simd-variant
     rm -rf {{out}}
     python3 crates/bindings/rlx-web/tools/build_site.py --all-pages --out {{out}}/demos/app {{ if qwen != "" { "--qwen " + qwen } else { "" } }}
     just site-build

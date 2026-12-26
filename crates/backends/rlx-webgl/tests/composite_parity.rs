@@ -71,6 +71,31 @@ fn stop_gradient_is_identity() {
     parity(g, &[("x", &xs)]);
 }
 
+/// Casts to integer types (Qwen3.5 casts positions to I32): float → int
+/// truncates toward zero, int → int is a copy, and back to f32 is exact.
+#[test]
+fn cast_float_to_int_truncates() {
+    use rlx_ir::Op;
+    let xs = vec![
+        -2.7, -1.5, -0.5, -0.0, 0.4, 0.5, 1.5, 2.999, 7.0, -7.0, 123.9, -123.9,
+    ];
+    let mut g = Graph::new("cast_int");
+    let x = g.input("x", sh(&[3, 4]));
+    let i32s = g.add_node(
+        Op::Cast { to: DType::I32 },
+        vec![x],
+        Shape::new(&[3, 4], DType::I32),
+    );
+    let i64s = g.add_node(
+        Op::Cast { to: DType::I64 },
+        vec![i32s],
+        Shape::new(&[3, 4], DType::I64),
+    );
+    let back = g.add_node(Op::Cast { to: DType::F32 }, vec![i64s], sh(&[3, 4]));
+    g.set_outputs(vec![back]);
+    parity(g, &[("x", &xs)]);
+}
+
 /// GroupNorm has no native kernel — it legalizes to primitives inside build_plan.
 #[test]
 fn group_norm_via_legalization() {

@@ -14,9 +14,10 @@ use rlx_ir::op::{Activation, BinaryOp};
 use rlx_ir::{DType, Graph, Op, Shape};
 use rlx_runtime::{Device, Session};
 
-const ACTS: [Activation; 11] = [
+const ACTS: [Activation; 12] = [
     Activation::Floor,
     Activation::Ceil,
+    Activation::Trunc,
     Activation::Sign,
     Activation::Softplus,
     Activation::Elu,
@@ -44,6 +45,7 @@ fn eval(x: f32, a: Activation) -> f32 {
     match a {
         Activation::Floor => x.floor(),
         Activation::Ceil => x.ceil(),
+        Activation::Trunc => x.trunc(),
         Activation::Sign => {
             if x > 0.0 {
                 1.0
@@ -135,11 +137,11 @@ fn check_device(device: Device, label: &str) {
     let x = xs();
     for a in ACTS {
         for chained in [false, true] {
-            // Floor/Ceil/Sign are exact integers; the rest use transcendental /
+            // Floor/Ceil/Trunc/Sign are exact integers; the rest use transcendental /
             // division ops (erf polynomial, ln_1p vs log(1+…), tanh, /), so a
             // small relative tolerance covers cross-backend last-digit drift.
             let tol = match a {
-                Activation::Floor | Activation::Ceil | Activation::Sign => 0.0,
+                Activation::Floor | Activation::Ceil | Activation::Trunc | Activation::Sign => 0.0,
                 _ => 1e-4,
             };
             let got = run(device, a, chained, &x);

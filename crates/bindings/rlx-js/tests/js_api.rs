@@ -2718,7 +2718,7 @@ fn every_activation_and_binary_op_parses_by_name() {
         const acts = ["gelu", "gelu_approx", "silu", "relu", "sigmoid", "tanh", "exp", "log",
           "sqrt", "rsqrt", "neg", "abs", "sin", "cos", "tan", "atan", "recip", "round", "floor",
           "ceil", "sign", "softplus", "elu", "erf", "hard_swish", "hardSigmoid", "mish",
-          "softsign", "log-sigmoid"];
+          "softsign", "log-sigmoid", "trunc"];
         const bins = ["add", "sub", "mul", "div", "max", "min", "pow", "mod", "bit_and",
           "bitOr", "bitxor", "shl", "shr", "atan2", "%", "**", "<<"];
         acts.forEach((a) => g.activation(a, x));
@@ -2726,7 +2726,7 @@ fn every_activation_and_binary_op_parses_by_name() {
         `${acts.length}+${bins.length}`;
         "#,
     );
-    assert_eq!(out, "29+17");
+    assert_eq!(out, "30+17");
     let err = eval_err(
         r#"const g = new rlx.Graph("n"); g.activation("nope", g.input("x", [1], "f32"));"#,
     );

@@ -298,6 +298,15 @@ fn mish_matches_its_definition() {
     approx(&run_unary(Activation::Mish, &x), &want, 1e-5);
 }
 
+/// `trunc(x)` is composed as `sign(x) · floor(|x|)` (MIL has no trunc op):
+/// toward zero on both sides, unlike floor below 0.
+#[test]
+fn trunc_rounds_toward_zero() {
+    let x = [-2.7f32, -1.5, -0.4, 0.0, 0.4, 1.5, 2.7, 7.0, -7.0];
+    let want: Vec<f32> = x.iter().map(|v| v.trunc()).collect();
+    approx(&run_unary(Activation::Trunc, &x), &want, 0.0);
+}
+
 /// `log_sigmoid(x) = −softplus(−x)`.
 ///
 /// Checked at −30 as well as the usual range: the tempting spelling

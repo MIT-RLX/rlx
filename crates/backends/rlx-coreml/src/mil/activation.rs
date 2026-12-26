@@ -67,6 +67,7 @@ impl<'a> LowerCtx<'a> {
             Activation::Silu
             | Activation::Neg
             | Activation::Recip
+            | Activation::Trunc
             | Activation::HardSwish
             | Activation::HardSigmoid
             | Activation::Mish
@@ -93,6 +94,27 @@ impl<'a> LowerCtx<'a> {
                     out_name,
                     &node.shape,
                     vec![("x", bind_name(&x)), ("y", bind_name(&sig))],
+                )?;
+                self.push_named(id, out_name.to_string(), op);
+            }
+            // trunc(x) = sign(x) · floor(|x|): MIL has no trunc op.
+            Activation::Trunc => {
+                let (ab, fl, sg) = (
+                    format!("{out_name}_abs"),
+                    format!("{out_name}_floor"),
+                    format!("{out_name}_sign"),
+                );
+                for (ty, name, input) in [("abs", &ab, &x), ("floor", &fl, &ab), ("sign", &sg, &x)]
+                {
+                    let op =
+                        self.simple_op(ty, name, &node.shape, vec![("x", bind_name(input))])?;
+                    self.operations.push(op);
+                }
+                let op = self.simple_op(
+                    "mul",
+                    out_name,
+                    &node.shape,
+                    vec![("x", bind_name(&sg)), ("y", bind_name(&fl))],
                 )?;
                 self.push_named(id, out_name.to_string(), op);
             }
@@ -283,6 +305,7 @@ impl<'a> LowerCtx<'a> {
             Activation::Silu
             | Activation::Neg
             | Activation::Recip
+            | Activation::Trunc
             | Activation::HardSwish
             | Activation::HardSigmoid
             | Activation::Mish
@@ -303,6 +326,23 @@ impl<'a> LowerCtx<'a> {
                     out_name,
                     shape,
                     vec![("x", bind_name(x)), ("y", bind_name(&sig))],
+                )?;
+            }
+            // trunc(x) = sign(x) · floor(|x|): MIL has no trunc op.
+            Activation::Trunc => {
+                let (ab, fl, sg) = (
+                    format!("{out_name}_abs"),
+                    format!("{out_name}_floor"),
+                    format!("{out_name}_sign"),
+                );
+                self.emit("abs", &ab, shape, vec![("x", bind_name(x))])?;
+                self.emit("floor", &fl, shape, vec![("x", bind_name(&ab))])?;
+                self.emit("sign", &sg, shape, vec![("x", bind_name(x))])?;
+                self.emit(
+                    "mul",
+                    out_name,
+                    shape,
+                    vec![("x", bind_name(&sg)), ("y", bind_name(&fl))],
                 )?;
             }
             Activation::Neg => {

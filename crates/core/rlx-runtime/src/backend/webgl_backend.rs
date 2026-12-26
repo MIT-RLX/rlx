@@ -80,6 +80,41 @@ impl WebglExecutable {
     }
 }
 
+#[cfg(target_family = "wasm")]
+impl WebglExecutable {
+    /// `run` on the thread's backend with this plan's params, retried once on
+    /// a new context when the browser dropped the old one during the run: a
+    /// page or worker that makes another WebGL context (a probe, a canvas)
+    /// past the browser's limit evicts the oldest, which can be this one. The
+    /// new backend has no textures yet, so `gl_params` uploads them again.
+    fn on_live_context<T>(
+        &self,
+        run: impl Fn(&rlx_webgl::exec_gl::GlBackend, &[(&str, &[f32])]) -> rlx_webgl::Result<T>,
+        inputs: &[(&str, &[f32])],
+    ) -> Result<T, String> {
+        let mut attempt = 0;
+        loop {
+            let gl = shared::backend()?;
+            gl.use_plan(self.id);
+            let params = self.gl_params(&gl)?;
+            let mut named: Vec<(&str, &[f32])> = inputs.to_vec();
+            named.extend(params.iter().map(|(n, d)| (*n, &d[..])));
+            match run(&gl, &named) {
+                Err(_) if gl.context_lost() && attempt == 0 => {
+                    shared::drop_backend();
+                    attempt += 1;
+                }
+                r => {
+                    if r.is_err() && gl.context_lost() {
+                        shared::drop_backend();
+                    }
+                    return r.map_err(|e| format!("rlx-webgl run failed: {}", e.0));
+                }
+            }
+        }
+    }
+}
+
 /// Its plan's textures go with it.
 #[cfg(target_family = "wasm")]
 impl Drop for WebglExecutable {
@@ -119,9 +154,14 @@ mod shared {
         static NEXT: Cell<u64> = const { Cell::new(1) };
     }
 
+    /// The thread's backend; a new one when there is none yet or the
+    /// browser has dropped its context (another context made since, past the
+    /// browser's limit, or the GPU process reset).
     pub fn backend() -> Result<Rc<GlBackend>, String> {
         GL.with(|g| {
-            if let Some(gl) = g.borrow().as_ref() {
+            if let Some(gl) = g.borrow().as_ref()
+                && !gl.context_lost()
+            {
                 return Ok(gl.clone());
             }
             let gl = Rc::new(
@@ -255,22 +295,13 @@ impl ExecutableGraph for WebglExecutable {
     }
 
     fn try_run(&mut self, inputs: &[(&str, &[f32])]) -> Result<Vec<Vec<f32>>, String> {
-        let mut named: Vec<(&str, &[f32])> = inputs.to_vec();
         #[cfg(target_family = "wasm")]
         {
-            let gl = shared::backend()?;
-            gl.use_plan(self.id);
-            let params = self.gl_params(&gl)?;
-            named.extend(params.iter().map(|(n, d)| (*n, &d[..])));
-            let r = gl.run(&self.plan, &named);
-            // a lost context stays lost: a new one next run
-            if r.is_err() && gl.context_lost() {
-                shared::drop_backend();
-            }
-            r.map_err(|e| format!("rlx-webgl run failed: {}", e.0))
+            self.on_live_context(|gl, named| gl.run(&self.plan, named), inputs)
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            let mut named: Vec<(&str, &[f32])> = inputs.to_vec();
             let params = self.run_params(None);
             named.extend(params.iter().map(|(n, d)| (*n, &d[..])));
             rlx_webgl::run_cpu(&self.plan, &named)
@@ -280,18 +311,7 @@ impl ExecutableGraph for WebglExecutable {
 
     #[cfg(target_family = "wasm")]
     fn try_submit(&mut self, inputs: &[(&str, &[f32])]) -> Option<Result<(), String>> {
-        Some((|| {
-            let gl = shared::backend()?;
-            gl.use_plan(self.id);
-            let params = self.gl_params(&gl)?;
-            let mut named: Vec<(&str, &[f32])> = inputs.to_vec();
-            named.extend(params.iter().map(|(n, d)| (*n, &d[..])));
-            let r = gl.submit(self.id, &self.plan, &named);
-            if r.is_err() && gl.context_lost() {
-                shared::drop_backend();
-            }
-            r.map_err(|e| format!("rlx-webgl run failed: {}", e.0))
-        })())
+        Some(self.on_live_context(|gl, named| gl.submit(self.id, &self.plan, named), inputs))
     }
 
     #[cfg(target_family = "wasm")]

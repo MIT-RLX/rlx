@@ -65,6 +65,9 @@ pub enum Activation {
     Softsign,
     /// LogSigmoid `log(σ(x)) = min(x,0) − ln(1+e^(−|x|))`. Backward: `σ(−x)`.
     LogSigmoid,
+    /// `trunc(x)`: round toward zero (`-2.7 → -2`, `2.7 → 2`), what a
+    /// float → integer `Op::Cast` does to the value. Backward: 0.
+    Trunc,
 }
 
 impl Activation {
@@ -89,6 +92,7 @@ impl Activation {
                 | Activation::Mish
                 | Activation::Softsign
                 | Activation::LogSigmoid
+                | Activation::Trunc
         )
     }
 }

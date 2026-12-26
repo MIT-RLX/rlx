@@ -556,7 +556,9 @@ fn jvp_rule(
                     bwd.binary(BinaryOp::Add, sig, x_sig_om, s.clone())
                 }
                 // Piecewise-constant: zero tangent.
-                Activation::Floor | Activation::Ceil | Activation::Sign => return None,
+                Activation::Floor | Activation::Ceil | Activation::Sign | Activation::Trunc => {
+                    return None;
+                }
                 // softplus'(x) = sigmoid(x).
                 Activation::Softplus => bwd.activation(Activation::Sigmoid, x, s.clone()),
                 // ELU'(x) = min(eˣ, 1).

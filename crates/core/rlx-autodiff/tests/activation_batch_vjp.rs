@@ -104,9 +104,14 @@ fn extra_activations_vjp_matches_fd() {
 }
 
 #[test]
-fn floor_ceil_sign_have_zero_grad() {
+fn floor_ceil_trunc_sign_have_zero_grad() {
     let x_init: Vec<f32> = vec![-2.1, -0.7, 0.3, 1.4, 2.9, -1.6];
-    for a in [Activation::Floor, Activation::Ceil, Activation::Sign] {
+    for a in [
+        Activation::Floor,
+        Activation::Ceil,
+        Activation::Trunc,
+        Activation::Sign,
+    ] {
         let d = grad(a, &x_init);
         for (i, &g) in d.iter().enumerate() {
             assert_eq!(g, 0.0, "{a:?} grad[{i}] must be 0, got {g}");

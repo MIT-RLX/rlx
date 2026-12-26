@@ -9,6 +9,11 @@ One command, all platforms (macOS / Linux / Windows):
     python3 crates/rlx-web/build.py            # CPU build -> web/pkg
     python3 crates/rlx-web/build.py --webgpu   # also bring up a WebGPU device
     python3 crates/rlx-web/build.py --serve     # build + serve the demo
+    python3 crates/rlx-web/build.py --all --simd-variant   # + web/pkg-simd (Pages)
+
+Release builds use the workspace `web` profile (fat LTO, one codegen unit) and
+then `wasm-opt -O3` when binaryen is installed: a smaller module downloads and,
+more to the point in Safari, compiles faster.
 
 The `wasm-bindgen` CLI must match the `wasm-bindgen` crate version. If it is
 missing or mismatched, this script prints the exact `cargo install` command.
@@ -34,6 +39,10 @@ HERE = Path(__file__).resolve().parent          # crates/rlx-web
 WORKSPACE = HERE.parent.parent                  # repo root
 WEB_DIR = HERE / "web"
 PKG_DIR = WEB_DIR / "pkg"
+# The SIMD build, picked at load time by web/rlx-load.js where the browser
+# validates wasm SIMD. Built in its own target dir: RUSTFLAGS changes would
+# otherwise rebuild the plain bundle's cache from scratch on every switch.
+SIMD_PKG_DIR = WEB_DIR / "pkg-simd"
 
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -41,20 +50,17 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, **kw)
 
 
-# WebAssembly SIMD — opt-in, because it was measured and did nothing.
+# WebAssembly SIMD — shipped as a second bundle (`--simd-variant` →
+# web/pkg-simd), picked at load time by web/rlx-load.js where the browser
+# validates wasm SIMD, so a browser without it still gets the plain one.
 #
-# The reasoning for enabling it is sound: wasm has no baseline vector unit the
-# way x86_64 (SSE2) and aarch64 (NEON) do, so the plain-Rust kernels that
-# auto-vectorise natively compile one lane at a time, and the GEMM here is
-# already the pure-Rust fallback (`rlx-cpu`'s BLAS path is an unsatisfiable
-# import on wasm). The measurement disagreed: a cluster rank training
-# `mnist-cnn` in Chrome did 1,244 samples/s scalar and 1,227 with `+simd128` —
-# no change, for a bundle that grew 5.7 MB → 8.6 MB.
-#
-# The actual bottleneck was a clamped `setTimeout(0)` in the round loop
-# (`web/cluster-protocol.js`), worth 4× once fixed. Left as a flag rather than
-# deleted: it should pay off once the kernels are written to vectorise, and the
-# next person should not have to rediscover that it currently does not.
+# History: a first measurement (cluster rank, `mnist-cnn`, Chrome) found no
+# gain — 1,244 vs 1,227 samples/s — and a bundle growing 5.7 → 8.6 MB; the real
+# bottleneck then was a clamped `setTimeout(0)` in the round loop. Re-measured
+# with the `web` profile and wasm-opt (vision bench, CPU training, 20 steps,
+# headless Chrome on Apple M-series): cifar-cnn 134 → 295 steps/s, resnet
+# 34 → 92, the MNIST models within run-to-run noise; the bundle is 7.4 MB plain,
+# 7.7 MB SIMD after wasm-opt. `--simd` alone builds only the SIMD bundle.
 SIMD_FLAG = "-C target-feature=+simd128"
 
 
@@ -86,6 +92,53 @@ def ensure_wasm_bindgen(expected: str) -> str:
             f"  Fix:\n    {install}"
         )
     return exe
+
+
+def build_bundle(bindgen: str, features: list[str], *, debug: bool, simd: bool, pkg: Path,
+                 target: Path | None = None) -> None:
+    """cargo build → wasm-bindgen → wasm-opt, into `pkg`."""
+    profile = "debug" if debug else "web"
+    cargo = ["cargo", "build", "-p", CRATE, "--target", TARGET]
+    if not debug:
+        cargo += ["--profile", profile]
+    if features:
+        cargo += ["--features", ",".join(features)]
+
+    env = dict(os.environ)
+    if simd:
+        existing = env.get("RUSTFLAGS", "").strip()
+        env["RUSTFLAGS"] = f"{existing} {SIMD_FLAG}".strip()
+        print(f"· RUSTFLAGS={env['RUSTFLAGS']}")
+    if target is not None:
+        env["CARGO_TARGET_DIR"] = str(target)
+    run(cargo, cwd=WORKSPACE, env=env)
+
+    wasm = (target or target_dir()) / TARGET / profile / WASM_ARTIFACT
+    if not wasm.exists():
+        raise SystemExit(f"expected wasm artifact not found: {wasm}")
+
+    pkg.mkdir(parents=True, exist_ok=True)
+    run([bindgen, "--target", "web", "--typescript", "--out-dir", str(pkg),
+         "--out-name", OUT_NAME, str(wasm)])
+    if not debug:
+        optimize(pkg / f"{OUT_NAME}_bg.wasm", simd)
+
+
+def optimize(wasm: Path, simd: bool) -> None:
+    """`wasm-opt -O3` in place, when binaryen is installed (optional)."""
+    exe = shutil.which("wasm-opt")
+    if exe is None:
+        print("· wasm-opt not found — skipping (install binaryen for a smaller, faster-compiling bundle)")
+        return
+    before = wasm.stat().st_size
+    # The features rustc's wasm32 target emits; wasm-bindgen drops the
+    # target_features section wasm-opt would otherwise read them from.
+    feats = ["--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext",
+             "--enable-mutable-globals", "--enable-reference-types", "--enable-multivalue"]
+    if simd:
+        feats.append("--enable-simd")
+    run([exe, "-O3", *feats, str(wasm), "-o", str(wasm)])
+    print(f"· wasm-opt: {before / 1e6:.1f} MB → {wasm.stat().st_size / 1e6:.1f} MB")
 
 
 def target_dir() -> Path:
@@ -149,7 +202,12 @@ def main() -> None:
     ap.add_argument(
         "--simd",
         action="store_true",
-        help="build with wasm SIMD (simd128). Measured as no gain and +50% size; see SIMD_FLAG",
+        help="build web/pkg itself with wasm SIMD (simd128); see SIMD_FLAG and --simd-variant",
+    )
+    ap.add_argument(
+        "--simd-variant",
+        action="store_true",
+        help="also build web/pkg-simd with wasm SIMD; rlx-load.js picks it where supported",
     )
     ap.add_argument("--debug", action="store_true", help="debug build (default: release)")
     ap.add_argument("--port", type=int, default=8000, help="port for --serve")
@@ -166,29 +224,11 @@ def main() -> None:
     if args.webgl or args.all:
         features.append("webgl")
 
-    cargo = ["cargo", "build", "-p", CRATE, "--target", TARGET]
-    if not args.debug:
-        cargo.append("--release")
-    if features:
-        cargo += ["--features", ",".join(features)]
-
-    env = dict(os.environ)
-    if args.simd:
-        existing = env.get("RUSTFLAGS", "").strip()
-        env["RUSTFLAGS"] = f"{existing} {SIMD_FLAG}".strip()
-        print(f"· RUSTFLAGS={env['RUSTFLAGS']}")
-    run(cargo, cwd=WORKSPACE, env=env)
-
-    profile = "debug" if args.debug else "release"
-    wasm = target_dir() / TARGET / profile / WASM_ARTIFACT
-    if not wasm.exists():
-        raise SystemExit(f"expected wasm artifact not found: {wasm}")
-
-    PKG_DIR.mkdir(parents=True, exist_ok=True)
-    run([bindgen, "--target", "web", "--typescript", "--out-dir", str(PKG_DIR),
-         "--out-name", OUT_NAME, str(wasm)])
-
-    print(f"\n✓ bundle ready: {PKG_DIR}")
+    build_bundle(bindgen, features, debug=args.debug, simd=args.simd, pkg=PKG_DIR)
+    if args.simd_variant:
+        build_bundle(bindgen, features, debug=args.debug, simd=True, pkg=SIMD_PKG_DIR,
+                     target=target_dir() / "wasm-simd")
+    print(f"\n✓ bundle ready: {PKG_DIR}" + (f" + {SIMD_PKG_DIR}" if args.simd_variant else ""))
     print(f"  backends: {', '.join(['cpu', *features]) if features else 'cpu'}")
 
     if args.serve:

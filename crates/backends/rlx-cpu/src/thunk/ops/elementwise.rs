@@ -2149,6 +2149,7 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
                 Activation::Atan => crate::vmath::vvatanf_fast_inplace(d),
                 Activation::Recip => crate::vmath::vvrecf_inplace(d),
                 Activation::Floor => apply!(|x: f32| x.floor()),
+                Activation::Trunc => apply!(|x: f32| x.trunc()),
                 Activation::Ceil => apply!(|x: f32| x.ceil()),
                 Activation::Sign => {
                     apply!(|x: f32| if x > 0.0 {
@@ -3210,6 +3211,7 @@ pub(crate) fn region_activation_scalar(act: rlx_ir::op::Activation, x: f32) -> f
         A::Recip => 1.0 / x,
         A::Round => x.round_ties_even(),
         A::Floor => x.floor(),
+        A::Trunc => x.trunc(),
         A::Ceil => x.ceil(),
         A::Sign => {
             if x > 0.0 {
@@ -3442,6 +3444,11 @@ pub(crate) fn apply_activation_inplace(d: &mut [f32], act: rlx_ir::op::Activatio
                 *v = v.floor();
             }
         }
+        Activation::Trunc => {
+            for v in d.iter_mut() {
+                *v = v.trunc();
+            }
+        }
         Activation::Ceil => {
             for v in d.iter_mut() {
                 *v = v.ceil();
@@ -3651,7 +3658,7 @@ pub(crate) fn activation_backward_kernel(
             }
         }
         // Piecewise-constant: zero gradient.
-        Activation::Floor | Activation::Ceil | Activation::Sign => {
+        Activation::Floor | Activation::Ceil | Activation::Sign | Activation::Trunc => {
             for o in out.iter_mut() {
                 *o = 0.0;
             }
@@ -3805,7 +3812,7 @@ pub(crate) fn activation_backward_kernel_f64(
             }
         }
         // Piecewise-constant: zero gradient.
-        Activation::Floor | Activation::Ceil | Activation::Sign => {
+        Activation::Floor | Activation::Ceil | Activation::Sign | Activation::Trunc => {
             for o in out.iter_mut() {
                 *o = 0.0;
             }
@@ -4032,6 +4039,11 @@ pub(crate) fn apply_activation_f64(inp: &[f64], out: &mut [f64], kind: Activatio
         Activation::Floor => {
             for (o, &v) in out.iter_mut().zip(inp) {
                 *o = v.floor();
+            }
+        }
+        Activation::Trunc => {
+            for (o, &v) in out.iter_mut().zip(inp) {
+                *o = v.trunc();
             }
         }
         Activation::Ceil => {

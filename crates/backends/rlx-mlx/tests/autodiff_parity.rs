@@ -125,7 +125,7 @@ fn activation_grad_ref(kind: Activation, x: f32, dy: f32) -> f32 {
         }
         Activation::Atan => dy / (1.0 + x * x),
         Activation::Recip => -dy / (x * x),
-        Activation::Floor | Activation::Ceil | Activation::Sign => 0.0,
+        Activation::Floor | Activation::Ceil | Activation::Trunc | Activation::Sign => 0.0,
         Activation::Softplus => dy / (1.0 + (-x).exp()),
         Activation::Elu => {
             if x > 0.0 {
