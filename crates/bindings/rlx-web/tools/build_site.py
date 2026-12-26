@@ -63,6 +63,11 @@ JS_REFS = re.compile(
     r'|new\s+URL\s*\(\s*["\'](\.[^"\']+\.m?js)["\']\s*,\s*import\.meta\.url'
 )
 
+# `url(…)` in a stylesheet — fonts and images (KaTeX's, for the chat's math).
+# A fallback format that was not shipped (`.woff`/`.ttf` beside `.woff2`) is
+# simply absent and skipped; browsers take the first source they can use.
+CSS_REFS = re.compile(r'url\(\s*["\']?(?!data:|https?:|//)([^"\')]+)["\']?\s*\)')
+
 # `--qwen DIR`: rlx-models-web's chat page (Qwen3.5 on WebGPU, weights streamed
 # from the Hugging Face Hub) under `qwen/`, with its own wasm package.
 QWEN_ENTRY = "chat.html"
@@ -79,8 +84,14 @@ def discover(entry: Path, web: Path = WEB) -> set[Path]:
         if path in seen or not path.is_file():
             continue
         seen.add(path)
+        if path.suffix not in {".html", ".htm", ".js", ".mjs", ".css"}:
+            continue  # a leaf: wasm, fonts, images
         text = path.read_text(errors="replace")
-        pattern = HTML_REFS if path.suffix in {".html", ".htm"} else JS_REFS
+        pattern = (
+            HTML_REFS if path.suffix in {".html", ".htm"}
+            else CSS_REFS if path.suffix == ".css"
+            else JS_REFS
+        )
         for match in pattern.findall(text):
             # `findall` yields a tuple when the pattern has several groups.
             ref = next((g for g in (match if isinstance(match, tuple) else (match,)) if g), "")

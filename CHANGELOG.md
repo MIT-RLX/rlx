@@ -59,6 +59,9 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   (`web/rlx-load.js`), and the cluster's `auto` takes WebGPU only if it is up
   within 2.5 s. The Qwen3.5 chat (rlx-models-web) falls back to WebGL2 where
   the browser has no WebGPU adapter, instead of failing.
+- **`tools/build_site.py` follows `url(…)` in stylesheets**, so fonts a page's
+  CSS names ship with it (KaTeX's, for the chat's math); fallback formats that
+  were not vendored are skipped.
 - **The rlx-web browser demos moved to `demos/app/` on the Pages site**, with
   the site's top bar and theme (`site.css` / `site.js`; pages served on their
   own get only the theme switch). The old `cluster.html`, `vision-bench.html`
