@@ -32,8 +32,11 @@ pub fn collect_synth_artifacts(model: &Model, cfg: &FpgaExportConfig) -> Vec<Art
     }
     if cfg.emit_synth_scripts && cfg.emit_board_shell && cfg.hw_target.shell_board().is_some() {
         let loader = match &cfg.hw_target {
-            HwTarget::Lattice(b) => b.loader_board(),
-            _ => cfg.hw_target.xc7().map_or("", Xc7Board::loader_board),
+            HwTarget::Lattice(b) => b.loader_args(),
+            _ => format!(
+                "-b {}",
+                cfg.hw_target.xc7().map_or("", Xc7Board::loader_board)
+            ),
         };
         let image = match cfg.hw_target.lattice().map(LatticeBoard::family) {
             Some(LatticeFamily::Ice40) => "out.bin",
@@ -41,7 +44,7 @@ pub fn collect_synth_artifacts(model: &Model, cfg: &FpgaExportConfig) -> Vec<Art
         };
         out.push(Artifact {
             rel_path: "program.sh".into(),
-            content: emit_program_sh(loader, image),
+            content: emit_program_sh(&loader, image),
         });
         out.push(Artifact {
             rel_path: "run_uart.py".into(),
@@ -249,9 +252,9 @@ cd "$(dirname "$0")"
 # Load {image} into SRAM (lost on power-off). FLASH=1 writes the SPI flash instead.
 [ -f {image} ] || {{ echo "{image} missing — run ./synth.sh first"; exit 1; }}
 if [ "${{FLASH:-0}}" = "1" ]; then
-    openFPGALoader -b {loader} --write-flash {image}
+    openFPGALoader {loader} --write-flash {image}
 else
-    openFPGALoader -b {loader} {image}
+    openFPGALoader {loader} {image}
 fi
 "#
     )

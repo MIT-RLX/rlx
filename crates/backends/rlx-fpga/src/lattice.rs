@@ -66,16 +66,23 @@ pub enum LatticeBoard {
     Ulx3s45,
     /// Radiona ULX3S with an LFE5U-85F.
     Ulx3s85,
+    /// The ssi headset's M.2 data-collection card (LFE5UM5G-85F, 25 MHz
+    /// oscillator). The host link is the FT2232H's channel B UART over the
+    /// card's USB-C (channel A is the FPGA's JTAG, which `program.sh` uses);
+    /// reset is the M.2 `PERST#`, pulled up on the card when no host
+    /// drives it; four user LEDs. Pins from the card's generated `ssi_m2.lpf`.
+    SsiM2,
 }
 
 impl LatticeBoard {
     /// Every preset.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Icebreaker,
         Self::Ulx3s12,
         Self::Ulx3s25,
         Self::Ulx3s45,
         Self::Ulx3s85,
+        Self::SsiM2,
     ];
 
     /// Canonical CLI name.
@@ -86,6 +93,7 @@ impl LatticeBoard {
             Self::Ulx3s25 => "ulx3s-25f",
             Self::Ulx3s45 => "ulx3s-45f",
             Self::Ulx3s85 => "ulx3s-85f",
+            Self::SsiM2 => "ssi-m2",
         }
     }
 
@@ -97,6 +105,7 @@ impl LatticeBoard {
             "ulx3s-25f" | "ulx3s-25" | "ulx3s25" => Some(Self::Ulx3s25),
             "ulx3s-45f" | "ulx3s-45" | "ulx3s45" => Some(Self::Ulx3s45),
             "ulx3s" | "ulx3s-85f" | "ulx3s-85" | "ulx3s85" => Some(Self::Ulx3s85),
+            "ssi-m2" | "ssim2" | "ssi" => Some(Self::SsiM2),
             _ => None,
         }
     }
@@ -117,6 +126,8 @@ impl LatticeBoard {
             Self::Ulx3s25 => "25k",
             Self::Ulx3s45 => "45k",
             Self::Ulx3s85 => "85k",
+            // the ECP5-5G part (SERDES at 5 Gb/s): nextpnr's `--um5g-85k`
+            Self::SsiM2 => "um5g-85k",
         }
     }
 
@@ -141,7 +152,18 @@ impl LatticeBoard {
     pub fn loader_board(self) -> &'static str {
         match self {
             Self::Icebreaker => "icebreaker",
+            Self::SsiM2 => "ssi-m2",
             _ => "ulx3s",
+        }
+    }
+
+    /// `openFPGALoader`'s arguments that find the board: a known board
+    /// (`-b`), or for a custom board its JTAG cable (the ssi card: an
+    /// FT2232H, JTAG on channel A).
+    pub fn loader_args(self) -> String {
+        match self {
+            Self::SsiM2 => "-c ft2232 --ftdi-channel 0".into(),
+            b => format!("-b {}", b.loader_board()),
         }
     }
 
@@ -156,6 +178,17 @@ impl LatticeBoard {
                 uart_rx: "6",
                 uart_tx: "9",
                 leds: ["26", "27", "25", "23"],
+                led_active_low: false,
+            },
+            Self::SsiM2 => LatticePins {
+                clk: "A10",
+                clk_mhz: 25,
+                rst: "C6",
+                rst_active_low: true,
+                // FT2232H BDBUS0 (TXD) drives the FPGA, BDBUS1 (RXD) listens
+                uart_rx: "C8",
+                uart_tx: "D8",
+                leds: ["B8", "A7", "A8", "D9"],
                 led_active_low: false,
             },
             _ => LatticePins {
@@ -256,5 +289,19 @@ mod tests {
         assert_eq!(LatticeBoard::Ulx3s85.clks_per_bit(), 109);
         assert_eq!(LatticeBoard::Ulx3s85.shell().core_mhz_str(), "12.5");
         assert_eq!(LatticeBoard::Icebreaker.shell().core_mhz_str(), "12");
+    }
+
+    #[test]
+    fn ssi_m2_preset() {
+        let b = LatticeBoard::parse("ssi-m2").unwrap();
+        assert_eq!(b, LatticeBoard::SsiM2);
+        assert_eq!(b.family(), LatticeFamily::Ecp5);
+        assert_eq!(b.device(), "um5g-85k");
+        assert_eq!(b.loader_args(), "-c ft2232 --ftdi-channel 0");
+        assert_eq!(LatticeBoard::Ulx3s85.loader_args(), "-b ulx3s");
+        // 25 MHz oscillator: the same 12.5 MHz PLL as the ULX3S
+        assert_eq!(b.shell().core_mhz_str(), "12.5");
+        let t = HwTarget::parse("lattice:ssi-m2").unwrap();
+        assert_eq!(t.lattice(), Some(LatticeBoard::SsiM2));
     }
 }
