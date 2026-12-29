@@ -137,6 +137,9 @@ impl ExecutableGraph for MetalExecutableWrapper {
     fn has_gpu_handle(&self, name: &str) -> bool {
         self.inner.has_gpu_handle(name)
     }
+    fn update_gpu_handle_slice(&mut self, name: &str, offset_elems: usize, data: &[f32]) -> bool {
+        self.inner.update_gpu_handle_slice(name, offset_elems, data)
+    }
     fn set_gpu_handle_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
         self.inner.set_gpu_handle_feed(handle_name, output_index);
         true

@@ -282,6 +282,26 @@ impl Arena {
         }
     }
 
+    /// Overwrite elements `start..start + data.len()` of an f32 node in place.
+    /// False (nothing written) when the node is not f32 or the range does not
+    /// fit in it.
+    pub fn write_f32_at(&mut self, id: NodeId, start: usize, data: &[f32]) -> bool {
+        let cap = *self.element_counts.get(&id).unwrap_or(&0);
+        if self.dtype(id) != DType::F32 || start.checked_add(data.len()).is_none_or(|e| e > cap) {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let base = self.region_ptr(id, start * 4, data.len() * 4, 4);
+        // SAFETY: `region_ptr` checked the range lies inside the mapping, and
+        // `data` is host memory, not the arena.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), base.aligned_cast::<f32>(), data.len());
+        }
+        true
+    }
+
     /// Write f32 data, converting to the node's native dtype.
     /// Used at graph input/param boundary.
     pub fn write_from_f32(&mut self, id: NodeId, data: &[f32]) {

@@ -1131,6 +1131,27 @@ impl ExecutableGraph for CpuExecutable {
         self.handles.contains_key(name)
     }
 
+    fn update_gpu_handle_slice(&mut self, name: &str, offset_elems: usize, data: &[f32]) -> bool {
+        let Some(&id) = self.input_ids.get(name) else {
+            return false;
+        };
+        let n = self.graph.node(id).shape.num_elements().unwrap_or(0);
+        if !self.arena_handles.contains(name)
+            || offset_elems.checked_add(data.len()).is_none_or(|e| e > n)
+        {
+            return false;
+        }
+        self.write_input_elems(id, offset_elems, data);
+        // Keep the host copy in step: `run` rewrites the slot from it when
+        // the handle stops being kept in place.
+        if let Some(h) = self.handles.get_mut(name)
+            && h.len() == n
+        {
+            h[offset_elems..offset_elems + data.len()].copy_from_slice(data);
+        }
+        true
+    }
+
     fn set_gpu_handle_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
         if output_index >= self.graph.outputs.len() {
             return false;

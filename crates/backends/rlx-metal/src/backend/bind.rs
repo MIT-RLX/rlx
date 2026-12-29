@@ -132,6 +132,23 @@ impl MetalExecutable {
         true
     }
 
+    /// Overwrite part of a resident input bound with [`Self::bind_gpu_handle`]:
+    /// `data` lands at element `offset_elems`, in place in the unified-memory
+    /// arena, and the rest of the input keeps its contents. False (nothing
+    /// written) unless the input is resident and f32 and the range fits; the
+    /// caller then binds the whole input again.
+    pub fn update_gpu_handle_slice(
+        &mut self,
+        name: &str,
+        offset_elems: usize,
+        data: &[f32],
+    ) -> bool {
+        let Some(&id) = self.input_ids.get(name) else {
+            return false;
+        };
+        self.gpu_handle_resident.contains(name) && self.arena.write_f32_at(id, offset_elems, data)
+    }
+
     /// ZERO-COPY optimizer step for GPU-resident training. For each trainable
     /// weight — a resident arena `Input` bound via [`Self::bind_gpu_handle`] — whose
     /// gradient sits at output slot `1 + i` (backward outputs are
