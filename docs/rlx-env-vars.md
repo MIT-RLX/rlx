@@ -13,8 +13,8 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 875  
-**Unregistered mentions (migration leftovers):** 147
+**Registered names:** 877  
+**Unregistered mentions (migration leftovers):** 148
 
 ## Groups
 
@@ -28,7 +28,7 @@ semantics. Curated Public list: `just env-catalog`.
 - [fft](#fft) — 13
 - [gpu](#gpu) — 9
 - [gpu-host](#gpu-host) — 1
-- [metal](#metal) — 232
+- [metal](#metal) — 234
 - [misc](#misc) — 117
 - [mlx](#mlx) — 32
 - [oneapi](#oneapi) — 5
@@ -463,6 +463,8 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_METAL_PREFILL_COUNTERS` | Internal | Bool | Backend(metal) | Report Metal prefill dispatch counters |
 | `RLX_METAL_PREFILL_FA` | Internal | String | Backend(metal) | Flash-attention prefill kernel; set 0 to disable |
 | `RLX_METAL_PREFILL_FA2` | Bisect | BoolOr | Backend(metal) | Metal FlashAttention-2 prefill kernel (default on; set 0 to opt out) |
+| `RLX_METAL_PREFILL_FA2M` | Bisect | BoolOr | Backend(metal) | head_dim 64, 80, 96 and 128 prefill attention on sdpa_prefill_fa2m (16-key tiles, scores in registers) (default on; set 0 for sdpa_prefill_fa2w at 128, FA2 at 64, sdpa_prefill_fa at 80/96) |
+| `RLX_METAL_PREFILL_FA2W` | Bisect | BoolOr | Backend(metal) | head_dim-128 prefill attention on the wide kernels (sdpa_prefill_fa2m, or sdpa_prefill_fa2w with RLX_METAL_PREFILL_FA2M=0) (default on; set 0 for sdpa_prefill_fa2_d128) |
 | `RLX_METAL_PREFILL_FA3` | Bisect | String | Backend(metal) | Use sdpa_prefill_fa3_d64 for head_dim-64 prefill attention (separate K/V tiles, 2 barriers per key step, exp2 softmax): 1 = 32 query rows per threadgroup, 64 = 64 rows |
 | `RLX_METAL_PREFILL_FA_MMA` | Internal | String | Backend(metal) | Opt in to the MMA flash-attention prefill kernel |
 | `RLX_METAL_PREFILL_HD256` | Internal | String | Backend(metal) | Head-dim-256 prefill kernel; set 0 to disable |
@@ -1127,6 +1129,7 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_MINICPM5_GGUF_Q4_K_M` | `rig.sh` |
 | `RLX_MLX_BENCH_PROFILE` | `rig.sh` |
 | `RLX_MLX_OK` | `crates/backends/rlx-mlx/src/lib.rs` |
+| `RLX_MODELS_WEB` | `site/README.md` |
 | `RLX_MPSGRAPH_ATTENTION` | `crates/backends/rlx-metal/src/mps_graph.rs` |
 | `RLX_NIF` | `crates/bindings/rlx-capi/tests/ffi_languages.rs` |
 | `RLX_NODE_ERR_ARG` | `crates/bindings/rlx-ffi/src/lib.rs` |

@@ -280,6 +280,22 @@ pub struct ZipEntry {
 
 const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
 const CDH_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+const EOCD64_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
+const EOCD64_LOC_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
+
+/// The payload of the ZIP64 extended-information extra field (header id 1).
+fn zip64_extra(mut extra: &[u8]) -> Option<&[u8]> {
+    while extra.len() >= 4 {
+        let id = u16::from_le_bytes([extra[0], extra[1]]);
+        let len = u16::from_le_bytes([extra[2], extra[3]]) as usize;
+        let body = extra.get(4..4 + len)?;
+        if id == 1 {
+            return Some(body);
+        }
+        extra = &extra[4 + len..];
+    }
+    None
+}
 
 /// List the entries of a zip archive embedded in `file` at absolute byte
 /// range `[zip_start, zip_start + zip_size)`. Parses the central
@@ -319,15 +335,38 @@ pub fn list_zip<R: Read + Seek>(
     if e.len() < 22 {
         bail!("zip: truncated EOCD");
     }
-    let cd_count = u16::from_le_bytes([e[10], e[11]]) as usize;
-    let cd_offset_rel = u32::from_le_bytes([e[16], e[17], e[18], e[19]]) as u64;
+    let mut cd_count = u16::from_le_bytes([e[10], e[11]]) as usize;
+    let mut cd_offset_rel = u32::from_le_bytes([e[16], e[17], e[18], e[19]]) as u64;
+    // The central directory runs from cd_abs up to the EOCD record (or, for
+    // ZIP64, up to the ZIP64 EOCD record).
+    let mut cd_end = scan_start + eocd as u64;
     if cd_offset_rel == 0xFFFF_FFFF || cd_count == 0xFFFF {
-        bail!("zip: ZIP64 archives are not supported");
+        // ZIP64 (archives past 4 GiB, e.g. an 11 GB `torch.save`): a locator
+        // sits just before the EOCD and points at the ZIP64 EOCD record.
+        if eocd < 20 || tail[eocd - 20..eocd - 16] != EOCD64_LOC_SIG {
+            bail!("zip: ZIP64 End Of Central Directory locator not found");
+        }
+        let loc = &tail[eocd - 20..eocd];
+        let rec_rel = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+        let rec_abs = zip_start
+            .checked_add(rec_rel)
+            .filter(|&a| a.checked_add(56).is_some_and(|end| end <= zip_end))
+            .ok_or_else(|| anyhow!("zip: ZIP64 EOCD record out of range"))?;
+        let mut rec = [0u8; 56];
+        file.seek(SeekFrom::Start(rec_abs))?;
+        file.read_exact(&mut rec)?;
+        if rec[0..4] != EOCD64_SIG {
+            bail!("zip: bad ZIP64 End Of Central Directory record");
+        }
+        let count = u64::from_le_bytes(rec[32..40].try_into().unwrap());
+        cd_count = usize::try_from(count).map_err(|_| anyhow!("zip: ZIP64 entry count"))?;
+        cd_offset_rel = u64::from_le_bytes(rec[48..56].try_into().unwrap());
+        cd_end = rec_abs;
     }
 
-    let cd_abs = zip_start + cd_offset_rel;
-    // The central directory runs from cd_abs up to the EOCD record.
-    let cd_end = scan_start + eocd as u64;
+    let cd_abs = zip_start
+        .checked_add(cd_offset_rel)
+        .ok_or_else(|| anyhow!("zip: central directory offset overflow"))?;
     let cd_len = cd_end
         .checked_sub(cd_abs)
         .ok_or_else(|| anyhow!("zip: central directory offset past EOCD"))?;
@@ -347,20 +386,50 @@ pub fn list_zip<R: Read + Seek>(
             bail!("zip: malformed central directory header at {p}");
         }
         let method = u16::from_le_bytes([cd[p + 10], cd[p + 11]]);
-        let comp_size = u32::from_le_bytes([cd[p + 20], cd[p + 21], cd[p + 22], cd[p + 23]]) as u64;
+        let mut comp_size =
+            u32::from_le_bytes([cd[p + 20], cd[p + 21], cd[p + 22], cd[p + 23]]) as u64;
+        let uncomp_size =
+            u32::from_le_bytes([cd[p + 24], cd[p + 25], cd[p + 26], cd[p + 27]]) as u64;
         let name_len = u16::from_le_bytes([cd[p + 28], cd[p + 29]]) as usize;
         let extra_len = u16::from_le_bytes([cd[p + 30], cd[p + 31]]) as usize;
         let comment_len = u16::from_le_bytes([cd[p + 32], cd[p + 33]]) as usize;
-        let lh_off_rel =
+        let mut lh_off_rel =
             u32::from_le_bytes([cd[p + 42], cd[p + 43], cd[p + 44], cd[p + 45]]) as u64;
-        if lh_off_rel == 0xFFFF_FFFF {
-            bail!("zip: ZIP64 local-header offset not supported");
+        if p + 46 + name_len + extra_len > cd.len() {
+            bail!("zip: central directory header at {p} runs past the directory");
         }
         let name = String::from_utf8_lossy(&cd[p + 46..p + 46 + name_len]).into_owned();
+        if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF || lh_off_rel == 0xFFFF_FFFF {
+            // The ZIP64 extra field (id 1) carries the saturated values, in
+            // order, only for the fields that are saturated.
+            let extra = &cd[p + 46 + name_len..p + 46 + name_len + extra_len];
+            let z64 = zip64_extra(extra)
+                .ok_or_else(|| anyhow!("zip: {name}: ZIP64 extra field missing"))?;
+            let mut vals = z64
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b));
+            let mut next = |what: &str| {
+                vals.next()
+                    .ok_or_else(|| anyhow!("zip: {name}: ZIP64 extra field lacks {what}"))
+            };
+            if uncomp_size == 0xFFFF_FFFF {
+                next("the uncompressed size")?;
+            }
+            if comp_size == 0xFFFF_FFFF {
+                comp_size = next("the compressed size")?;
+            }
+            if lh_off_rel == 0xFFFF_FFFF {
+                lh_off_rel = next("the local header offset")?;
+            }
+        }
 
         // The local header's name/extra lengths can differ from the
         // central directory's, so read it to find the real data offset.
-        let lh_abs = zip_start + lh_off_rel;
+        let lh_abs = zip_start
+            .checked_add(lh_off_rel)
+            .ok_or_else(|| anyhow!("zip: {name}: local header offset overflow"))?;
         let mut lh = [0u8; 30];
         file.seek(SeekFrom::Start(lh_abs))?;
         file.read_exact(&mut lh)?;
@@ -441,6 +510,75 @@ pub fn read_zip_range_into<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-entry ZIP64 archive with every 32-bit field saturated, as large
+    /// `torch.save` files are written: sizes and the local header offset in
+    /// the extra field, the directory located through the ZIP64 EOCD.
+    fn zip64_archive(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut z = Vec::new();
+        // Local header (sizes in its own ZIP64 extra field).
+        z.extend([
+            0x50, 0x4b, 0x03, 0x04, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        z.extend(u32::MAX.to_le_bytes());
+        z.extend(u32::MAX.to_le_bytes());
+        z.extend((name.len() as u16).to_le_bytes());
+        z.extend(20u16.to_le_bytes());
+        z.extend(name.as_bytes());
+        z.extend([1, 0, 16, 0]);
+        z.extend((data.len() as u64).to_le_bytes());
+        z.extend((data.len() as u64).to_le_bytes());
+        z.extend(data);
+        let cd_start = z.len() as u64;
+        z.extend([
+            0x50, 0x4b, 0x01, 0x02, 45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        z.extend(u32::MAX.to_le_bytes()); // compressed
+        z.extend(u32::MAX.to_le_bytes()); // uncompressed
+        z.extend((name.len() as u16).to_le_bytes());
+        z.extend(28u16.to_le_bytes()); // extra
+        z.extend([0u8; 10]); // comment, disk, internal and external attributes
+        z.extend(u32::MAX.to_le_bytes()); // local header offset
+        z.extend(name.as_bytes());
+        z.extend([1, 0, 24, 0]);
+        z.extend((data.len() as u64).to_le_bytes());
+        z.extend((data.len() as u64).to_le_bytes());
+        z.extend(0u64.to_le_bytes());
+        let cd_len = z.len() as u64 - cd_start;
+        let rec = z.len() as u64;
+        z.extend(EOCD64_SIG);
+        z.extend(44u64.to_le_bytes());
+        z.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend(1u64.to_le_bytes());
+        z.extend(1u64.to_le_bytes());
+        z.extend(cd_len.to_le_bytes());
+        z.extend(cd_start.to_le_bytes());
+        z.extend(EOCD64_LOC_SIG);
+        z.extend(0u32.to_le_bytes());
+        z.extend(rec.to_le_bytes());
+        z.extend(1u32.to_le_bytes());
+        z.extend(EOCD_SIG);
+        z.extend([0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        z.extend(u32::MAX.to_le_bytes());
+        z.extend(u32::MAX.to_le_bytes());
+        z.extend([0, 0]);
+        z
+    }
+
+    #[test]
+    fn zip64_central_directory() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        // Behind a prefix, so offsets are relative to the zip region.
+        let mut file = vec![7u8; 13];
+        let z = zip64_archive("archive/data/0", &data);
+        file.extend(&z);
+        let mut cur = std::io::Cursor::new(file);
+        let entries = list_zip(&mut cur, 13, z.len() as u64).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "archive/data/0");
+        assert_eq!(entries[0].size, 1000);
+        assert_eq!(read_zip_entry(&mut cur, &entries[0]).unwrap(), data);
+    }
 
     #[test]
     fn octal_parsing() {

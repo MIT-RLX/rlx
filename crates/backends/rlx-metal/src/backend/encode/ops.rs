@@ -43,6 +43,17 @@ pub(crate) fn max_matmul_flops_in(graph: &Graph) -> u64 {
                 let k_dim = a_total / m_dim.max(1);
                 (m_dim as u64) * (k_dim as u64) * (n_dim as u64)
             }
+            // `Op::Attention` is deliberately not counted, so a graph that is
+            // only attention stays on the thunk kernels. Measured on an M4 Pro
+            // at head_dim 128 (f32, `sdpa_prefill_fa2m` against the MPSGraph
+            // lowering, both its matmul/softmax form and
+            // `RLX_METAL_MPS_SDPA=1`): MPSGraph was ahead only around 1.6k
+            // tokens without a causal mask (1.1-1.2x on GPU time since the
+            // loader and softmax changes in `sdpa_prefill_fa2m`, 1.8x before
+            // them); `sdpa_prefill_fa2m` was
+            // ahead at 512 and 4096 tokens and with a causal mask (up to
+            // 2.7x), and 2-8x ahead on a padded key axis, whose masked tiles
+            // it skips and MPSGraph computes.
             // Conv (forward + gradients) is the bulk of a CNN's compute but was
             // invisible here — so a conv-heavy graph looked "tiny" (matmul-only)
             // and the adaptive dispatch skipped its own MPSGraph plan, losing the
@@ -2664,7 +2675,11 @@ pub(crate) fn encode_sdpa(
             && !use_splitk
             && !use_fa
             && matches!(dt, HalfFlag::F32)
-            && (head_dim == 128 || head_dim == 64)
+            && (head_dim == 128
+                || head_dim == 64
+                // head_dim 80 and 96 have only `sdpa_prefill_fa2m`.
+                || (matches!(head_dim, 80 | 96)
+                    && rlx_ir::env::var("RLX_METAL_PREFILL_FA2M").as_deref() != Some("0")))
             && (v_head_dim == 0 || v_head_dim == head_dim)
             // float4 row loads/stores: every operand 16-byte aligned.
             && [q, k_off, v, out].iter().all(|o| o % 16 == 0)
@@ -2681,6 +2696,30 @@ pub(crate) fn encode_sdpa(
             64
         } else {
             32
+        };
+        // head_dim 128 runs `sdpa_prefill_fa2m` (MLX's f32 layout: Q staged
+        // once, 16-key tiles, scores and probabilities in registers, unrolled
+        // fragment loops), 1.4-1.5x `sdpa_prefill_fa2w`; RLX_METAL_PREFILL_FA2M=0
+        // runs `sdpa_prefill_fa2w` (FA2 with Q and O in registers and 4 or 8
+        // simdgroups sharing each staged K/V tile, 2-2.8x FA2; 8 simdgroups
+        // from 256 query rows). RLX_METAL_PREFILL_FA2W=0 runs FA2 at head_dim
+        // 128. head_dim 64 also runs `sdpa_prefill_fa2m` (1.5-1.7x FA2, which
+        // RLX_METAL_PREFILL_FA2M=0 restores there), and so do 80 and 96, which
+        // otherwise run the 8-row `sdpa_prefill_fa`.
+        let fa2_wide = use_prefill_fa2
+            && !use_prefill_fa3
+            && head_dim == 128
+            && rlx_ir::env::var("RLX_METAL_PREFILL_FA2W").as_deref() != Some("0");
+        let fa2m_mode = rlx_ir::env::var("RLX_METAL_PREFILL_FA2M");
+        let fa2m = (fa2_wide && fa2m_mode.as_deref() != Some("0"))
+            || (use_prefill_fa2
+                && !use_prefill_fa3
+                && matches!(head_dim, 64 | 80 | 96)
+                && fa2m_mode.as_deref() != Some("0"));
+        let prefill_fa2w_sg: u32 = match (fa2_wide && !fa2m, seq >= 256) {
+            (false, _) => 0,
+            (true, true) => 8,
+            (true, false) => 4,
         };
         let use_prefill_fa = seq > 1
             && !use_prefill_fa2
@@ -2728,14 +2767,25 @@ pub(crate) fn encode_sdpa(
             &k.sdpa_fa_f32
         } else if use_prefill_fa2 {
             crate::prefill_stats::record_sdpa_prefill_fa();
-            if head_dim == 128 {
-                &k.sdpa_prefill_fa2_d128
-            } else if use_prefill_fa3 && fa3_rows == 64 {
-                &k.sdpa_prefill_fa3_d64_q64
-            } else if use_prefill_fa3 {
-                &k.sdpa_prefill_fa3_d64
-            } else {
-                &k.sdpa_prefill_fa2_d64
+            match prefill_fa2w_sg {
+                _ if fa2m => {
+                    let di = crate::kernels::FA2M_HEAD_DIMS
+                        .iter()
+                        .position(|&d| d == head_dim)
+                        .expect("fa2m head_dim");
+                    // Mask kinds 0-2 without a softcap have their own kernels.
+                    let spec = match mask_kind {
+                        0..=2 if kernel_softcap <= 0.0 => 1 + mask_kind as usize,
+                        _ => 0,
+                    };
+                    &k.sdpa_prefill_fa2m[di][spec]
+                }
+                4 => &k.sdpa_prefill_fa2w4_d128,
+                8 => &k.sdpa_prefill_fa2w8_d128,
+                _ if head_dim == 128 => &k.sdpa_prefill_fa2_d128,
+                _ if use_prefill_fa3 && fa3_rows == 64 => &k.sdpa_prefill_fa3_d64_q64,
+                _ if use_prefill_fa3 => &k.sdpa_prefill_fa3_d64,
+                _ => &k.sdpa_prefill_fa2_d64,
             }
         } else if use_prefill_fa {
             crate::prefill_stats::record_sdpa_prefill_fa();
@@ -2770,6 +2820,8 @@ pub(crate) fn encode_sdpa(
                 (use_splitk, "sdpa_splitk"),
                 (use_fa, "sdpa_fa_f32"),
                 (use_prefill_fa3, "sdpa_prefill_fa3_d64"),
+                (fa2m, "sdpa_prefill_fa2m"),
+                (prefill_fa2w_sg > 0, "sdpa_prefill_fa2w"),
                 (use_prefill_fa2, "sdpa_prefill_fa2"),
                 (use_prefill_fa, "sdpa_prefill_fa"),
                 (use_prefill_hd256, "sdpa_prefill_hd256"),
@@ -2997,7 +3049,15 @@ pub(crate) fn encode_sdpa(
         } else if use_prefill_fa2 {
             // 32 query rows (4 simdgroups x 8) per threadgroup; FA3 at 64
             // rows uses 8 simdgroups.
-            let rows = if use_prefill_fa3 { fa3_rows } else { 32 };
+            let rows = if use_prefill_fa3 {
+                fa3_rows
+            } else if fa2m {
+                32
+            } else if prefill_fa2w_sg > 0 {
+                8 * prefill_fa2w_sg
+            } else {
+                32
+            };
             let grid = crate::mtl::MTLSize {
                 width: seq.div_ceil(rows) as u64,
                 height: heads as u64,

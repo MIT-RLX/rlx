@@ -14763,6 +14763,7 @@ const SDPA_PREFILL_FA2_TMPL: &str = r####"kernel void __NAME__(
     threadgroup float KV_tg[BK * D];   // stages Q, then each K and V tile, then O
     threadgroup float S_tg[BQ * BK];
     threadgroup float G_tg[4u * 64u];  // per-simdgroup 8x8 diagonal
+    threadgroup uint live_tg[4];       // per simdgroup: a padding-mask key is live
 
     uint tid = tid3.x;
     uint q_start = tgid.x * BQ;
@@ -14799,7 +14800,20 @@ const SDPA_PREFILL_FA2_TMPL: &str = r####"kernel void __NAME__(
             : float4(0.0f);
     }
     for (uint i = tid; i < 4u * 64u; i += NT) G_tg[i] = 0.0f;
+    // A padding mask (kind 2) is the same for every query row, so a 32-key
+    // tile it masks entirely can be skipped by the whole threadgroup. Exact
+    // whenever some key is live: once a live key is seen, a masked tile adds
+    // exp(-1e9 - m) = 0 with rescale 1, and masked tiles before it are wiped
+    // by its rescale exp(-1e9 - s) = 0. A row with no live key keeps the
+    // unskipped behaviour.
+    bool any_live = false;
+    if (mask_kind == 2u) {
+        for (uint kp = tid; kp < seq_k; kp += NT) any_live |= M[bi * k_stride + kp] >= 0.5f;
+        any_live = simd_any(any_live);
+        if (lane == 0u) live_tg[sgid] = any_live ? 1u : 0u;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool skip_masked = mask_kind == 2u && (live_tg[0] | live_tg[1] | live_tg[2] | live_tg[3]) != 0u;
 
     simdgroup_float8x8 qf[ND];
     simdgroup_float8x8 of[ND];
@@ -14818,6 +14832,8 @@ const SDPA_PREFILL_FA2_TMPL: &str = r####"kernel void __NAME__(
     threadgroup float* Gsg = G_tg + sgid * 64u;
 
     for (uint kt = 0; kt < kt_end; kt += BK) {
+        // Uniform across the threadgroup: every simdgroup reads the same keys.
+        if (skip_masked && !simd_any(kt + lane < seq_k && M[bi * k_stride + kt + lane] >= 0.5f)) continue;
         for (uint i = tid; i < BK * D4; i += NT) {
             uint ki = i / D4, d4 = i % D4;
             uint pos = kt + ki;
@@ -14899,6 +14915,536 @@ const SDPA_PREFILL_FA2_TMPL: &str = r####"kernel void __NAME__(
         if (pos < seq_q) *((device float4*)(OUT + o_base + pos * o_rs) + d4) = KV4[i];
     }
 }"####;
+
+/// `sdpa_prefill_fa2` at head_dim 128 with Q and O moved between device
+/// memory and simdgroup-matrix registers directly (a lane holds row `fm`,
+/// columns `fn` and `fn + 1` of each 8x8 fragment), so threadgroup memory
+/// holds only the K/V tile and the scores, and `__SG__` simdgroups of 8 query
+/// rows share each staged tile; the QKᵀ key blocks run as four independent
+/// accumulator chains and the online rescale is elementwise. FA2 at head_dim
+/// 128 holds 64 fragment registers per lane and ran at ~0.3 TFLOPS; this
+/// runs 2-2.8x faster (`metal_prefill_fa2_parity`). At head_dim 64 FA2 is
+/// faster. Same arguments, masks and layouts as FA2; the grid is `8 · SG`
+/// rows and `32 · SG` threads per threadgroup.
+const SDPA_PREFILL_FA2W_TMPL: &str = r####"kernel void __NAME__(
+    device const float* arena_q   [[buffer(0)]],
+    device const float* arena_k   [[buffer(1)]],
+    device const float* arena_v   [[buffer(2)]],
+    device const float* arena_m   [[buffer(3)]],
+    device float*       arena_o   [[buffer(4)]],
+    constant uint& batch       [[buffer(5)]],
+    constant uint& seq_q       [[buffer(6)]],
+    constant uint& heads       [[buffer(7)]],
+    constant uint& head_dim    [[buffer(8)]],
+    constant uint& q_stride    [[buffer(9)]],
+    constant uint& mask_kind   [[buffer(10)]],
+    constant uint& seq_k       [[buffer(11)]],
+    constant uint& k_stride    [[buffer(12)]],
+    constant uint& bhsd        [[buffer(13)]],
+    constant uint& window      [[buffer(14)]],
+    constant float& score_scale  [[buffer(15)]],
+    constant float& attn_softcap [[buffer(16)]],
+    constant SdpaOffsets& byte_offs [[buffer(17)]],
+    uint3 tgid  [[threadgroup_position_in_grid]],
+    uint3 tid3  [[thread_position_in_threadgroup]],
+    uint sgid   [[simdgroup_index_in_threadgroup]],
+    uint lane   [[thread_index_in_simdgroup]]
+) {
+    constexpr uint D = __D__u;
+    constexpr uint ND = D / 8u;
+    constexpr uint SG = __SG__u;       // simdgroups, 8 query rows each
+    constexpr uint BQ = 8u * SG;
+    constexpr uint BK = 32u;
+    constexpr uint NT = 32u * SG;
+    threadgroup float KV_tg[BK * D];   // each K tile, then each V tile
+    threadgroup float S_tg[BQ * BK];
+    threadgroup uint live_tg[SG];
+
+    uint tid = tid3.x;
+    uint q_start = tgid.x * BQ;
+    uint hi = tgid.y;
+    uint bi = tgid.z;
+    if (bi >= batch) return;
+    device const float* Q = (device const float*)((device const char*)arena_q + byte_offs.q);
+    device const float* K = (device const float*)((device const char*)arena_k + byte_offs.k);
+    device const float* V = (device const float*)((device const char*)arena_v + byte_offs.v);
+    device const float* M = (device const float*)((device const char*)arena_m + byte_offs.m);
+    device float* OUT     = (device float*)((device char*)arena_o + byte_offs.o);
+    uint nkv = byte_offs.kv_heads;
+    float scale = (score_scale > 0.0f) ? score_scale : rsqrt(float(D));
+    float softcap_inv = (attn_softcap > 0.0f) ? (1.0f / attn_softcap) : 0.0f;
+    uint q_off = seq_k - seq_q;
+    // Row bases and strides, so the tile loops do no per-element index math
+    // (`qkv_kv_offset` divides by the GQA group on every call).
+    uint q_base = qkv_q_offset(bi, hi, 0u, heads, seq_q, D, q_stride, bhsd);
+    uint q_rs = qkv_q_offset(bi, hi, 1u, heads, seq_q, D, q_stride, bhsd) - q_base;
+    uint k_base = qkv_kv_offset(bi, hi, 0u, heads, nkv, seq_k, D, k_stride, bhsd);
+    uint k_rs = qkv_kv_offset(bi, hi, 1u, heads, nkv, seq_k, D, k_stride, bhsd) - k_base;
+    uint v_base = qkv_v_offset(bi, hi, 0u, heads, nkv, seq_k, D, k_stride, bhsd);
+    uint v_rs = qkv_v_offset(bi, hi, 1u, heads, nkv, seq_k, D, k_stride, bhsd) - v_base;
+    uint o_base = qkv_out_offset(bi, hi, 0u, heads, seq_q, D, q_stride, bhsd);
+    uint o_rs = qkv_out_offset(bi, hi, 1u, heads, seq_q, D, q_stride, bhsd) - o_base;
+    constexpr uint D4 = D / 4u;
+    threadgroup float4* KV4 = (threadgroup float4*)KV_tg;
+
+    // A lane holds row fm, columns fn and fn + 1 of each 8x8 fragment.
+    uint qid = lane / 4u;
+    uint fm = (qid & 4u) + ((lane / 2u) % 4u);
+    uint fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
+    uint my_q = q_start + sgid * 8u + fm;
+    bool my_qok = my_q < seq_q;
+    simdgroup_float8x8 qf[ND];
+    simdgroup_float8x8 of[ND];
+    for (uint d = 0; d < ND; ++d) {
+        float2 x = my_qok ? *((device const float2*)(Q + q_base + my_q * q_rs + d * 8u + fn)) : float2(0.0f);
+        qf[d].thread_elements()[0] = x.x;
+        qf[d].thread_elements()[1] = x.y;
+        of[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    float m_r[8];
+    float l_r[8];
+    for (uint r = 0; r < 8u; ++r) { m_r[r] = -1e30f; l_r[r] = 0.0f; }
+    // Padding-mask tiles masked entirely are skipped when any key is live
+    // (exact; see `sdpa_prefill_fa2`).
+    bool any_live = false;
+    if (mask_kind == 2u) {
+        for (uint kp = tid; kp < seq_k; kp += NT) any_live |= M[bi * k_stride + kp] >= 0.5f;
+        any_live = simd_any(any_live);
+        if (lane == 0u) live_tg[sgid] = any_live ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool skip_masked = false;
+    if (mask_kind == 2u) {
+        for (uint g = 0; g < SG; ++g) skip_masked |= live_tg[g] != 0u;
+    }
+
+    uint kt_end = seq_k;
+    if (mask_kind == 1u) kt_end = min(seq_k, q_off + q_start + BQ);
+    threadgroup float* Ssg = S_tg + sgid * 8u * BK;
+
+    for (uint kt = 0; kt < kt_end; kt += BK) {
+        // Uniform across the threadgroup: every simdgroup reads the same keys.
+        if (skip_masked && !simd_any(kt + lane < seq_k && M[bi * k_stride + kt + lane] >= 0.5f)) continue;
+        for (uint i = tid; i < BK * D4; i += NT) {
+            uint ki = i / D4, d4 = i % D4;
+            uint pos = kt + ki;
+            KV4[i] = (pos < seq_k)
+                ? *((device const float4*)(K + k_base + pos * k_rs) + d4)
+                : float4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Four independent accumulator chains (one per key block).
+        simdgroup_float8x8 acc[BK / 8u];
+        for (uint n = 0; n < BK / 8u; ++n) acc[n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0; d < ND; ++d) {
+            for (uint n = 0; n < BK / 8u; ++n) {
+                simdgroup_float8x8 kb;
+                simdgroup_load(kb, KV_tg + n * 8u * D + d * 8u, D, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[n], qf[d], kb, acc[n]);
+            }
+        }
+        for (uint n = 0; n < BK / 8u; ++n) simdgroup_store(acc[n], Ssg + n * 8u, BK);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < BK * D4; i += NT) {
+            uint ki = i / D4, d4 = i % D4;
+            uint pos = kt + ki;
+            KV4[i] = (pos < seq_k)
+                ? *((device const float4*)(V + v_base + pos * v_rs) + d4)
+                : float4(0.0f);
+        }
+        uint kpos = kt + lane;
+        float my_alpha = 1.0f;
+        for (uint r = 0; r < 8u; ++r) {
+            uint qpos = q_start + sgid * 8u + r;
+            float s = Ssg[r * BK + lane] * scale;
+            if (softcap_inv > 0.0f) s = precise::tanh(s * softcap_inv) * attn_softcap;
+            if (!(qpos < seq_q && kpos < seq_k)) { s = -1e9f; }
+            else if (mask_kind == 1u) { if (kpos > q_off + qpos) s = -1e9f; }
+            else if (mask_kind == 2u) { if (M[bi * k_stride + kpos] < 0.5f) s = -1e9f; }
+            else if (mask_kind == 3u) { s += M[((bi * heads + hi) * seq_q + qpos) * seq_k + kpos]; }
+            else if (mask_kind == 4u) { uint hp = q_off + qpos; uint lo = hp > window ? hp - window : 0u; if (kpos < lo || kpos > hp) s = -1e9f; }
+            float m_new = max(m_r[r], simd_max(s));
+            float p = exp(s - m_new);
+            float alpha = exp(m_r[r] - m_new);
+            l_r[r] = l_r[r] * alpha + simd_sum(p);
+            m_r[r] = m_new;
+            Ssg[r * BK + lane] = p;
+            if (r == fm) my_alpha = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Online rescale, elementwise: this lane's elements are all row fm.
+        for (uint d = 0; d < ND; ++d) {
+            of[d].thread_elements()[0] *= my_alpha;
+            of[d].thread_elements()[1] *= my_alpha;
+        }
+        for (uint kk = 0; kk < BK / 8u; ++kk) {
+            simdgroup_float8x8 pa;
+            simdgroup_load(pa, Ssg + kk * 8u, BK);
+            for (uint d = 0; d < ND; ++d) {
+                simdgroup_float8x8 vb;
+                simdgroup_load(vb, KV_tg + kk * 8u * D + d * 8u, D);
+                simdgroup_multiply_accumulate(of[d], pa, vb, of[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float my_l = 0.0f;
+    for (uint r = 0; r < 8u; ++r) if (r == fm) my_l = l_r[r];
+    if (my_qok) {
+        float inv = (my_l > 0.0f) ? (1.0f / my_l) : 0.0f;
+        for (uint d = 0; d < ND; ++d) {
+            float2 o = float2(of[d].thread_elements()[0], of[d].thread_elements()[1]) * inv;
+            *((device float2*)(OUT + o_base + my_q * o_rs + d * 8u + fn)) = o;
+        }
+    }
+}"####;
+
+/// The head_dim 64, 80, 96 and 128 f32 prefill attention (`sdpa_prefill_fa2m`), laid
+/// out as MLX's f32 steel attention is on this class of GPU: 4 simdgroups of 8
+/// query rows, Q staged once in threadgroup memory, 16-key tiles, and the
+/// scores, softmax and probabilities held in registers and fed to the PV
+/// multiply as the A operand. Every lane loads its own fragment elements (row
+/// `fm`, columns `fn`, `fn + 1`) from padded rows, and the loops over
+/// fragments are fully unrolled; without the unrolling the same kernel ran
+/// 1.5x slower than `sdpa_prefill_fa2w`, with it 1.4-1.5x faster
+/// (`metal_prefill_fa2_parity`). K is stored row-major like V (the transposed
+/// store was slower), full tiles load through per-thread pointers with no
+/// bounds checks, and full tiles that need no mask (no mask, every key live
+/// under a padding mask, or below the causal diagonal) skip the per-score
+/// checks; with those, 30 ms became 19-20 ms at 2x24 heads of 1664 tokens,
+/// against 15-16 ms for MLX's kernel on the same buffers, and head_dim 64 runs
+/// 1.5-1.7x FA2 (`examples/prefill_attention_bench.rs`). Same arguments,
+/// masks and layouts as FA2, with one difference: keys past `seq_k` get
+/// weight 0 rather than the masked score, so a row with every key masked
+/// averages V over the `seq_k` keys, as the CPU backend does, not over the
+/// padded tile. The grid is 32 rows and 128 threads per threadgroup. At
+/// head_dim 80 and 96 a row is not a whole number of per-thread float4 loads,
+/// so full tiles load as a flat float4 index; these head dims had run on the
+/// 8-row `sdpa_prefill_fa`, 18-40x slower.
+const SDPA_PREFILL_FA2M_TMPL: &str = r####"[[max_total_threads_per_threadgroup(128)]]
+kernel void __NAME__(
+    device const float* arena_q   [[buffer(0)]],
+    device const float* arena_k   [[buffer(1)]],
+    device const float* arena_v   [[buffer(2)]],
+    device const float* arena_m   [[buffer(3)]],
+    device float*       arena_o   [[buffer(4)]],
+    constant uint& batch       [[buffer(5)]],
+    constant uint& seq_q       [[buffer(6)]],
+    constant uint& heads       [[buffer(7)]],
+    constant uint& head_dim    [[buffer(8)]],
+    constant uint& q_stride    [[buffer(9)]],
+    constant uint& mask_kind_arg [[buffer(10)]],
+    constant uint& seq_k       [[buffer(11)]],
+    constant uint& k_stride    [[buffer(12)]],
+    constant uint& bhsd        [[buffer(13)]],
+    constant uint& window      [[buffer(14)]],
+    constant float& score_scale  [[buffer(15)]],
+    constant float& attn_softcap [[buffer(16)]],
+    constant SdpaOffsets& byte_offs [[buffer(17)]],
+    uint3 tgid  [[threadgroup_position_in_grid]],
+    uint3 tid3  [[thread_position_in_threadgroup]],
+    uint sgid   [[simdgroup_index_in_threadgroup]],
+    uint lane   [[thread_index_in_simdgroup]]
+) {
+    constexpr uint D = __D__u;
+    constexpr uint ND = D / 8u;
+    constexpr uint D4 = D / 4u;
+    constexpr uint SG = 4u;            // simdgroups, 8 query rows each
+    constexpr uint BQ = 8u * SG;
+    constexpr uint BK = 16u;
+    constexpr uint NT = 32u * SG;
+    constexpr uint LDQ = D + 4u;       // padded row strides
+    constexpr uint LDV = D + 4u;
+    // Rows per load pass (each thread moves one float4 per row) and passes,
+    // when a row's float4s divide the threads (head_dim 64, 128); otherwise
+    // (80, 96) full tiles load NL float4s per thread at stride NT.
+    constexpr bool ROWWISE = NT % D4 == 0u;
+    constexpr uint RS = ROWWISE ? NT / D4 : 1u;
+    constexpr uint LR = ROWWISE ? BK / RS : 1u;
+    constexpr uint NL = (BK * D4 + NT - 1u) / NT;
+    threadgroup float Q_tg[BQ * LDQ];
+    threadgroup float KV_tg[BK * LDV]; // the K tile [BK][LDV], then the V tile
+    threadgroup uint live_tg[SG];
+
+    uint tid = tid3.x;
+    uint q_start = tgid.x * BQ;
+    uint hi = tgid.y;
+    uint bi = tgid.z;
+    if (bi >= batch) return;
+    device const float* Q = (device const float*)((device const char*)arena_q + byte_offs.q);
+    device const float* K = (device const float*)((device const char*)arena_k + byte_offs.k);
+    device const float* V = (device const float*)((device const char*)arena_v + byte_offs.v);
+    device const float* M = (device const float*)((device const char*)arena_m + byte_offs.m);
+    device float* OUT     = (device float*)((device char*)arena_o + byte_offs.o);
+    uint nkv = byte_offs.kv_heads;
+    float scale = (score_scale > 0.0f) ? score_scale : rsqrt(float(D));
+__MASK_DECL__
+    uint q_off = seq_k - seq_q;
+    // Row bases and strides, so the tile loops do no per-element index math
+    // (`qkv_kv_offset` divides by the GQA group on every call).
+    uint q_base = qkv_q_offset(bi, hi, 0u, heads, seq_q, D, q_stride, bhsd);
+    uint q_rs = qkv_q_offset(bi, hi, 1u, heads, seq_q, D, q_stride, bhsd) - q_base;
+    uint k_base = qkv_kv_offset(bi, hi, 0u, heads, nkv, seq_k, D, k_stride, bhsd);
+    uint k_rs = qkv_kv_offset(bi, hi, 1u, heads, nkv, seq_k, D, k_stride, bhsd) - k_base;
+    uint v_base = qkv_v_offset(bi, hi, 0u, heads, nkv, seq_k, D, k_stride, bhsd);
+    uint v_rs = qkv_v_offset(bi, hi, 1u, heads, nkv, seq_k, D, k_stride, bhsd) - v_base;
+    uint o_base = qkv_out_offset(bi, hi, 0u, heads, seq_q, D, q_stride, bhsd);
+    uint o_rs = qkv_out_offset(bi, hi, 1u, heads, seq_q, D, q_stride, bhsd) - o_base;
+
+    // A lane holds row fm, columns fn and fn + 1 of each 8x8 fragment; the
+    // lanes of a row differ in lane bits 0 and 3.
+    uint qid = lane / 4u;
+    uint fm = (qid & 4u) + ((lane / 2u) % 4u);
+    uint fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
+    uint my_q = q_start + sgid * 8u + fm;
+    bool my_qok = my_q < seq_q;
+
+    for (uint i = tid; i < BQ * D4; i += NT) {
+        uint qi = i / D4, d4 = i % D4;
+        uint pos = q_start + qi;
+        *((threadgroup float4*)(Q_tg + qi * LDQ) + d4) = (pos < seq_q)
+            ? *((device const float4*)(Q + q_base + pos * q_rs) + d4)
+            : float4(0.0f);
+    }
+    simdgroup_float8x8 of[ND];
+    for (uint d = 0; d < ND; ++d) of[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    bool any_live = false;
+    if (mask_kind == 2u) {
+        for (uint kp = tid; kp < seq_k; kp += NT) any_live |= M[bi * k_stride + kp] >= 0.5f;
+        any_live = simd_any(any_live);
+        if (lane == 0u) live_tg[sgid] = any_live ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool skip_masked = false;
+    if (mask_kind == 2u) {
+        for (uint g = 0; g < SG; ++g) skip_masked |= live_tg[g] != 0u;
+    }
+    uint kt_end = seq_k;
+    if (mask_kind == 1u) kt_end = min(seq_k, q_off + q_start + BQ);
+    threadgroup const float* Qrow = Q_tg + (sgid * 8u + fm) * LDQ + fn;
+    uint qpos = q_start + sgid * 8u + fm;
+    // Full tiles load with no bounds checks through per-thread pointers.
+    uint k_rs4 = k_rs / 4u, v_rs4 = v_rs / 4u;
+    device const float4* Kp = (device const float4*)(K + k_base + (tid / D4) * k_rs) + tid % D4;
+    device const float4* Vp = (device const float4*)(V + v_base + (tid / D4) * v_rs) + tid % D4;
+    threadgroup float4* KVd = (threadgroup float4*)(KV_tg + (tid / D4) * LDV) + tid % D4;
+
+    for (uint kt = 0; kt < kt_end; kt += BK) {
+        bool full = kt + BK <= seq_k;
+        // Padding mask: skip a tile with no live key; a tile whose keys are
+        // all live needs no per-score mask check.
+        bool all_live = false;
+        if (mask_kind == 2u) {
+            bool live = lane < BK && kt + lane < seq_k && M[bi * k_stride + kt + lane] >= 0.5f;
+            if (skip_masked && !simd_any(live)) continue;
+            all_live = simd_all(lane >= BK || live);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (full && ROWWISE) {
+            device const float4* src = Kp + kt * k_rs4;
+            float4 x[LR];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < LR; ++r) x[r] = src[r * RS * k_rs4];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < LR; ++r) KVd[r * RS * (LDV / 4u)] = x[r];
+        } else if (full) {
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < NL; ++r) {
+                uint i = tid + r * NT;
+                if (BK * D4 % NT == 0u || i < BK * D4) {
+                    uint ki = i / D4, d4 = i % D4;
+                    *((threadgroup float4*)(KV_tg + ki * LDV) + d4) =
+                        *((device const float4*)(K + k_base + (kt + ki) * k_rs) + d4);
+                }
+            }
+        } else {
+            for (uint i = tid; i < BK * D4; i += NT) {
+                uint ki = i / D4, d4 = i % D4;
+                uint pos = kt + ki;
+                *((threadgroup float4*)(KV_tg + ki * LDV) + d4) = (pos < seq_k)
+                    ? *((device const float4*)(K + k_base + pos * k_rs) + d4) : float4(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 sf[BK / 8u];
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < BK / 8u; ++j) sf[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (uint d = 0; d < ND; ++d) {
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_float8x8 qa;
+            float2 qx = *(threadgroup const float2*)(Qrow + d * 8u);
+            qa.thread_elements()[0] = qx.x;
+            qa.thread_elements()[1] = qx.y;
+            // B(d, k) = K[k][d]: row fm of the fragment is head dim d * 8 + fm.
+            threadgroup const float* kr = KV_tg + fn * LDV + d * 8u + fm;
+            simdgroup_float8x8 kb[BK / 8u];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < BK / 8u; ++j) {
+                kb[j].thread_elements()[0] = kr[j * 8u * LDV];
+                kb[j].thread_elements()[1] = kr[j * 8u * LDV + LDV];
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < BK / 8u; ++j) simdgroup_multiply_accumulate(sf[j], qa, kb[j], sf[j]);
+        }
+        // Scores in registers, in log2 units for exp2: scale, softcap, masks.
+        // Masked scores become -1e9 and keys past seq_k -1e30, so those get
+        // weight 0 even in a row whose every key is masked. A full tile with
+        // no mask, all keys live, or wholly below the causal diagonal skips
+        // the checks (the branch is uniform across the threadgroup).
+        float sv[2u * (BK / 8u)];
+        float mx = -1e30f;
+        bool plain = full && q_start + BQ <= seq_q
+            && (mask_kind == 0u || all_live
+                || (mask_kind == 1u && kt + BK <= q_off + q_start + 1u));
+        if (plain) {
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < BK / 8u; ++j) {
+                _Pragma("clang loop unroll(full)")
+                for (uint e = 0; e < 2u; ++e) {
+                    float s = sf[j].thread_elements()[e] * scale;
+                    if (softcap_inv > 0.0f) s = precise::tanh(s * softcap_inv) * attn_softcap;
+                    s *= M_LOG2E_F;
+                    sv[2u * j + e] = s;
+                    mx = max(mx, s);
+                }
+            }
+        } else {
+            for (uint j = 0; j < BK / 8u; ++j) {
+                for (uint e = 0; e < 2u; ++e) {
+                    uint kpos = kt + j * 8u + fn + e;
+                    float s = sf[j].thread_elements()[e] * scale;
+                    if (softcap_inv > 0.0f) s = precise::tanh(s * softcap_inv) * attn_softcap;
+                    if (!(qpos < seq_q)) { s = -1e9f; }
+                    else if (mask_kind == 1u) { if (kpos > q_off + qpos) s = -1e9f; }
+                    else if (mask_kind == 2u) { if (kpos < seq_k && M[bi * k_stride + kpos] < 0.5f) s = -1e9f; }
+                    else if (mask_kind == 3u) { if (kpos < seq_k) s += M[((bi * heads + hi) * seq_q + qpos) * seq_k + kpos]; }
+                    else if (mask_kind == 4u) { uint hp = q_off + qpos; uint lo = hp > window ? hp - window : 0u; if (kpos < lo || kpos > hp) s = -1e9f; }
+                    s = (kpos < seq_k) ? s * M_LOG2E_F : -1e30f;
+                    sv[2u * j + e] = s;
+                    mx = max(mx, s);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (full && ROWWISE) {
+            device const float4* src = Vp + kt * v_rs4;
+            float4 x[LR];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < LR; ++r) x[r] = src[r * RS * v_rs4];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < LR; ++r) KVd[r * RS * (LDV / 4u)] = x[r];
+        } else if (full) {
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < NL; ++r) {
+                uint i = tid + r * NT;
+                if (BK * D4 % NT == 0u || i < BK * D4) {
+                    uint ki = i / D4, d4 = i % D4;
+                    *((threadgroup float4*)(KV_tg + ki * LDV) + d4) =
+                        *((device const float4*)(V + v_base + (kt + ki) * v_rs) + d4);
+                }
+            }
+        } else {
+            for (uint i = tid; i < BK * D4; i += NT) {
+                uint ki = i / D4, d4 = i % D4;
+                uint pos = kt + ki;
+                *((threadgroup float4*)(KV_tg + ki * LDV) + d4) = (pos < seq_k)
+                    ? *((device const float4*)(V + v_base + pos * v_rs) + d4) : float4(0.0f);
+            }
+        }
+        mx = max(mx, simd_shuffle_xor(mx, 1u));
+        mx = max(mx, simd_shuffle_xor(mx, 8u));
+        float m_new = max(m_run, mx);
+        float alpha = exp2(m_run - m_new);
+        float ps = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < BK / 8u; ++j) {
+            _Pragma("clang loop unroll(full)")
+            for (uint e = 0; e < 2u; ++e) {
+                float p = exp2(sv[2u * j + e] - m_new);
+                sf[j].thread_elements()[e] = p;
+                ps += p;
+            }
+        }
+        ps += simd_shuffle_xor(ps, 1u);
+        ps += simd_shuffle_xor(ps, 8u);
+        l_run = l_run * alpha + ps;
+        m_run = m_new;
+        _Pragma("clang loop unroll(full)")
+        for (uint d = 0; d < ND; ++d) {
+            of[d].thread_elements()[0] *= alpha;
+            of[d].thread_elements()[1] *= alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (uint d = 0; d < ND; ++d) {
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < BK / 8u; ++j) {
+                threadgroup const float* vr = KV_tg + (j * 8u + fm) * LDV + d * 8u + fn;
+                simdgroup_barrier(mem_flags::mem_none);
+                simdgroup_float8x8 vb;
+                float2 vx = *(threadgroup const float2*)vr;
+                vb.thread_elements()[0] = vx.x;
+                vb.thread_elements()[1] = vx.y;
+                simdgroup_barrier(mem_flags::mem_none);
+                simdgroup_multiply_accumulate(of[d], sf[j], vb, of[d]);
+            }
+        }
+    }
+
+    if (my_qok) {
+        float inv = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        for (uint d = 0; d < ND; ++d) {
+            float2 o = float2(of[d].thread_elements()[0], of[d].thread_elements()[1]) * inv;
+            *((device float2*)(OUT + o_base + my_q * o_rs + d * 8u + fn)) = o;
+        }
+    }
+}"####;
+
+/// Every `sdpa_prefill_fa2m` instance: per head dim (64, 80, 96, 128), the
+/// general kernel, which reads the mask kind and softcap at run time, and
+/// kernels for no mask, causal and padding masks without a softcap
+/// (`_m0`, `_m1`, `_m2`), whose other mask paths compile away. At head_dim 128
+/// that takes the GPU code from 14 KB to 7 KB for no mask and runs 4-20%
+/// faster (largest under the padding mask: 125 against 141 ms at 4680 x 20280
+/// tokens); MLX builds one pipeline per mask setting the same way (function
+/// constants).
+fn fa2m_kernels() -> String {
+    let general = "    uint mask_kind = mask_kind_arg;\n    \
+                   float softcap_inv = (attn_softcap > 0.0f) ? (1.0f / attn_softcap) : 0.0f;";
+    let mut out = String::new();
+    for d in FA2M_HEAD_DIMS {
+        for (suffix, decl) in [
+            ("", general.to_string()),
+            ("_m0", fa2m_fixed_mask(0)),
+            ("_m1", fa2m_fixed_mask(1)),
+            ("_m2", fa2m_fixed_mask(2)),
+        ] {
+            out += &SDPA_PREFILL_FA2M_TMPL
+                .replace("__NAME__", &format!("sdpa_prefill_fa2m_d{d}{suffix}"))
+                .replace("__D__", &d.to_string())
+                .replace("__MASK_DECL__", &decl);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn fa2m_fixed_mask(kind: u32) -> String {
+    format!(
+        "    (void)mask_kind_arg;\n    constexpr uint mask_kind = {kind}u;\n    \
+         constexpr float softcap_inv = 0.0f;"
+    )
+}
+
+/// Head dims with `sdpa_prefill_fa2m` instances; `Kernels::sdpa_prefill_fa2m`
+/// is indexed by position here, then by mask setting (general, no mask,
+/// causal, padding).
+pub(crate) const FA2M_HEAD_DIMS: [u32; 4] = [64, 80, 96, 128];
 
 /// `sdpa_prefill_fa2_d64` with K and V in separate threadgroup tiles loaded
 /// together, so a 32-key step needs two threadgroup barriers instead of four
@@ -15243,7 +15789,7 @@ pub fn msl_source() -> String {
         .replace(
             "// @@RLX_SDPA_DECODE_M1@@",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 SDPA_PREFILL_HD256,
                 sdpa_decode_m1_variant!("sdpa_decode_m1", "float"),
                 sdpa_decode_m1_variant!("sdpa_decode_m1_f16kv", "half"),
@@ -15301,6 +15847,15 @@ pub fn msl_source() -> String {
                 SDPA_PREFILL_FA2_TMPL
                     .replace("__NAME__", "sdpa_prefill_fa2_d64")
                     .replace("__D__", "64"),
+                SDPA_PREFILL_FA2W_TMPL
+                    .replace("__NAME__", "sdpa_prefill_fa2w4_d128")
+                    .replace("__D__", "128")
+                    .replace("__SG__", "4"),
+                SDPA_PREFILL_FA2W_TMPL
+                    .replace("__NAME__", "sdpa_prefill_fa2w8_d128")
+                    .replace("__D__", "128")
+                    .replace("__SG__", "8"),
+                fa2m_kernels(),
                 SDPA_PREFILL_FA3_D64_TMPL
                     .replace("__NAME__", "sdpa_prefill_fa3_d64")
                     .replace("__BQ__", "32"),
@@ -15496,6 +16051,10 @@ pub struct Kernels {
     pub sdpa_prefill_fa_mma: ComputePipelineState,
     pub sdpa_prefill_fa2_d128: ComputePipelineState,
     pub sdpa_prefill_fa2_d64: ComputePipelineState,
+    pub sdpa_prefill_fa2w4_d128: ComputePipelineState,
+    pub sdpa_prefill_fa2w8_d128: ComputePipelineState,
+    /// `[head dim (FA2M_HEAD_DIMS)][general, no mask, causal, padding]`.
+    pub sdpa_prefill_fa2m: [[ComputePipelineState; 4]; 4],
     pub sdpa_prefill_fa3_d64: ComputePipelineState,
     pub sdpa_prefill_fa3_d64_q64: ComputePipelineState,
     pub sdpa_fa_f32: ComputePipelineState,
@@ -16381,6 +16940,11 @@ impl Kernels {
             sdpa_prefill_fa_mma: pipeline("sdpa_prefill_fa_mma"),
             sdpa_prefill_fa2_d128: pipeline("sdpa_prefill_fa2_d128"),
             sdpa_prefill_fa2_d64: pipeline("sdpa_prefill_fa2_d64"),
+            sdpa_prefill_fa2w4_d128: pipeline("sdpa_prefill_fa2w4_d128"),
+            sdpa_prefill_fa2w8_d128: pipeline("sdpa_prefill_fa2w8_d128"),
+            sdpa_prefill_fa2m: FA2M_HEAD_DIMS.map(|d| {
+                ["", "_m0", "_m1", "_m2"].map(|m| pipeline(&format!("sdpa_prefill_fa2m_d{d}{m}")))
+            }),
             sdpa_prefill_fa3_d64: pipeline("sdpa_prefill_fa3_d64"),
             sdpa_prefill_fa3_d64_q64: pipeline("sdpa_prefill_fa3_d64_q64"),
             sdpa_fa_f32: pipeline("sdpa_fa_f32"),
