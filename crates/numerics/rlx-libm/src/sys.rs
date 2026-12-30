@@ -38,6 +38,29 @@ pub fn sym(name: &CStr) -> usize {
     p as usize
 }
 
+/// Whether the platform libm is a glibc older than `major.minor`, from before
+/// it had the functions rlx-libm follows: nothing to compare with then.
+pub fn glibc_before(major: u32, minor: u32) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `gnu_get_libc_version` has this C signature and returns a
+        // static NUL-terminated string.
+        let version = unsafe {
+            let f: unsafe extern "C" fn() -> *const c_char =
+                core::mem::transmute(sym(c"gnu_get_libc_version"));
+            CStr::from_ptr(f()).to_string_lossy()
+        };
+        let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        let have = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        if have < (major, minor) {
+            eprintln!("SKIP: glibc {version} is older than {major}.{minor}");
+            return true;
+        }
+    }
+    let _ = (major, minor);
+    false
+}
+
 macro_rules! sys_fns {
     ($($name:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {$(
         #[doc = concat!("The platform's `", stringify!($name), "`.")]

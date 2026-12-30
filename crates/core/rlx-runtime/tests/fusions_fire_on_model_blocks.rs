@@ -208,6 +208,25 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// The registered backends that take fused ops. The XDNA NPU has a kernel per
+/// plain op and claims no fused kind, so nothing may fuse for it.
+fn fusing_devices() -> Vec<Device> {
+    let mut devices = registered_devices();
+    devices.retain(|&d| {
+        let fuses = d != Device::Xdna;
+        if !fuses && let Some(b) = backend_for(d) {
+            let claimed = b.supported_ops().iter().map(|k| format!("{k:?}"));
+            let fused: Vec<_> = claimed.filter(|k| k.starts_with("Fused")).collect();
+            assert!(
+                fused.is_empty(),
+                "{d:?} claims {fused:?}: check it here too"
+            );
+        }
+        fuses
+    });
+    devices
+}
+
 fn compiled(device: Device, g: &Graph, options: &CompileOptions) -> Counts {
     let r = compile_graph_stages(device, g.clone(), options);
     counts(r.lir.mir.as_graph())
@@ -215,7 +234,7 @@ fn compiled(device: Device, g: &Graph, options: &CompileOptions) -> Counts {
 
 #[test]
 fn block_fusions_fire_on_every_device() {
-    let devices = registered_devices();
+    let devices = fusing_devices();
     assert!(!devices.is_empty(), "no backend registered");
     let mut failures = Vec::new();
     for case in CASES {
@@ -282,7 +301,7 @@ fn fuse_entry_matches_runtime_compile() {
     // runtime builds FusedSwiGLU) and to options that kept regions CUDA unfuses.
     for case in CASES {
         let g = (case.build)();
-        for device in registered_devices() {
+        for device in fusing_devices() {
             let via_fuse = counts(&fuse(g.clone(), fusion_target_for(device)));
             let via_runtime = compiled(device, &g, &CompileOptions::default());
             assert_eq!(

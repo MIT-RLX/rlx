@@ -16,8 +16,7 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn arena(slots: &[(u32, usize, usize)]) -> Option<Arena> {
-    if !rlx_metal::is_available() {
-        eprintln!("skip: no Metal device");
+    if rlx_ir::env::skip_unless_device("metal", true, rlx_metal::is_available()) {
         return None;
     }
     let assignments = slots
@@ -112,8 +111,7 @@ fn planned_slots_still_round_trip() {
 /// `bytes_per_elem` × its logical element count (2 = packed BF16/F16,
 /// 4 = widened). The last slot ends exactly at the end of the buffer.
 fn graph_arena(nodes: &[(usize, DType)], bytes_per_elem: usize) -> Option<(Arena, Vec<NodeId>)> {
-    if !rlx_metal::is_available() {
-        eprintln!("skip: no Metal device");
+    if rlx_ir::env::skip_unless_device("metal", true, rlx_metal::is_available()) {
         return None;
     }
     let mut g = Graph::new("arena_edges");

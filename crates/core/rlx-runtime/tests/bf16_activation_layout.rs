@@ -37,7 +37,9 @@ fn devices() -> Vec<Device> {
     #[cfg(feature = "mlx")]
     v.push(Device::Mlx);
     #[cfg(feature = "gpu")]
-    v.push(Device::Gpu);
+    if !rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        v.push(Device::Gpu);
+    }
     v
 }
 

@@ -7337,6 +7337,15 @@
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
+        name: "RLX_RUN_ID",
+        group: "runtime",
+        summary: "Name of this distributed run, the same on every rank: a mesh then turns away processes left over from another run",
+        kind: EnvKind::String,
+        stability: EnvStability::Public,
+        aliases: &[],
+        layer: EnvLayer::Runtime,
+    },
+    EnvVarEntry {
         name: "RLX_MESH_REVERSE",
         group: "runtime",
         summary: "Rank pairs (`0-3,0-4`) whose mesh connection the higher rank opens, for one that accepts none on its link (an iPad over USB-C); same on every rank",

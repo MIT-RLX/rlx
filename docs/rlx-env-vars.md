@@ -13,7 +13,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 877  
+**Registered names:** 880  
 **Unregistered mentions (migration leftovers):** 147
 
 ## Groups
@@ -29,14 +29,14 @@ semantics. Curated Public list: `just env-catalog`.
 - [gpu](#gpu) — 9
 - [gpu-host](#gpu-host) — 1
 - [metal](#metal) — 232
-- [misc](#misc) — 117
+- [misc](#misc) — 119
 - [mlx](#mlx) — 32
 - [oneapi](#oneapi) — 5
 - [onnx](#onnx) — 6
 - [qnn](#qnn) — 1
 - [quant](#quant) — 1
 - [rocm](#rocm) — 43
-- [runtime](#runtime) — 29
+- [runtime](#runtime) — 30
 - [tpu](#tpu) — 4
 - [vulkan](#vulkan) — 30
 - [webgl](#webgl) — 3
@@ -836,6 +836,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_PROFILE` | Public | String | Runtime | Comma list of profiles (debug, nans, parity, deterministic, ci, or [profile.NAME] from RLX_CONFIG); later wins |
 | `RLX_PROGRAM_LOG` | Public | Bool | Runtime | Print package-program (WASM) stdout/stderr |
 | `RLX_REPRODUCIBLE` | Public | Bool | Runtime | Fixed device and kernel choices instead of host-dependent ones (see rlx_ir::reproducible) |
+| `RLX_RUN_ID` | Public | String | Runtime | Name of this distributed run, the same on every rank: a mesh then turns away processes left over from another run |
 | `RLX_STAGE_KEEP_WARM` | Public | Bool | Runtime | A distributed worker keeps its device busy with a small matmul while its stage waits for the next request, so an integrated GPU does not power down between requests (opt-in; costs power) |
 | `RLX_STAGE_PROFILE` | Internal | Bool | Runtime | Distributed inference stages print where a step's time goes (state in, run, state out), every 16 steps |
 | `RLX_TRACE` | Public | String | Runtime | Comma list: each token T sets RLX_T_TRACE (e.g. metal,gguf) |

@@ -262,7 +262,7 @@ fn python_repr(v: &JsonValue) -> String {
             out.push(quote);
             out
         }
-        JsonValue::Number(n) => n.to_string(),
+        JsonValue::Number(n) => python_number(n),
         JsonValue::Bool(true) => "True".into(),
         JsonValue::Bool(false) => "False".into(),
         JsonValue::Null => "None".into(),
@@ -367,6 +367,11 @@ fn hf_generation_blocks(src: &str) -> String {
 fn build_env(source: String) -> Result<Environment<'static>> {
     let source = hf_generation_blocks(&source);
     let mut env = Environment::new();
+    // transformers renders chat templates with these two options.
+    env.set_trim_blocks(true);
+    env.set_lstrip_blocks(true);
+    // MiniJinja calls `none` iterable; jinja2 does not.
+    env.add_test("iterable", |v: &Value| !v.is_none() && v.try_iter().is_ok());
     // HF templates occasionally call `raise_exception(msg)` for invariant
     // checks (e.g. "system must come first"). Wire it to a Jinja error.
     env.add_function(
@@ -403,34 +408,25 @@ fn build_env(source: String) -> Result<Environment<'static>> {
             // rather than positionally — taking it as `Option<usize>` makes
             // minijinja try to convert the whole kwargs map and the render dies.
             let indent: Option<usize> = kwargs.get("indent").ok();
-            // HF's `tojson` takes Python's `ensure_ascii` (its environment
-            // defaults it to false, which is what serde_json writes); true
-            // escapes every non-ASCII char as `\uXXXX`.
+            // The other options of transformers' `tojson`, with its defaults.
             let ensure_ascii: bool = kwargs.get("ensure_ascii").unwrap_or(false);
+            let sort_keys: bool = kwargs.get("sort_keys").unwrap_or(false);
+            let separators: Option<Vec<String>> = kwargs.get("separators").ok();
             kwargs.assert_all_used()?;
-            // A wrapped dict has to be unwrapped first: `GettableValue` exists to
-            // give templates a `.get()` method, and serializing the wrapper
-            // yields `{}` — which renders a tools block listing no tools, the
-            // exact silent-but-plausible failure this is all guarding against.
-            let json: JsonValue = match v.downcast_object_ref::<GettableValue>() {
-                Some(g) => g.0.clone(),
-                None => serde_json::to_value(&v).map_err(|e| {
-                    JinjaError::new(ErrorKind::InvalidOperation, format!("tojson: {e}"))
-                })?,
+            let (item, key) = match separators.as_deref() {
+                Some([item, key]) => (item.as_str(), key.as_str()),
+                // Python drops the space at the end of a line.
+                _ if indent.is_some() => (",", ": "),
+                _ => (", ", ": "),
             };
-            let out = match indent {
-                Some(n) if n > 0 => {
-                    let pad = vec![b' '; n];
-                    let fmt = serde_json::ser::PrettyFormatter::with_indent(&pad);
-                    let mut buf = Vec::new();
-                    let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
-                    serde::Serialize::serialize(&json, &mut ser).map_err(|e| {
-                        JinjaError::new(ErrorKind::InvalidOperation, format!("tojson: {e}"))
-                    })?;
-                    String::from_utf8(buf).unwrap_or_default()
-                }
-                _ => json.to_string(),
+            let style = JsonStyle {
+                item,
+                key,
+                indent,
+                sort_keys,
             };
+            let mut out = String::new();
+            style.write(&to_json(&v)?, 0, &mut out);
             Ok(if ensure_ascii {
                 escape_non_ascii(&out)
             } else {
@@ -438,9 +434,126 @@ fn build_env(source: String) -> Result<Environment<'static>> {
             })
         },
     );
+    // `{{ x }}` and `x | string` are Python's `str(x)`: `['a', 'b']`, `True`.
+    env.set_formatter(|out, state, value| match python_str(value)? {
+        Some(text) => out.write_str(&text).map_err(JinjaError::from),
+        None => minijinja::escape_formatter(out, state, value),
+    });
+    fn text(v: &Value) -> Result<String, JinjaError> {
+        Ok(python_str(v)?.unwrap_or_else(|| v.to_string()))
+    }
+    env.add_filter("string", |v: Value| text(&v));
+    // Gemma 4 writes `type | upper` of `["number", "null"]`.
+    env.add_filter("upper", |v: Value| text(&v).map(|s| s.to_uppercase()));
+    env.add_filter("lower", |v: Value| text(&v).map(|s| s.to_lowercase()));
     env.add_template_owned(TEMPLATE_NAME, source)
         .context("compiling chat template")?;
     Ok(env)
+}
+
+/// The JSON of a template value, with the keys in the order they were written.
+fn to_json(v: &Value) -> Result<JsonValue, JinjaError> {
+    // A wrapped dict has to be unwrapped first: `GettableValue` exists to
+    // give templates a `.get()` method, and serializing the wrapper
+    // yields `{}` — which renders a tools block listing no tools, the
+    // exact silent-but-plausible failure this is all guarding against.
+    match v.downcast_object_ref::<GettableValue>() {
+        Some(g) => Ok(g.0.clone()),
+        None => serde_json::to_value(v)
+            .map_err(|e| JinjaError::new(ErrorKind::InvalidOperation, format!("tojson: {e}"))),
+    }
+}
+
+/// Python's `str()` of a value MiniJinja prints differently; `None` for the
+/// rest (texts, integers, undefined).
+fn python_str(v: &Value) -> Result<Option<String>, JinjaError> {
+    use minijinja::value::ValueKind;
+    Ok(match v.kind() {
+        ValueKind::None | ValueKind::Bool | ValueKind::Seq | ValueKind::Map => {
+            Some(python_repr(&to_json(v)?))
+        }
+        ValueKind::Number if !v.is_integer() => f64::try_from(v.clone()).ok().map(python_float),
+        _ => None,
+    })
+}
+
+/// Python's `repr()` of a float: `1e-05` and `1e+16`, plain digits between.
+fn python_float(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf" } else { "-inf" }.into();
+    }
+    let text = format!("{x:e}");
+    let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    match exponent.parse::<i32>().unwrap_or(0) {
+        -4..16 => format!("{x:?}"),
+        e if e < 0 => format!("{digits}e-{:02}", -e),
+        e => format!("{digits}e+{e:02}"),
+    }
+}
+
+fn python_number(n: &serde_json::Number) -> String {
+    match n.as_f64() {
+        Some(x) if n.is_f64() => python_float(x),
+        _ => n.to_string(),
+    }
+}
+
+/// How Python's `json.dumps` writes: the options a template can pass.
+struct JsonStyle<'a> {
+    item: &'a str,
+    key: &'a str,
+    indent: Option<usize>,
+    sort_keys: bool,
+}
+
+impl JsonStyle<'_> {
+    fn line(&self, depth: usize, out: &mut String) {
+        if let Some(n) = self.indent {
+            out.push('\n');
+            out.extend(std::iter::repeat_n(' ', n * depth));
+        }
+    }
+
+    fn write(&self, v: &JsonValue, depth: usize, out: &mut String) {
+        match v {
+            JsonValue::Number(n) => out.push_str(&python_number(n)),
+            JsonValue::Array(items) if !items.is_empty() => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(self.item);
+                    }
+                    self.line(depth + 1, out);
+                    self.write(item, depth + 1, out);
+                }
+                self.line(depth, out);
+                out.push(']');
+            }
+            JsonValue::Object(map) if !map.is_empty() => {
+                let mut fields: Vec<_> = map.iter().collect();
+                if self.sort_keys {
+                    fields.sort_by_key(|(k, _)| k.as_str());
+                }
+                out.push('{');
+                for (i, (k, v)) in fields.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(self.item);
+                    }
+                    self.line(depth + 1, out);
+                    out.push_str(&JsonValue::from(k.as_str()).to_string());
+                    out.push_str(self.key);
+                    self.write(v, depth + 1, out);
+                }
+                self.line(depth, out);
+                out.push('}');
+            }
+            // Texts, true, false, null, [] and {} are the same in both.
+            v => out.push_str(&v.to_string()),
+        }
+    }
 }
 
 /// Python `json.dumps(ensure_ascii=True)`'s escaping: non-ASCII chars as
@@ -554,6 +667,32 @@ fn hf_string_method_callback(
     method: &str,
     args: &[Value],
 ) -> Result<Value, JinjaError> {
+    // Dicts written in the template itself (DeepSeek-V4.1) have Python's methods
+    // like those passed in, see `GettableValue`.
+    if value.kind() == minijinja::value::ValueKind::Map {
+        match (method, args) {
+            ("get", [key]) | ("get", [key, _]) => {
+                let found = value.get_item(key)?;
+                return Ok(if found.is_undefined() {
+                    args.get(1).cloned().unwrap_or(Value::from(()))
+                } else {
+                    found
+                });
+            }
+            ("items" | "keys" | "values", []) => {
+                let entries = value.try_iter()?.map(|k| {
+                    Ok(match method {
+                        "keys" => k,
+                        "values" => value.get_item(&k)?,
+                        _ => Value::from(vec![k.clone(), value.get_item(&k)?]),
+                    })
+                });
+                let entries: Result<Vec<Value>, JinjaError> = entries.collect();
+                return Ok(Value::from(entries?));
+            }
+            _ => {}
+        }
+    }
     let Some(s) = value.as_str() else {
         return Err(JinjaError::new(
             ErrorKind::UnknownMethod,
@@ -1153,6 +1292,60 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_around_blocks_is_that_of_transformers() {
+        // Expected values from jinja2 with trim_blocks and lstrip_blocks.
+        for (source, want) in [
+            ("a\n  {% if true %}\n  b\n  {% endif %}\nc", "a\n  b\nc"),
+            ("{{ '%}' }}\n{% set x = '%}' %}\n{{ x }}\n", "%}\n%}"),
+            ("a {# note's #}\nb {%- if true %}\n\nc{% endif %}", "a b\nc"),
+            ("a\n  {%+ if true %}\nb{% endif %}", "a\n  b"),
+        ] {
+            assert_eq!(render(source), want, "rendering {source:?}");
+        }
+    }
+
+    #[test]
+    fn dicts_of_the_template_have_python_dict_methods() {
+        let set = "{% set d = {'a': 1, 'b': none} %}";
+        for (source, want) in [
+            ("{{ d.get('a') }}", "1"),
+            ("{{ d.get('x') is none }}", "True"),
+            ("{{ d.get('x', 7) }}", "7"),
+            ("{{ d.get('b', 7) is none }}", "True"),
+            ("{{ d.keys() | join(',') }}", "a,b"),
+            (
+                "{% for k, v in d.items() %}{{ k }}={{ v }};{% endfor %}",
+                "a=1;b=None;",
+            ),
+            ("{% for v in {'q': 3}.values() %}{{ v }}{% endfor %}", "3"),
+        ] {
+            assert_eq!(
+                render(&format!("{set}{source}")),
+                want,
+                "rendering {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn none_is_not_iterable() {
+        // Without tools, templates see `tools = none`, and Nemotron's guard with this test.
+        for (source, want) in [
+            (
+                "{% if tools is iterable and tools | length > 0 %}y{% else %}n{% endif %}",
+                "n",
+            ),
+            ("{% if messages is iterable %}y{% else %}n{% endif %}", "y"),
+            ("{% if 'ab' is iterable %}y{% else %}n{% endif %}", "y"),
+            ("{% if {'a': 1} is iterable %}y{% else %}n{% endif %}", "y"),
+            ("{% if 3 is iterable %}y{% else %}n{% endif %}", "n"),
+            ("{% if missing is iterable %}y{% else %}n{% endif %}", "y"),
+        ] {
+            assert_eq!(render(source), want, "rendering {source}");
+        }
+    }
+
+    #[test]
     fn no_argument_string_methods_still_work() {
         for (source, want) in [
             (r#"{{ "  hi  ".strip() }}"#, "hi"),
@@ -1234,7 +1427,8 @@ mod tests {
                 ChatRenderOptions::default(),
             )
             .expect("renders");
-        assert!(out.contains("<|im_start|>user\n<tool_response>ok"), "{out}");
+        // The newline after `endif` goes away, as in transformers.
+        assert!(out.contains("<|im_start|>user<tool_response>ok"), "{out}");
         assert!(out.contains("<q=x>"), "{out}");
     }
 
@@ -1264,7 +1458,7 @@ mod tests {
             "args": {"city": "Paris", "ok": true, "none": null, "tags": ["a", "it's"]}});
         assert_eq!(
             render_one("{{ messages[0].args }}", msg),
-            r#"{'city': 'Paris', 'none': None, 'ok': True, 'tags': ['a', "it's"]}"#
+            r#"{'city': 'Paris', 'ok': True, 'none': None, 'tags': ['a', "it's"]}"#
         );
     }
 
@@ -1292,5 +1486,57 @@ mod tests {
         assert_eq!(strftime_utc("%H:%M:%S %I%p %%", t), "13:05:09 01PM %");
         assert_eq!(strftime_utc("%Y-%m-%d %a", 0), "1970-01-01 Thu");
         assert_eq!(strftime_utc("%Y-%m-%d", 951_782_400), "2000-02-29");
+    }
+
+    /// Expected texts from jinja2 with transformers' `tojson`.
+    #[test]
+    fn json_and_str_are_pythons() {
+        let msg = r#"{"role": "user", "z": 1, "a": {"y": [true, null, 1.0], "b": "é'\""},
+                      "e": [], "o": {}, "f": 1e-5, "g": 1e16, "l": ["x", "y"]}"#;
+        let msg: serde_json::Value = serde_json::from_str(msg).unwrap();
+        for (source, want) in [
+            (
+                "{{ m.a | tojson }}",
+                r#"{"y": [true, null, 1.0], "b": "é'\""}"#,
+            ),
+            (
+                "{{ [m.a, m.z] | tojson }}",
+                r#"[{"y": [true, null, 1.0], "b": "é'\""}, 1]"#,
+            ),
+            (
+                "{{ {'z': m.l, 'a': m.o} | tojson }}",
+                r#"{"z": ["x", "y"], "a": {}}"#,
+            ),
+            ("{{ m.l | tojson(indent=2) }}", "[\n  \"x\",\n  \"y\"\n]"),
+            (
+                "{{ m.a | tojson(separators=(',', ':')) }}",
+                r#"{"y":[true,null,1.0],"b":"é'\""}"#,
+            ),
+            (
+                "{{ m.a | tojson(sort_keys=true) }}",
+                r#"{"b": "é'\"", "y": [true, null, 1.0]}"#,
+            ),
+            ("{{ [m.f, m.g] | tojson }}", "[1e-05, 1e+16]"),
+            (
+                "{{ m.l }} {{ m.a }}",
+                r#"['x', 'y'] {'y': [True, None, 1.0], 'b': 'é\'"'}"#,
+            ),
+            (
+                "{{ m.l | string }}{{ true }}{{ none }}{{ m.f }}",
+                "['x', 'y']TrueNone1e-05",
+            ),
+            (
+                "{{ m.nothing }}{{ m.role | string }}{{ m.z | string }}",
+                "user1",
+            ),
+            (
+                "{{ m.l | upper }}{{ 'Ab' | upper }}{{ 'Ab' | lower }}",
+                "['X', 'Y']ABab",
+            ),
+            ("{% for k in m.a %}{{ k }}{% endfor %}", "yb"),
+        ] {
+            let source = format!("{{% set m = messages[0] %}}{source}");
+            assert_eq!(render_one(&source, msg.clone()), want, "{source}");
+        }
     }
 }

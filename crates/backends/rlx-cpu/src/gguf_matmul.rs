@@ -88,50 +88,21 @@ pub(crate) fn dequant_block(scheme: QuantScheme, block: &[u8], out: &mut [f32; Q
                 .try_into()
                 .unwrap(),
         ),
-        // IQ-family: no dedicated block-level helper, but the
-        // whole-tensor dequant works fine on a single QK_K block —
-        // pass the 256-elem slice straight through. ~Same cost as
-        // dedicated block functions, just slightly less inlinable.
-        QuantScheme::GgufIQ4XS => {
-            let v = rlx_gguf::iq_dequant::dequant_iq4_xs(block, QK_K).expect("IQ4_XS block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ2XXS => {
-            let v = rlx_gguf::iq_dequant::dequant_iq2_xxs(block, QK_K).expect("IQ2_XXS block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ2XS => {
-            let v = rlx_gguf::iq_dequant::dequant_iq2_xs(block, QK_K).expect("IQ2_XS block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ2S => {
-            let v = rlx_gguf::iq_dequant::dequant_iq2_s(block, QK_K).expect("IQ2_S block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ3XXS => {
-            let v = rlx_gguf::iq_dequant::dequant_iq3_xxs(block, QK_K).expect("IQ3_XXS block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ3S => {
-            let v = rlx_gguf::iq_dequant::dequant_iq3_s(block, QK_K).expect("IQ3_S block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ1S => {
-            let v = rlx_gguf::iq_dequant::dequant_iq1_s(block, QK_K).expect("IQ1_S block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ1M => {
-            let v = rlx_gguf::iq_dequant::dequant_iq1_m(block, QK_K).expect("IQ1_M block");
-            out.copy_from_slice(&v);
-        }
-        // 32-element block schemes that go through dequant_block need
-        // the caller to slice `out`; IQ4_NL is the only one not handled
-        // above. Mirrors the Q4_0/Q8_0 idiom.
-        QuantScheme::GgufIQ4NL => {
-            rlx_gguf::iq_dequant::dequant_iq4_nl(block, rlx_gguf::iq_dequant::QK4_NL)
-                .map(|v| out[..rlx_gguf::iq_dequant::QK4_NL].copy_from_slice(&v))
-                .expect("IQ4_NL block")
-        }
+        QuantScheme::GgufIQ4XS => rlx_gguf::iq_dequant::dequant_iq4_xs_block(block, out),
+        QuantScheme::GgufIQ2XXS => rlx_gguf::iq_dequant::dequant_iq2_xxs_block(block, out),
+        QuantScheme::GgufIQ2XS => rlx_gguf::iq_dequant::dequant_iq2_xs_block(block, out),
+        QuantScheme::GgufIQ2S => rlx_gguf::iq_dequant::dequant_iq2_s_block(block, out),
+        QuantScheme::GgufIQ3XXS => rlx_gguf::iq_dequant::dequant_iq3_xxs_block(block, out),
+        QuantScheme::GgufIQ3S => rlx_gguf::iq_dequant::dequant_iq3_s_block(block, out),
+        QuantScheme::GgufIQ1S => rlx_gguf::iq_dequant::dequant_iq1_s_block(block, out),
+        QuantScheme::GgufIQ1M => rlx_gguf::iq_dequant::dequant_iq1_m_block(block, out),
+        // 32-element block: caller slices `out`.
+        QuantScheme::GgufIQ4NL => rlx_gguf::iq_dequant::dequant_iq4_nl_block(
+            block,
+            (&mut out[..rlx_gguf::iq_dequant::QK4_NL])
+                .try_into()
+                .unwrap(),
+        ),
         // One bf16 per "block": the upper 16 bits of the f32.
         QuantScheme::GgufBF16 => {
             out[0] = f32::from_bits(u32::from(u16::from_le_bytes([block[0], block[1]])) << 16);
@@ -1123,7 +1094,8 @@ macro_rules! gguf_qk_kernels {
                         $dq(&row[b * block_bytes..(b + 1) * block_bytes], &mut blk);
                         let off = b * QK_K;
                         for (mi, a) in acc.iter_mut().enumerate() {
-                            *a += dot256(&x[mi * k + off..mi * k + off + QK_K], &blk);
+                            let xs = &x[mi * k + off..mi * k + off + QK_K];
+                            *a += block_dot(xs, &blk, || dot256(xs, &blk));
                         }
                     }
                     acc
@@ -1172,6 +1144,14 @@ gguf_qk_kernels! {
     QuantScheme::GgufQ4K => (gemv_q4k, gemm_q4k, rlx_gguf::dequant_q4_k_block),
     QuantScheme::GgufQ5K => (gemv_q5k, gemm_q5k, rlx_gguf::dequant_q5_k_block),
     QuantScheme::GgufQ6K => (gemv_q6k, gemm_q6k, rlx_gguf::dequant_q6_k_block),
+    QuantScheme::GgufIQ4XS => (gemv_iq4_xs, gemm_iq4_xs, rlx_gguf::iq_dequant::dequant_iq4_xs_block),
+    QuantScheme::GgufIQ2XXS => (gemv_iq2_xxs, gemm_iq2_xxs, rlx_gguf::iq_dequant::dequant_iq2_xxs_block),
+    QuantScheme::GgufIQ2XS => (gemv_iq2_xs, gemm_iq2_xs, rlx_gguf::iq_dequant::dequant_iq2_xs_block),
+    QuantScheme::GgufIQ2S => (gemv_iq2_s, gemm_iq2_s, rlx_gguf::iq_dequant::dequant_iq2_s_block),
+    QuantScheme::GgufIQ3XXS => (gemv_iq3_xxs, gemm_iq3_xxs, rlx_gguf::iq_dequant::dequant_iq3_xxs_block),
+    QuantScheme::GgufIQ3S => (gemv_iq3_s, gemm_iq3_s, rlx_gguf::iq_dequant::dequant_iq3_s_block),
+    QuantScheme::GgufIQ1S => (gemv_iq1_s, gemm_iq1_s, rlx_gguf::iq_dequant::dequant_iq1_s_block),
+    QuantScheme::GgufIQ1M => (gemv_iq1_m, gemm_iq1_m, rlx_gguf::iq_dequant::dequant_iq1_m_block),
 }
 
 /// Generic decode GEMV (`m == 1`) for ANY GGUF scheme with a row-aligned `k`.
@@ -2134,7 +2114,7 @@ mod tests {
                 gguf_matmul_bt_dispatch(&x, &packed, &mut out, m, k, n, scheme);
                 // Decode rounds the activation to int8 where that is opted in.
                 let int8 = cfg!(feature = "int8-gemv")
-                    || std::env::var_os("RLX_Q4K_FUSED_MIN_N").is_some();
+                    || rlx_ir::env::var_os("RLX_Q4K_FUSED_MIN_N").is_some();
                 let tol = if int8 && m == 1 { 5e-2 } else { 2e-3 };
                 for (i, got) in out.iter().enumerate() {
                     let (x, w) = (&x[i / n * k..][..k], &w[i % n * k..][..k]);

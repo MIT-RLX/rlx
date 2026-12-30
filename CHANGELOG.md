@@ -57,6 +57,10 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- **`rlx-cpu`, `rlx-gguf`: IQ1 to IQ4 matrices are multiplied 2 to 10 times faster.** Each
+  256-value block was unpacked into a new allocation, one value at a time. For 6656 × 2048,
+  6 threads, one vector: IQ2_XXS 8.4 → 0.9 ms, IQ3_XXS 7.9 → 1.0 ms, IQ4_XS 3.4 → 1.3 ms; for
+  64 vectors IQ2_XXS 12.1 → 4.5 ms. The unpacked values are the same bits.
 - `rlx-cpu`: a depthwise convolution along one axis (Conformer and codec layers)
   runs a vector at a time instead of one value per row, bit for bit the same: 256
   channels × 500 steps, kernel 31, 33.5 → 0.6 ms; 512 × 4000, kernel 7, 149 → 2.9 ms
@@ -154,6 +158,32 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- **rlx-text**: chat templates render with `trim_blocks` and `lstrip_blocks`, as
+  transformers renders them; templates with blocks on lines of their own got extra
+  spaces and newlines in the prompt. `none is iterable` is false, and dicts written
+  in a template have `.get`, `.items`, `.keys` and `.values` (DeepSeek-V4.1's template
+  did not render).
+- **rlx-text**: `tojson` keeps the keys in the order they were written and puts Python's
+  spaces after `,` and `:`; it sorted the keys and left the spaces out, so prompts with
+  tools were not those the models were trained on. It also takes `separators` and
+  `sort_keys`. Lists, dicts, `true` and `none` print as in Python (`['a']`, `True`). The
+  templates of 30 published models with tools, calls and results give the text of transformers.
+  This turns on `preserve_order` of `serde_json` for every crate built with rlx-text.
+- **rlx-arc**: parameters without an `x-order` are written with their keys sorted, as documented.
+  With `preserve_order` they came out in the order they were given.
+- **rlx-driver**: a process left over from an earlier run could take a rank's place in a mesh when
+  the real rank was the last to connect. Give every rank the same `RLX_RUN_ID`, new for each run,
+  and connections from another run are turned away; `LocalCluster` does so itself. A star's
+  coordinator now also ignores stray connections, and lets a rank that connects again replace its
+  earlier connection.
+- **rlx-rl**: with a batch above 1 the critic took one sample where its graph wanted a batch, and
+  training stopped with a wrong-length error. Q values and their gradients now have graphs for one
+  sample.
+- **rlx-fdm**: `build_grad_q_custom_fn` always gave a gradient of zero: the host's values were set
+  on a parameter inside the function's body, where they never arrived.
+- **rlx-gguf**: `header_from_path` reads through a buffer instead of a few bytes at a time.
+- **`rlx-runtime`**: on the CPU, f16 and bf16 weights whose parameter has the same type are
+  copied, not widened to f32 and narrowed again.
 - **`rlx-cpu`: large 2-D convolutions no longer fall back to the scalar loop.** One
   whose im2col buffer would be too large now runs in tiles. The autoencoder of
   Qwen-Image 2.1 decodes 512 × 512 pixels in about 10 s, where it had not finished

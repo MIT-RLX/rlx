@@ -714,8 +714,9 @@ impl GgufFile {
     /// shapes/dtypes are fully populated.
     pub fn header_from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::header_from_reader(&mut f)
+        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // The header is read a few bytes at a time.
+        Self::header_from_reader(&mut std::io::BufReader::new(f))
     }
 
     /// Header-only parse from any [`Read`] + [`Seek`] (e.g. HTTP Range

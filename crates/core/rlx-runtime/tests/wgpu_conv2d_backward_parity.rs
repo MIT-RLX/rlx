@@ -197,6 +197,9 @@ const CONV_CFGS: &[ConvCfg] = &[
 
 #[test]
 fn wgpu_conv2d_backward_input_matches_cpu() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let _gpu = common::serialize_gpu();
     let f = DType::F32;
     for c in CONV_CFGS {
@@ -229,6 +232,9 @@ fn wgpu_conv2d_backward_input_matches_cpu() {
 
 #[test]
 fn wgpu_conv2d_backward_weight_matches_cpu() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let _gpu = common::serialize_gpu();
     let f = DType::F32;
     for c in CONV_CFGS {

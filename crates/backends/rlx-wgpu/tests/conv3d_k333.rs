@@ -133,6 +133,9 @@ fn case(n: usize, c_in: usize, c_out: usize, dims: [usize; 3], biased: bool) {
 
 #[test]
 fn k333_matches_the_eight_channel_tile() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
+        return;
+    }
     for w in [1, 2, 3, 4, 5, 6, 7, 8, 9, 13] {
         case(1, 3, 8, [3, 4, w], true);
     }

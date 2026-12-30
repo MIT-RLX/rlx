@@ -238,7 +238,7 @@ fn arguments_keep_their_shape() {
         obj.starts_with("OBJ:"),
         "an object must take the tojson branch: {obj:?}"
     );
-    assert!(obj.contains("\"a\":1"), "and encode once: {obj:?}");
+    assert!(obj.contains("\"a\": 1"), "and encode once: {obj:?}");
     assert!(
         !obj.contains("\\\""),
         "no escaped quotes from double encoding: {obj:?}"

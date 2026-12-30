@@ -1011,6 +1011,9 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn log1pf_hard_cases_are_glibcs() {
+        if crate::sys::glibc_before(2, 41) {
+            return;
+        }
         for b in [
             0x3540_0003u32,
             0x3710_001b,
@@ -1041,6 +1044,9 @@ mod tests {
     #[cfg(all(unix, any(not(target_vendor = "apple"), feature = "libm")))]
     #[test]
     fn reference_tanhf_is_the_platform_tanhf() {
+        if crate::sys::glibc_before(2, 41) {
+            return;
+        }
         let mut bad = Vec::new();
         let mut i: u64 = 0;
         while i < (1u64 << 32) {
@@ -1064,6 +1070,9 @@ mod tests {
     #[cfg(all(unix, any(not(target_vendor = "apple"), feature = "libm")))]
     #[test]
     fn reference_log1pf_is_the_platform_log1pf() {
+        if crate::sys::glibc_before(2, 41) {
+            return;
+        }
         let mut bad = Vec::new();
         let mut i: u64 = 0;
         while i < (1u64 << 32) {

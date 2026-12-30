@@ -36,6 +36,13 @@ fn validate(m: &ShaderModule) {
     .unwrap_or_else(|e| panic!("{e:?}\n{}", m.wgsl));
 }
 
+/// Whether wgpu's adapter is a software one (llvmpipe, WARP).
+fn software_adapter() -> bool {
+    let instance = wgpu::Instance::default();
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .is_ok_and(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
+}
+
 /// Runs the module the way any host would: from the manifest's numbers only.
 fn run_gpu(m: &ShaderModule, inputs: &[(&str, &[f32])]) -> Option<Vec<Vec<f32>>> {
     run_gpu_sized(m, inputs, None)
@@ -508,6 +515,11 @@ fn a_small_unet_matches_with_weights_inline() {
         "arena {} floats, every tensor {every}",
         m.arena_len
     );
+    // llvmpipe takes over 15 minutes to compile that many constants.
+    if software_adapter() {
+        eprintln!("skipping the run: a software adapter");
+        return;
+    }
     let xv = ramp(c * h * w, 4);
     let Some(e) = check(
         "unet, inline weights",

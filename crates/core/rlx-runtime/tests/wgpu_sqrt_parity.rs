@@ -61,10 +61,16 @@ fn same_bits(act: Activation) {
 
 #[test]
 fn sqrt_is_correctly_rounded() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     same_bits(Activation::Sqrt);
 }
 
 #[test]
 fn rsqrt_is_one_over_a_correctly_rounded_sqrt() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     same_bits(Activation::Rsqrt);
 }

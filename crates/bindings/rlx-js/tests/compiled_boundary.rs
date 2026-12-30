@@ -24,7 +24,10 @@ const SETUP: &str = r#"
 
 #[test]
 fn describes_inputs_and_params() {
-    let out = eval(&format!("{SETUP} JSON.stringify([c.inputs(), c.params()])"));
+    // The list fixes the key order, which else follows serde_json's features.
+    let out = eval(&format!(
+        r#"{SETUP} JSON.stringify([c.inputs(), c.params()], ["dtype", "name", "shape"])"#
+    ));
     assert_eq!(
         out,
         r#"[[{"dtype":"f32","name":"tokens","shape":[2,4]}],[{"dtype":"f32","name":"w","shape":[4,3]}]]"#

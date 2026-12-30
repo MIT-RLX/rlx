@@ -160,6 +160,12 @@ impl LocalCluster {
             );
         }
 
+        // One id per launch, so that no process of an earlier one can join.
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let run = format!("{}-{started}", std::process::id());
+
         let mut children = Vec::with_capacity(self.world as usize);
         for rank in 0..self.world {
             let capture = rank == self.capture_rank;
@@ -169,6 +175,7 @@ impl LocalCluster {
                 .arg("--hostfile")
                 .arg(&hostfile)
                 .args(&self.extra_args)
+                .env("RLX_RUN_ID", &run)
                 .stdout(if capture {
                     Stdio::piped()
                 } else {

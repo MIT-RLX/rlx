@@ -368,8 +368,9 @@ mod tests {
     #[test]
     fn multi_device_split_matches_single() {
         // Second CPU-backed device so the split really compiles + runs two
-        // segments, transferring the boundary tensor through host memory.
-        alias_cpu_to(Device::Vulkan);
+        // segments, transferring the boundary tensor through host memory. DirectX:
+        // no build of ours probes for its hardware, so the alias always runs.
+        alias_cpu_to(Device::DirectX);
         let (g, _w, _b, two) = build();
         let (x, w, b) = inputs();
 
@@ -379,17 +380,17 @@ mod tests {
         let want = plain.run(&[("x", &x)]);
 
         // Put the last node (`two`) on the aliased device, the rest on CPU →
-        // two segments with a CPU→Vulkan boundary.
+        // two segments with a CPU→DirectX boundary.
         let map = DeviceMap::from_fn(&g, |node| {
             if node.id == two {
-                Device::Vulkan
+                Device::DirectX
             } else {
                 Device::Cpu
             }
         });
         let mut hx = HeteroExecutable::compile(&g, &map, &CompileOptions::new());
         assert_eq!(hx.num_segments(), 2, "expected a CPU + aliased split");
-        assert_eq!(hx.segment_devices(), vec![Device::Cpu, Device::Vulkan]);
+        assert_eq!(hx.segment_devices(), vec![Device::Cpu, Device::DirectX]);
         hx.set_param("w", &w);
         hx.set_param("b", &b);
         let got = hx.run(&[("x", &x)]);

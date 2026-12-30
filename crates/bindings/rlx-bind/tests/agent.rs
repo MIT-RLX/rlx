@@ -1086,6 +1086,8 @@ fn a_decision_runs_through_rlx_agent_and_its_workspace_server() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let built = std::process::Command::new(cargo)
         .args(["build", "-q", "-p", "rlx-agent", "--bin", "rlx-agent"])
+        // The profile this test runs from, or the binary lands elsewhere.
+        .args((!cfg!(debug_assertions)).then_some("--release"))
         .status()
         .unwrap();
     assert!(built.success());

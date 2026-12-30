@@ -248,15 +248,15 @@ pub fn build_grad_q_custom_fn(
     let mut fwd = Graph::new("fdm_grad_q_fwd");
     let _q_in = fwd.input("q", Shape::new(&[ne], DType::F64));
     let _loss_grad_in = fwd.input("loss_grad", Shape::new(&[loss_dim], DType::F64));
-    // Host fills `fdm_dq` via [`FdmMirOptimizer::set_grad_q_param`] before `Session::run`.
-    let dq = fwd.param("fdm_dq", Shape::new(&[ne], DType::F64));
-    fwd.set_outputs(vec![dq]);
+    let dq_in = fwd.input("dq", Shape::new(&[ne], DType::F64));
+    fwd.set_outputs(vec![dq_in]);
 
     let mut vjp = Graph::new("fdm_grad_q_vjp");
     let _q_in = vjp.input("q", Shape::new(&[ne], DType::F64));
     let _loss_grad_in = vjp.input("loss_grad", Shape::new(&[loss_dim], DType::F64));
+    let _dq_in = vjp.input("dq", Shape::new(&[ne], DType::F64));
     let _primal_out = vjp.input("primal_output", Shape::new(&[ne], DType::F64));
-    let _d_out = vjp.input("d_output", Shape::new(&[ne], DType::F64));
+    let d_out = vjp.input("d_output", Shape::new(&[ne], DType::F64));
     let zero_q = vjp.add_node(
         Op::Constant {
             data: 0.0f64.to_le_bytes().to_vec(),
@@ -274,9 +274,12 @@ pub fn build_grad_q_custom_fn(
         vec![],
         Shape::new(&[loss_dim], DType::F64),
     );
-    vjp.set_outputs(vec![zero_q, zero_l]);
+    vjp.set_outputs(vec![zero_q, zero_l, d_out]);
 
-    g.custom_fn(vec![q, loss_grad], fwd, Some(vjp), None)
+    // Host fills `fdm_dq` via [`set_grad_q_param`] before `Session::run`: a
+    // param of the outer graph, as one inside the body cannot be set.
+    let dq = g.param("fdm_dq", Shape::new(&[ne], DType::F64));
+    g.custom_fn(vec![q, loss_grad, dq], fwd, Some(vjp), None)
 }
 
 /// Inject host-computed `dL/dq` into a graph built with [`build_grad_q_custom_fn`].

@@ -1290,7 +1290,17 @@ impl ExecutableGraph for CpuExecutable {
             self.set_param_bytes(name, data, dtype);
             return;
         }
-        if dtype == DType::F32 {
+        // Weights kept in half precision go in as they are, without being
+        // widened and narrowed again.
+        let stored = self.param_ids.get(name).copied();
+        let same = stored.is_some_and(|id| {
+            self.node_dtypes.get(&id) == Some(&dtype)
+                && self.arena.has_buffer(id)
+                && self.arena.byte_size(id) >= data.len()
+        });
+        if same && matches!(dtype, DType::F16 | DType::BF16) {
+            self.set_param_bytes(name, data, dtype);
+        } else if dtype == DType::F32 {
             let s = rlx_ir::bytes::decode_le::<f32>(data);
             self.set_param(name, s.as_ref());
         } else {

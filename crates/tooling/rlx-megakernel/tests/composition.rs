@@ -70,7 +70,7 @@ fn the_shared_input_projection_fusion_fires() {
     // Pins the transformation the metric above exists to accommodate, so a
     // silent loss of it shows up as a failure rather than as a "no change".
     let g = moe_block(1, 32, 64, 128);
-    let c = compose(&g, FusionTarget::Cpu);
+    let c = compose(&g, FusionTarget::Cuda);
     assert_eq!(
         c.heavy_before, 3,
         "single expert should start with 3 matmuls"
@@ -81,6 +81,9 @@ fn the_shared_input_projection_fusion_fires() {
          (dispatches {} -> {})",
         c.heavy_after, c.before, c.after
     );
+    // The CPU would rebuild the concatenated weights before every run, so it
+    // keeps them apart.
+    assert_eq!(compose(&g, FusionTarget::Cpu).heavy_after, 3);
 }
 
 #[test]
@@ -171,7 +174,7 @@ fn fusion_preserves_the_computed_value() {
 
 /// The shared-input projection fusion has a cliff at three experts.
 ///
-/// Measured on CPU: 1 expert 3 -> 2 matmuls, 2 experts 6 -> 3 (all four
+/// Measured for CUDA (the CPU does not concatenate weights): 1 expert 3 -> 2 matmuls, 2 experts 6 -> 3 (all four
 /// projections merged into one), then **nothing at 3, 4 or 8** — 24 matmuls
 /// stay 24. Since every expert's gate/up pair shares `x` exactly as the
 /// one-expert case does, the transformation is applicable and is not being
@@ -186,7 +189,7 @@ fn the_projection_fusion_has_a_cliff_at_three_experts() {
     let fired: Vec<(usize, usize, usize)> = [1usize, 2, 3, 4, 8]
         .into_iter()
         .map(|e| {
-            let c = compose(&moe_block(e, 32, 64, 128), FusionTarget::Cpu);
+            let c = compose(&moe_block(e, 32, 64, 128), FusionTarget::Cuda);
             (e, c.heavy_before, c.heavy_after)
         })
         .collect();

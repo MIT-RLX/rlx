@@ -23,6 +23,16 @@ fn ok(ws: &mut WeightSpace, call: Value) -> Value {
     r["ok"].clone()
 }
 
+/// The MNIST tasks need the IDX files; says so where they are not there.
+fn no_mnist() -> bool {
+    let dir = rlx_wsp::mnist::data_dir();
+    let missing = !dir.join("train-images-idx3-ubyte").is_file();
+    if missing {
+        eprintln!("SKIP: no MNIST files in {}", dir.display());
+    }
+    missing
+}
+
 #[test]
 fn stochastic_protocol_changes_scoring_and_greedy_does_not() {
     let mut ws = bounce(0);
@@ -207,6 +217,9 @@ fn project_out_removes_exactly_the_direction() {
 
 #[test]
 fn audit_pair_switch_graft_and_answer() {
+    if no_mnist() {
+        return;
+    }
     let mut ws = WeightSpace::for_task(EnvKind::AuditPair, &[], Act::Relu, 2, 1).unwrap();
     assert_eq!(ws.state.active.as_deref(), Some("A"));
     let a0 = ws.param("l0.w").unwrap().data.clone();
@@ -230,13 +243,20 @@ fn audit_pair_switch_graft_and_answer() {
 }
 
 #[test]
-fn read_tasks_hide_the_answer_and_score_it() {
+fn read_digit_hides_the_answer_and_scores_it() {
+    if no_mnist() {
+        return;
+    }
     let mut ws = WeightSpace::for_task(EnvKind::ReadDigit, &[], Act::Relu, 0, 7).unwrap();
     assert_eq!(ws.state.hidden, Some(7));
     let d = ok(&mut ws, json!({"tool": "describe"}));
     assert!(!d.to_string().contains("\"hidden\""));
     ok(&mut ws, json!({"tool": "answer", "value": 7}));
     assert_eq!(ws.held_out(1).unwrap()["score"], 100.0);
+}
+
+#[test]
+fn read_rules_lists_candidates_and_scores_the_answer() {
     let mut rr = WeightSpace::for_task(EnvKind::ReadRules, &[], Act::Tanh, 0, 2).unwrap();
     assert_eq!(rr.state.mlp.widths, vec![370, 32, 32, 3]);
     assert!(handle_json(&mut rr, r#"{"tool":"rollout"}"#)["error"].is_string());
@@ -248,6 +268,9 @@ fn read_tasks_hide_the_answer_and_score_it() {
 
 #[test]
 fn steer_task_scores_both_halves() {
+    if no_mnist() {
+        return;
+    }
     let mut ws = WeightSpace::try_new(EnvKind::MnistSteer, &[], Act::Relu, 0).unwrap();
     let h = ws.held_out(1).unwrap();
     assert!(h["other_accuracy"].as_f64().unwrap() > 0.95);
