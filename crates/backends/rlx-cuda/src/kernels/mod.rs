@@ -1031,6 +1031,42 @@ kernel_cache!(
     "dequant_matmul_gguf_g8_gemv"
 );
 kernel_cache!(
+    DEQUANT_GGUF_ELEM,
+    dequant_gguf_elem_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_gguf_elem"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q4K_GEMM16,
+    dequant_matmul_gguf_q4k_gemm16_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q4k_gemm16"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q4K_GEMM32,
+    dequant_matmul_gguf_q4k_gemm32_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q4k_gemm32"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q4K_GEMM128,
+    dequant_matmul_gguf_q4k_gemm128_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q4k_gemm128"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q4K_GEMV1,
+    dequant_matmul_gguf_q4k_gemv1_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q4k_gemv1"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q4K_GEMV4,
+    dequant_matmul_gguf_q4k_gemv4_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q4k_gemv4"
+);
+kernel_cache!(
     DEQUANT_MATMUL_GGUF_GEMV_ELEM,
     dequant_matmul_gguf_gemv_elem_kernel,
     DEQUANT_MATMUL_GGUF_CU,

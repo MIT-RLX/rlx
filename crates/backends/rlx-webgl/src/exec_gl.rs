@@ -1779,6 +1779,22 @@ impl GlBackend {
         }
     }
 
+    /// Drop the texture held for `slot` of plan `plan`, a leaf whose value
+    /// changed ([`Plan::set_rng`]); the next run uploads it again.
+    pub fn forget_leaf_of(&self, plan: u64, slot: usize) {
+        let t = if self.plan.get() == plan {
+            self.leaf_cache.borrow_mut().remove(&slot)
+        } else {
+            self.parked
+                .borrow_mut()
+                .get_mut(&plan)
+                .and_then(|c| c.leaves.remove(&slot))
+        };
+        if let Some(t) = t {
+            self.release(t);
+        }
+    }
+
     pub fn forget_param(&self, name: &str) {
         let t = self
             .param_slots
@@ -2124,7 +2140,7 @@ impl GlBackend {
                                     WebglError(format!("missing input/param '{name}'"))
                                 })?
                             }
-                            LeafSource::Const(d) => d,
+                            LeafSource::Const(d) | LeafSource::Random { data: d, .. } => d,
                         };
                         self.data_texture(c, r, data)?
                     };

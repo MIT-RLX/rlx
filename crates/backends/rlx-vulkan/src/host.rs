@@ -256,11 +256,17 @@ pub struct HostEval {
 /// Run a single op on the CPU reference and return its output as f32-encoded
 /// values (or raw bytes for U8/I8 packed outputs) for the Vulkan arena.
 pub fn eval(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)]) -> HostOut {
-    eval_full(op, out_shape, inputs).out
+    eval_full(op, out_shape, inputs, rlx_ir::RngOptions::default()).out
 }
 
-/// [`eval`], also returning operands the op wrote back in place.
-pub fn eval_full(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)]) -> HostEval {
+/// [`eval`] under an RNG policy, also returning operands the op wrote back in
+/// place.
+pub fn eval_full(
+    op: &Op,
+    out_shape: &Shape,
+    inputs: &[(Shape, HostBuf)],
+    rng: rlx_ir::RngOptions,
+) -> HostEval {
     let mut g = Graph::new("vk_host_fallback");
     let ids: Vec<rlx_ir::NodeId> = inputs
         .iter()
@@ -297,7 +303,7 @@ pub fn eval_full(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)]) -> Hos
         }
     }
 
-    let schedule = rlx_cpu::thunk::compile_thunks(&g, &arena);
+    let schedule = rlx_cpu::thunk::compile_thunks_with_rng(&g, &arena, rng);
     rlx_cpu::thunk::execute_thunks(&schedule, arena.raw_buf_mut());
 
     // Read a slot back in whatever encoding its dtype calls for.

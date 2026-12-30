@@ -13,7 +13,7 @@
 //! - On Intel hardware, ops with no native SPIR-V kernel yet route here (read
 //!   from the USM arena, eval, write back) — exactly rlx-vulkan's host-fallback.
 
-use rlx_ir::{DType, Graph, Op, Shape};
+use rlx_ir::{DType, Graph, Op, RngOptions, Shape};
 
 /// One host-eval input: f32 activations, or raw bytes for a packed / mask
 /// buffer (`U8`/`I8`/`Bool`, e.g. `Compare` predicates feeding `Where`).
@@ -34,11 +34,14 @@ pub enum HostOut {
 /// `FusedConvBiasAct` / `PartitionedConv` are CPU Nops — expand to primitives
 /// first (same as `unfuse::expand_cpu_nop_fused`) so the host path stays correct
 /// when the native fused kernel is unavailable.
-pub fn eval(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)]) -> HostOut {
+///
+/// `rng` is the executable's policy: random ops are served here, so a policy
+/// that stops short of this call is ignored.
+pub fn eval(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)], rng: RngOptions) -> HostOut {
     if matches!(op, Op::FusedConvBiasAct { .. } | Op::PartitionedConv { .. }) {
         return eval_expanded_fused(op, out_shape, inputs);
     }
-    eval_direct(op, out_shape, inputs)
+    eval_direct(op, out_shape, inputs, rng)
 }
 
 fn eval_expanded_fused(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)]) -> HostOut {
@@ -99,7 +102,12 @@ fn eval_expanded_fused(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)]) 
     }
 }
 
-fn eval_direct(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)]) -> HostOut {
+fn eval_direct(
+    op: &Op,
+    out_shape: &Shape,
+    inputs: &[(Shape, HostBuf)],
+    rng: RngOptions,
+) -> HostOut {
     let mut g = Graph::new("oneapi_host_eval");
     let ids: Vec<rlx_ir::NodeId> = inputs
         .iter()
@@ -155,7 +163,7 @@ fn eval_direct(op: &Op, out_shape: &Shape, inputs: &[(Shape, HostBuf)]) -> HostO
         }
     }
 
-    let schedule = rlx_cpu::thunk::compile_thunks(&g, &arena);
+    let schedule = rlx_cpu::thunk::compile_thunks_with_rng(&g, &arena, rng);
     rlx_cpu::thunk::execute_thunks(&schedule, arena.raw_buf_mut());
 
     let n = out_shape.num_elements().unwrap_or(0);

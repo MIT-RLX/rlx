@@ -25,6 +25,14 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Added
 
+- **`rlx-bounded-es`** — gradient-free sampling by stochastic bounded extremum
+  seeking (arXiv:2610.04568): Langevin, reverse-time diffusion and
+  drifting-target samplers that use only a model's values, one evaluation per
+  chain and step. Host sampler over any closure (f64, step-for-step with the
+  paper's NumPy code) and `DeviceSampler`, which splices the sampler around a
+  model given as a graph and keeps the chains on the device. Checked
+  against the host sampler on CPU, CUDA, Metal, MLX, wgpu and Vulkan.
+
 - **`Activation::Trunc`** — round toward zero (`-2.7 → -2`), what a
   float → integer `Op::Cast` does to the value; zero gradient. Opcode 29 in
   both GPU schemes. Kernels from the rlxsl manifest (`Intr::Trunc`: `truncf`
@@ -69,6 +77,15 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Fixed
 
+- **`CompileOptions::rng` / `CompiledGraph::set_rng` were ignored on four
+  backends**, so a graph with `RngNormal` / `RngUniform` drew the same numbers
+  on every run however it was reseeded. Vulkan recorded the seed into its
+  prebuilt command buffers and now re-records the segments that draw noise
+  when it changes; oneAPI, CoreML and WebGL evaluated random ops with the
+  default seed. Switching stream (`Philox`, `Zero`, `Ort`, `Bnns`) after
+  compilation works on all of them. `rng_ops::every_backend_follows_the_policy`
+  checks every available backend.
+
 - **`rlx-webgl` stopped for good when the browser dropped its context.** A
   page or worker keeps only so many live WebGL contexts (16 in Chrome and
   Safari, 4 in a headless Chrome worker) and evicts the oldest past that; the
@@ -106,6 +123,11 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Performance
 
+- **Metal `Op::GatedDeltaNet`, state size 64** — takes the simdgroup kernel
+  that state size 128 already had (one body, two instantiations). A 64-row
+  Dory 2.0 prompt chunk (96 heads, 192 steps) went from 2.2 to 25-39 tokens/s
+  on an M4 Pro whose GPU was shared with other work. Covered by
+  `rlx-metal/tests/gated_delta_net_forward_parity.rs`.
 - **Browser bundle: `web` profile + wasm-opt.** `build.py` release builds use
   a new `[profile.web]` (fat LTO, one codegen unit, stripped debuginfo) and
   then `wasm-opt -O3` when binaryen is installed: `rlx_web_bg.wasm`

@@ -116,6 +116,7 @@ members = [
     "crates/numerics/rlx-geo",         # Exact integer Delaunay + discrete Voronoi custom ops (per-backend)
     "crates/numerics/rlx-fem",         # Nonlinear scalar P1 FEM on triangles (Poisson family)
     "crates/numerics/rlx-bispectrum",  # Selective G-bispectra (complete group invariants) as portable graphs
+    "crates/numerics/rlx-bounded-es",  # Gradient-free sampling by bounded extremum seeking (values only)
 
     # Benchmark framework (PLAN L5)
     "crates/tooling/rlx-bench",       # BenchmarkPattern + per-backend timing harness
@@ -245,6 +246,7 @@ rlx-fpga = { path = "crates/backends/rlx-fpga", version = "0.2.20" }
 rlx-fusion = { path = "crates/core/rlx-fusion", version = "0.2.20" }
 rlx-geo = { path = "crates/numerics/rlx-geo", version = "0.2.20" }
 rlx-bispectrum = { path = "crates/numerics/rlx-bispectrum", version = "0.2.20" }
+rlx-bounded-es = { path = "crates/numerics/rlx-bounded-es", version = "0.2.20" }
 rlx-gguf = { path = "crates/io/rlx-gguf", version = "0.2.20" }
 rlx-gguf-convert = { path = "crates/io/rlx-gguf-convert", version = "0.2.20" }
 rlx-gpu-host = { path = "crates/backends/rlx-gpu-host", version = "0.2.20" }

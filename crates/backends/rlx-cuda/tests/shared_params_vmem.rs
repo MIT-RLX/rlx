@@ -277,3 +277,68 @@ fn scope_zero_disables_sharing() {
         "unscoped compile must not touch the shared region"
     );
 }
+
+/// A released scope starts over: the next compile uploads its own weights, and
+/// an executable from before keeps the ones it maps.
+#[test]
+fn released_scope_is_uploaded_again() {
+    let _serial = serial();
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    rlx_cuda::vmem::set_enabled_for_test(true);
+    rlx_cuda::vmem::set_scope_from_label("release_test");
+
+    let x = [1.0_f32, 2.0, 3.0, 4.0];
+    let (w1, w2) = ([2.0_f32; 4], [5.0_f32; 4]);
+    let mut first = Session::new(Device::Cuda).compile(scale_graph("scale", "rel.w", 4));
+    first.set_param("rel.w", &w1);
+    assert_eq!(first.run(&[("x", &x)])[0], expected(&x, &w1));
+    // Still shared: the second upload is skipped.
+    assert_eq!(run_scale("rel.w", 4, &w2, &x), expected(&x, &w1));
+
+    rlx_cuda::vmem::release_scope_label("release_test");
+    assert_eq!(run_scale("rel.w", 4, &w2, &x), expected(&x, &w2));
+    assert_eq!(first.run(&[("x", &x)])[0], expected(&x, &w1));
+}
+
+/// Weights past the device limit are read from host memory: same results, and
+/// the split is what was asked for.
+#[test]
+fn weights_past_the_limit_stay_on_the_host() {
+    let _serial = serial();
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    use rlx_cuda::vmem;
+    vmem::set_enabled_for_test(true);
+    let (label, n) = ("host_test", 3 << 20); // 12 MiB each
+    if !rlx_cuda::set_shared_param_device_limit(label, Some(30 << 20)) {
+        eprintln!("skip: the driver cannot map host memory");
+        return;
+    }
+    vmem::set_scope_from_label(label);
+    let x: Vec<f32> = (0..n).map(|i| (i % 97) as f32).collect();
+    let weights: Vec<Vec<f32>> = (0..4)
+        .map(|w| (0..n).map(|i| ((i * (w + 3)) % 31) as f32).collect())
+        .collect();
+    let names = ["host.a", "host.b", "host.c", "host.d"];
+    let mut graphs: Vec<_> = names
+        .iter()
+        .zip(&weights)
+        .map(|(name, w)| {
+            let mut c = Session::new(Device::Cuda).compile(scale_graph("scale", name, n));
+            c.set_param(name, w);
+            c
+        })
+        .collect();
+    for (c, w) in graphs.iter_mut().zip(&weights) {
+        assert_eq!(c.run(&[("x", &x)])[0], expected(&x, w));
+    }
+    let device = rlx_cuda::device::cuda_context().unwrap().cu_device();
+    let (on_device, on_host) = vmem::region_bytes(device, label);
+    assert!(on_device <= 30 << 20, "{on_device} bytes on the device");
+    assert!(on_device >= 12 << 20 && on_host >= 24 << 20);
+    vmem::release_scope_label(label);
+    rlx_cuda::set_shared_param_device_limit(label, None);
+}

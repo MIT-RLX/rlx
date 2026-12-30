@@ -187,5 +187,5 @@ pub use rlx_compile::{
     maybe_log_dispatch_report, plan_memory_backward, plan_memory_f32_uniform,
     plan_memory_with_options, prepare_graph_for_backend_with_report, promote_params_to_inputs,
     rewrite_for_backend, rewrite_for_backend_with_config, rewrite_for_backend_with_dispatch,
-    specialize_params, supported_for_target, supports_op,
+    run_strided_attention_mask, specialize_params, supported_for_target, supports_op,
 };

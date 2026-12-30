@@ -5276,6 +5276,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rlx-bounded-es"
+version = "0.2.20"
+dependencies = [
+ "rlx-ir",
+ "rlx-rng",
+ "rlx-runtime",
+]
+
+[[package]]
 name = "rlx-capi"
 version = "0.2.20"
 dependencies = [

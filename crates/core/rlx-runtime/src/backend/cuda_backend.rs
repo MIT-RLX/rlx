@@ -12,7 +12,6 @@ impl Backend for CudaBackend {
     }
 
     fn compile(&self, graph: Graph, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
-        use rlx_opt::pass::Pass as _;
         // Decompose FusedSwiGLU / FAB / etc. before legalization (CudaExecutable
         // unfuses again; this pass is idempotent).
         let graph = rlx_cuda::unfuse::unfuse(graph);
@@ -23,7 +22,7 @@ impl Backend for CudaBackend {
         let graph = apply_scan_device_preference(graph, options);
         let graph = crate::precompile::precompile_cleanup(graph, options);
         // Mid-axis broadcasts (EEG patch embed) before elementwise fusion.
-        let graph = rlx_opt::LegalizeBroadcast.run(graph);
+        let graph = rlx_opt::run_strided_attention_mask(graph);
         // Backend-aware fusion via the shared compile pipeline.
         let compile_result = crate::stages::compile_graph_stages_for_backend(
             rlx_driver::Device::Cuda,
@@ -34,7 +33,7 @@ impl Backend for CudaBackend {
         crate::stages::maybe_log_fusion(&compile_result.fusion);
         let graph = compile_result.lir.into_graph();
         let graph = match options.policy.clone() {
-            Some(p) => rlx_opt::AutoMixedPrecision::new(p).run(graph),
+            Some(p) => rlx_opt::pass::Pass::run(&rlx_opt::AutoMixedPrecision::new(p), graph),
             None => graph,
         };
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
@@ -51,8 +50,7 @@ impl Backend for CudaBackend {
     }
 
     fn compile_lir(&self, lir: LirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
-        use rlx_opt::pass::Pass as _;
-        let graph = rlx_opt::LegalizeBroadcast.run(lir.into_graph());
+        let graph = rlx_opt::run_strided_attention_mask(lir.into_graph());
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(prepare_fused_graph(
             rlx_cuda::unfuse::unfuse(graph),
             options,

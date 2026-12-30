@@ -220,7 +220,7 @@ pub fn run_cpu(plan: &Plan, inputs: &[(&str, &[f32])]) -> Result<Vec<Vec<f32>>> 
                         .get(name.as_str())
                         .map(|d| d.to_vec())
                         .ok_or_else(|| WebglError(format!("missing input/param '{name}'")))?,
-                    LeafSource::Const(d) => d.clone(),
+                    LeafSource::Const(d) | LeafSource::Random { data: d, .. } => d.clone(),
                 };
                 if v.len() != plan.slot_len[*out] {
                     return Err(WebglError(format!(

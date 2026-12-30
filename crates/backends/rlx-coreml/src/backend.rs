@@ -56,6 +56,8 @@ pub struct CoremlExecutable {
     mil_slots: Vec<MilSlot>,
     /// Constants fed as inputs on every run; see [`lift_constants`].
     lifted: Vec<(String, Vec<f32>)>,
+    /// Policy of the host-evaluated random ops.
+    rng: rlx_ir::RngOptions,
 }
 
 /// A program with no inputs at all: every value is known at compile time, and
@@ -499,7 +501,18 @@ impl CoremlExecutable {
             plan,
             mil_slots,
             lifted,
+            rng: rlx_ir::RngOptions::default(),
         }
+    }
+
+    /// Set the RNG policy of in-graph random ops, from the next run on.
+    pub fn set_rng(&mut self, rng: rlx_ir::RngOptions) {
+        self.rng = rng;
+    }
+
+    /// Current RNG policy.
+    pub fn rng(&self) -> rlx_ir::RngOptions {
+        self.rng
     }
 
     /// Clone the staged graph + params for the runtime's per-`(component,device,len)`
@@ -514,6 +527,7 @@ impl CoremlExecutable {
             lower_opts: self.lower_opts,
             plan: self.plan.clone(),
             lifted: self.lifted.clone(),
+            rng: self.rng,
             mil_slots: self
                 .mil_slots
                 .iter()
@@ -718,6 +732,7 @@ impl CoremlExecutable {
                             &self.params,
                             &self.typed_params,
                             &mut state_writeback,
+                            self.rng,
                         )?;
                         if scanner.enabled() {
                             let mut inbufs: Vec<(rlx_ir::NodeId, &[f32])> = Vec::new();

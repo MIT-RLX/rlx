@@ -66,9 +66,9 @@ impl Backend for CoremlBackend {
             let _ = binding;
             lower_opts.flexible_inputs = false;
         }
-        Box::new(CoremlExecutableWrapper {
-            inner: CoremlExecutable::compile_with_lower_opts(graph, lower_opts),
-        })
+        let mut inner = CoremlExecutable::compile_with_lower_opts(graph, lower_opts);
+        inner.set_rng(options.rng);
+        Box::new(CoremlExecutableWrapper { inner })
     }
 
     fn compile_lir(&self, lir: LirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
@@ -102,6 +102,14 @@ impl ExecutableGraph for CoremlExecutableWrapper {
         // GGUF-quantized weights arrive as raw bytes; the lowering
         // host-dequantizes them when baking the model.
         self.inner.set_param_typed(name, data, dtype);
+    }
+
+    fn set_rng(&mut self, rng: rlx_ir::RngOptions) {
+        self.inner.set_rng(rng);
+    }
+
+    fn rng(&self) -> rlx_ir::RngOptions {
+        self.inner.rng()
     }
 
     fn finalize_params(&mut self) {

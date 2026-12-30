@@ -263,6 +263,13 @@ fn gguf_matmul_bt_ex(
         return;
     }
 
+    if scheme == QuantScheme::GgufQ4K && num_blocks * QK_K == k * n {
+        let parallel = allow_parallel && crate::pool::num_threads() > 1;
+        if crate::q4k_simd::gemm(x, w_bytes, out, k, n, parallel) {
+            return;
+        }
+    }
+
     #[cfg(not(target_family = "wasm"))]
     if allow_parallel
         && k.is_multiple_of(block_elems)
@@ -733,7 +740,7 @@ fn gguf_matmul_bt_m1_sequential(
     if scheme == QuantScheme::GgufQ4K && k.is_multiple_of(QK_K) && block_elems == QK_K {
         if acts.is_int8() {
             q4k_gemv_rowmajor(x_row, w_bytes, out, k);
-        } else {
+        } else if !crate::q4k_simd::gemv(&x_row[..k], w_bytes, out, false) {
             q4k_gemv_rowmajor_f32(x_row, w_bytes, out, k);
         }
         return;
@@ -775,6 +782,12 @@ fn gguf_matmul_bt_m1_sequential(
 #[cfg(not(target_family = "wasm"))]
 #[inline(always)]
 fn dot256(xs: &[f32], blk: &[f32; QK_K]) -> f32 {
+    if let Some(s) = xs
+        .first_chunk()
+        .and_then(|xs| crate::q4k_simd::dot_block(xs, blk))
+    {
+        return s;
+    }
     let (mut a0, mut a1, mut a2, mut a3) = (0f32, 0f32, 0f32, 0f32);
     let mut t = 0;
     while t < QK_K {
@@ -1068,6 +1081,9 @@ fn gguf_matmul_bt_m1_parallel(
             // `RLX_Q4K_FUSED_MIN_N` from 2048 to 1 *raised* 2.6B RSS from
             // 5.17 GB to 14.46 GB when it should have lowered it.
             if !acts.is_int8() {
+                if crate::q4k_simd::gemv(&x_row[..k], w_bytes, out, true) {
+                    return;
+                }
                 let bb = rlx_gguf::Q4K_BLOCK_BYTES;
                 out.par_iter_mut().enumerate().for_each(|(j, slot)| {
                     let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];

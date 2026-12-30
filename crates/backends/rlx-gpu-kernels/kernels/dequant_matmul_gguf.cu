@@ -735,6 +735,27 @@ __device__ __forceinline__ void gguf_load8(
     }
 }
 
+// `total` consecutive weights to f32 at `dst_off` (16-byte aligned), for the
+// schemes `gguf_load8` reads: 8 neighbouring values per thread, so a warp
+// fills whole 32-byte transactions. `dequant_gguf` runs one thread per block,
+// whose stores lie a block (1 KiB) apart. `total` is a multiple of 8.
+extern "C" __global__ void dequant_gguf_elem(
+    float* arena,
+    unsigned long long w_byte_off,
+    unsigned long long dst_off,
+    unsigned long long total,
+    unsigned int scheme_id
+) {
+    unsigned long long e0 =
+        ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) * 8ull;
+    if (e0 >= total) return;
+    float w[8];
+    gguf_load8(arena, w_byte_off / 4ull, w_byte_off & 3ull, scheme_id, e0, w);
+    float4* dst = reinterpret_cast<float4*>(arena + dst_off + e0);
+    dst[0] = make_float4(w[0], w[1], w[2], w[3]);
+    dst[1] = make_float4(w[4], w[5], w[6], w[7]);
+}
+
 // `x[e0..e0+8] · w`, compensated into `acc` / `comp`. Where `x` is 16-byte
 // aligned (`x4`) the 8 values come in two vector loads rather than eight:
 // the same values, so the same sums.
@@ -979,4 +1000,294 @@ extern "C" __global__ void dequant_matmul_gguf_gemv_rows_id(
             }
         }
     }
+}
+
+// ── Q4_K with plain f32 sums ─────────────────────────────────────────────
+//
+// The kernels above compensate every product (a dozen operations per weight),
+// which leaves a GEMV waiting for arithmetic instead of memory. These read a
+// weight as 16 packed bytes per thread and spend two multiply-adds on it.
+// `k` is a multiple of 256, `x_off` of 4 and `w_byte_off` of 16.
+
+// f16 bits to f32 (finite values).
+__device__ __forceinline__ float rd_f16_half(unsigned int h) {
+    unsigned int e = (h >> 10u) & 0x1Fu;
+    float v = e == 0u ? (float)(h & 0x3FFu) * 5.9604644775390625e-8f
+                      : __uint_as_float(((e + 112u) << 23u) | ((h & 0x3FFu) << 13u));
+    return (h & 0x8000u) ? -v : v;
+}
+
+// Scale and minimum of group `j`, from a block's 16-byte header.
+__device__ __forceinline__ void q4k_group(uint4 h, unsigned int j, float d, float dmin, float& s, float& b) {
+    unsigned int sh = (j & 3u) * 8u;
+    unsigned int lo = (h.y >> sh) & 0xFFu;
+    unsigned int mid = (h.z >> sh) & 0xFFu;
+    unsigned int hi = (h.w >> sh) & 0xFFu;
+    unsigned int sc = j < 4u ? (lo & 63u) : ((hi & 15u) | ((lo >> 6u) << 4u));
+    unsigned int mn = j < 4u ? (mid & 63u) : ((hi >> 4u) | ((mid >> 6u) << 4u));
+    s = d * (float)sc;
+    b = dmin * (float)mn;
+}
+
+// One output row per 32 lanes for M rows of X, each row's sums independent of
+// M. A lane takes 16 packed bytes at a time, 32 weights of two groups, so a
+// warp covers four neighbouring 144-byte blocks. Block a multiple of 32.
+template <unsigned int M>
+__device__ __forceinline__ void q4k_gemv(
+    float* arena,
+    unsigned long long m,
+    unsigned long long n,
+    unsigned long long k,
+    unsigned long long x_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_off
+) {
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned long long j =
+        (unsigned long long)blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    if (j >= n) return;
+    unsigned int blocks = (unsigned int)(k / 256ull);
+    const unsigned char* w =
+        reinterpret_cast<const unsigned char*>(arena) + w_byte_off + j * blocks * 144ull;
+    unsigned int pair = (lane & 7u) >> 1u;
+    unsigned int part = (lane & 1u) * 16u;
+    float acc[M];
+    #pragma unroll
+    for (unsigned int r = 0u; r < M; r++) acc[r] = 0.0f;
+    for (unsigned int b = lane >> 3u; b < blocks; b += 4u) {
+        const unsigned char* p = w + (unsigned long long)b * 144ull;
+        uint4 h = *reinterpret_cast<const uint4*>(p);
+        uint4 v = *reinterpret_cast<const uint4*>(p + 16u + pair * 32u + part);
+        float d = rd_f16_half(h.x & 0xFFFFu);
+        float dmin = rd_f16_half(h.x >> 16u);
+        float s0, b0, s1, b1;
+        q4k_group(h, pair * 2u, d, dmin, s0, b0);
+        q4k_group(h, pair * 2u + 1u, d, dmin, s1, b1);
+        const float* x = arena + x_off + (unsigned long long)b * 256ull + pair * 64u + part;
+        unsigned int q[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (unsigned int c = 0u; c < 4u; c++) {
+            float lo[4], hi[4];
+            #pragma unroll
+            for (unsigned int t = 0u; t < 4u; t++) {
+                unsigned int byte = (q[c] >> (t * 8u)) & 0xFFu;
+                lo[t] = __fmaf_rn(s0, (float)(byte & 15u), -b0);
+                hi[t] = __fmaf_rn(s1, (float)(byte >> 4u), -b1);
+            }
+            #pragma unroll
+            for (unsigned int r = 0u; r < M; r++) {
+                if (r < m) {
+                    const float* xr = x + (unsigned long long)r * k + c * 4u;
+                    float4 a = *reinterpret_cast<const float4*>(xr);
+                    float4 e = *reinterpret_cast<const float4*>(xr + 32u);
+                    acc[r] = __fmaf_rn(a.x, lo[0], acc[r]);
+                    acc[r] = __fmaf_rn(a.y, lo[1], acc[r]);
+                    acc[r] = __fmaf_rn(a.z, lo[2], acc[r]);
+                    acc[r] = __fmaf_rn(a.w, lo[3], acc[r]);
+                    acc[r] = __fmaf_rn(e.x, hi[0], acc[r]);
+                    acc[r] = __fmaf_rn(e.y, hi[1], acc[r]);
+                    acc[r] = __fmaf_rn(e.z, hi[2], acc[r]);
+                    acc[r] = __fmaf_rn(e.w, hi[3], acc[r]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int r = 0u; r < M; r++) {
+        if (r < m) {
+            float sum = acc[r];
+            #pragma unroll
+            for (unsigned int s = 16u; s > 0u; s >>= 1u) {
+                sum += __shfl_down_sync(RLX_SHFL_ALL_LANES, sum, s, 32);
+            }
+            if (lane == 0u) arena[out_off + (unsigned long long)r * n + j] = sum;
+        }
+    }
+}
+
+extern "C" __global__ void dequant_matmul_gguf_q4k_gemv1(
+    float* arena,
+    unsigned long long m,
+    unsigned long long n,
+    unsigned long long k,
+    unsigned long long x_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_off
+) {
+    q4k_gemv<1u>(arena, 1ull, n, k, x_off, w_byte_off, out_off);
+}
+
+// `dequant_matmul_gguf_q4k_gemv1` for m = 2 to 4 rows, bit for bit.
+extern "C" __global__ void dequant_matmul_gguf_q4k_gemv4(
+    float* arena,
+    unsigned long long m,
+    unsigned long long n,
+    unsigned long long k,
+    unsigned long long x_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_off
+) {
+    q4k_gemv<4u>(arena, m, n, k, x_off, w_byte_off, out_off);
+}
+
+// C[m,n] = X[m,k] @ W[n,k]^T, decoded inside the multiply: a tile of weights
+// goes from its packed bytes to shared memory and never to the arena. Writing
+// the weights out as f32 first (`dequant_gguf_elem`, then `matmul_bt`) moves
+// 14 times the packed bytes through device memory, whatever `m` is; here they
+// are read twice per tile of `TM` rows of X.
+//
+// Block (16, TM / RM), grid (ceil(n / 128), ceil(m / TM)); a thread holds
+// RM x 8 sums. A step covers one group of 32 values of k, few enough that
+// several blocks share a core: with taller tiles two or three warps did, and
+// waited for memory. Tiles are [k][row], a word wider than their rows, and a
+// thread's rows and columns lie a block's width apart, so the 32 lanes of a
+// warp store to and load from different banks.
+#define Q4G_N 128u
+#define Q4G_K 32u
+#define Q4G_RN 8u
+
+template <unsigned int RM, unsigned int TM>
+__device__ __forceinline__ void q4k_gemm(
+    float (*ta)[TM + 1u],
+    float (*tb)[Q4G_N + 1u],
+    float* arena,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    unsigned long long x_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_off
+) {
+    const unsigned int LR = TM / RM;
+    const unsigned int threads = LR * 16u;
+    unsigned int lr = threadIdx.y;
+    unsigned int lc = threadIdx.x;
+    unsigned int tid = lr * 16u + lc;
+    unsigned long long row0 = (unsigned long long)blockIdx.y * TM;
+    unsigned long long col0 = (unsigned long long)blockIdx.x * Q4G_N;
+    const unsigned char* w = reinterpret_cast<const unsigned char*>(arena) + w_byte_off;
+    unsigned long long row_bytes = k / 256ull * 144ull;
+    bool live = row0 + lr < m;
+
+    float acc[RM][Q4G_RN];
+    #pragma unroll
+    for (unsigned int i = 0u; i < RM; i++) {
+        #pragma unroll
+        for (unsigned int j = 0u; j < Q4G_RN; j++) acc[i][j] = 0.0f;
+    }
+
+    unsigned int steps = (unsigned int)(k / Q4G_K);
+    for (unsigned int t = 0u; t < steps; t++) {
+        unsigned int group = t & 7u;
+        unsigned int shift = (group & 1u) * 4u;
+        unsigned long long block = (unsigned long long)(t >> 3u) * 144ull;
+        // 16 values of one weight row at a time: 256 such parts.
+        #pragma unroll
+        for (unsigned int i = 0u; i < 2u * Q4G_N / threads; i++) {
+            unsigned int at = i * threads + tid;
+            unsigned int col = at >> 1u;
+            unsigned int part = (at & 1u) * 16u;
+            float s = 0.0f, b = 0.0f;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (col0 + col < n) {
+                const unsigned char* p = w + (col0 + col) * row_bytes + block;
+                uint4 h = *reinterpret_cast<const uint4*>(p);
+                q4k_group(h, group, rd_f16_half(h.x & 0xFFFFu), rd_f16_half(h.x >> 16u), s, b);
+                v = *reinterpret_cast<const uint4*>(p + 16u + (group >> 1u) * 32u + part);
+            }
+            unsigned int q[4] = {v.x >> shift, v.y >> shift, v.z >> shift, v.w >> shift};
+            #pragma unroll
+            for (unsigned int c = 0u; c < 16u; c++) {
+                unsigned int nibble = (q[c >> 2u] >> ((c & 3u) * 8u)) & 15u;
+                tb[part + c][col] = __fmaf_rn(s, (float)nibble, -b);
+            }
+        }
+        #pragma unroll
+        for (unsigned int i = 0u; i < TM * 8u / threads; i++) {
+            unsigned int at = i * threads + tid;
+            unsigned int row = at >> 3u;
+            unsigned int c = (at & 7u) * 4u;
+            if (row0 + row < m) {
+                float4 v = *reinterpret_cast<const float4*>(
+                    arena + x_off + (row0 + row) * k + (unsigned long long)t * Q4G_K + c);
+                ta[c][row] = v.x;
+                ta[c + 1u][row] = v.y;
+                ta[c + 2u][row] = v.z;
+                ta[c + 3u][row] = v.w;
+            }
+        }
+        __syncthreads();
+        if (live) {
+            #pragma unroll 4
+            for (unsigned int kk = 0u; kk < Q4G_K; kk++) {
+                float a[RM], b[Q4G_RN];
+                #pragma unroll
+                for (unsigned int i = 0u; i < RM; i++) a[i] = ta[kk][lr + i * LR];
+                #pragma unroll
+                for (unsigned int j = 0u; j < Q4G_RN; j++) b[j] = tb[kk][lc + j * 16u];
+                #pragma unroll
+                for (unsigned int i = 0u; i < RM; i++) {
+                    #pragma unroll
+                    for (unsigned int j = 0u; j < Q4G_RN; j++) {
+                        acc[i][j] = __fmaf_rn(a[i], b[j], acc[i][j]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (unsigned int i = 0u; i < RM; i++) {
+        unsigned long long row = row0 + lr + i * LR;
+        if (row < m) {
+            #pragma unroll
+            for (unsigned int j = 0u; j < Q4G_RN; j++) {
+                unsigned long long col = col0 + lc + j * 16u;
+                if (col < n) arena[out_off + row * n + col] = acc[i][j];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(64) dequant_matmul_gguf_q4k_gemm16(
+    float* arena,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    unsigned long long x_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_off
+) {
+    __shared__ float ta[Q4G_K][17u];
+    __shared__ float tb[Q4G_K][Q4G_N + 1u];
+    q4k_gemm<4u, 16u>(ta, tb, arena, m, k, n, x_off, w_byte_off, out_off);
+}
+
+extern "C" __global__ void __launch_bounds__(64) dequant_matmul_gguf_q4k_gemm32(
+    float* arena,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    unsigned long long x_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_off
+) {
+    __shared__ float ta[Q4G_K][33u];
+    __shared__ float tb[Q4G_K][Q4G_N + 1u];
+    q4k_gemm<8u, 32u>(ta, tb, arena, m, k, n, x_off, w_byte_off, out_off);
+}
+
+extern "C" __global__ void __launch_bounds__(256) dequant_matmul_gguf_q4k_gemm128(
+    float* arena,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    unsigned long long x_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_off
+) {
+    __shared__ float ta[Q4G_K][129u];
+    __shared__ float tb[Q4G_K][Q4G_N + 1u];
+    q4k_gemm<8u, 128u>(ta, tb, arena, m, k, n, x_off, w_byte_off, out_off);
 }

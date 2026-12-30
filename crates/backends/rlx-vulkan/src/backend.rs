@@ -505,6 +505,30 @@ fn limit(name: &str, default: u64) -> u64 {
     }
 }
 
+/// What `step` counts against [`SEGMENT_WORKGROUPS`]: its workgroups, times the
+/// row length for `dequant_matmul`, whose every invocation decodes a whole
+/// weight row. Counted plainly, a few 6656-wide Q4_K layers fit one segment
+/// that ran 3.8 s on a Radeon 780M, and amdgpu reset the ring.
+fn segment_work(step: &Step) -> u64 {
+    let Step::Gpu {
+        kernel,
+        groups,
+        push,
+        ..
+    } = step
+    else {
+        return 0;
+    };
+    let n = groups.0 as u64 * groups.1 as u64 * groups.2 as u64;
+    match (*kernel, push.get(4..8)) {
+        // Push constants: n, k, …
+        ("dequant_matmul", Some(k)) => {
+            n.saturating_mul(u32::from_le_bytes([k[0], k[1], k[2], k[3]]) as u64)
+        }
+        _ => n,
+    }
+}
+
 /// Where the segment starting at `start` ends, within `start..end`: before the
 /// dispatch that would pass either limit, but never empty.
 fn segment_end(schedule: &[Step], start: usize, end: usize) -> usize {
@@ -517,10 +541,7 @@ fn segment_end(schedule: &[Step], start: usize, end: usize) -> usize {
     let mut work = 0u64;
     let mut j = start;
     while j < end {
-        let groups = match &schedule[j] {
-            Step::Gpu { groups, .. } => groups.0 as u64 * groups.1 as u64 * groups.2 as u64,
-            _ => 0,
-        };
+        let groups = segment_work(&schedule[j]);
         let count = (j - start) as u64;
         if j > start && (count >= dispatches || work.saturating_add(groups) > budget) {
             break;
@@ -546,7 +567,12 @@ enum Segment {
     /// A prebuilt command buffer covering a run of consecutive GPU dispatches,
     /// and the kernel of its first dispatch (the whole segment's under
     /// `RLX_VULKAN_PROFILE`, which records one dispatch per segment).
-    Gpu(vk::CommandBuffer, &'static str),
+    Gpu {
+        cmd: vk::CommandBuffer,
+        label: &'static str,
+        /// The schedule steps it covers.
+        steps: std::ops::Range<usize>,
+    },
     /// Cross-shard staging copy on the host-visible arena mapping.
     ActCopy {
         src_byte: usize,
@@ -599,6 +625,11 @@ pub struct VulkanExecutable {
     graph: Graph,
     arena: Arena,
     schedule: Vec<Step>,
+    /// Per-step slot reads/writes, kept to re-record a segment.
+    deps: Vec<StepDep>,
+    /// On-device random fills in `schedule`, with the node each one computes:
+    /// what [`Self::set_rng`] has to patch.
+    rng_steps: Vec<(usize, NodeId)>,
     /// Step indices that materialise a static weight pack — replayed once, then
     /// skipped. See `build_schedule` for the two conditions that make that sound.
     static_once_steps: std::collections::HashSet<usize>,
@@ -1496,7 +1527,7 @@ impl VulkanExecutable {
         // the arena in system RAM. Offsets come from the plan, not the memory,
         // so the same plan serves either buffer.
         if arena.in_vram() {
-            let (probe, _, _) = build_schedule(&graph, &arena, rng, attn_scratch, fold_meta);
+            let (probe, ..) = build_schedule(&graph, &arena, rng, attn_scratch, fold_meta);
             if probe
                 .iter()
                 .any(|st| !matches!(st, Step::Gpu { .. } | Step::ActCopy { .. }))
@@ -1556,7 +1587,7 @@ impl VulkanExecutable {
             .map(|&id| graph.node(id).shape.dtype())
             .collect();
 
-        let (schedule, deps, static_once_steps) =
+        let (schedule, deps, static_once_steps, rng_steps) =
             build_schedule(&graph, &arena, rng, attn_scratch, fold_meta);
         if rlx_ir::env::var("RLX_VULKAN_CHECK_CAST").as_deref() == Some("1") {
             let mut bad = 0usize;
@@ -1658,8 +1689,9 @@ impl VulkanExecutable {
         // Pre-record the static schedule into reusable command buffers (one per
         // maximal GPU run). The whole schedule — kernels, push constants,
         // workgroup counts — is fixed at compile time; per-step inputs are
-        // memcpy'd into the host-visible arena, never the command stream. So a
-        // single recording is valid for every `run`, turning each step into one
+        // memcpy'd into the host-visible arena, never the command stream
+        // (`set_rng` re-records what it changes). So a single recording is
+        // valid for every `run`, turning each step into one
         // `queue_submit` instead of allocate → record → fence → free.
         let cached = rlx_ir::env::var("RLX_VULKAN_NOCACHE").as_deref() != Some("1");
         let (segments, fence) = if cached {
@@ -1672,7 +1704,7 @@ impl VulkanExecutable {
             && arena.in_vram()
             && !arena.is_sharded()
             && !segments.is_empty()
-            && segments.iter().all(|sg| matches!(sg, Segment::Gpu(..)))
+            && segments.iter().all(|sg| matches!(sg, Segment::Gpu { .. }))
         {
             record_readback(dev, &mut arena, &graph)
         } else {
@@ -1687,7 +1719,7 @@ impl VulkanExecutable {
             let host = schedule.len() - gpu;
             let gpu_segs = segments
                 .iter()
-                .filter(|s| matches!(s, Segment::Gpu(..)))
+                .filter(|s| matches!(s, Segment::Gpu { .. }))
                 .count();
             let mut hist: HashMap<&'static str, usize> = HashMap::new();
             for s in &schedule {
@@ -1726,6 +1758,8 @@ impl VulkanExecutable {
             graph,
             arena,
             schedule,
+            deps,
+            rng_steps,
             static_once_steps,
             static_once_done: false,
             segments,
@@ -1995,8 +2029,52 @@ impl VulkanExecutable {
         }
     }
 
+    /// Override the RNG policy for in-graph random ops without recompiling.
+    ///
+    /// The seed is a push constant recorded into the segments' command
+    /// buffers, so a change rewrites the random fills' steps and re-records
+    /// the segments that hold them. Moving between an on-device stream
+    /// (`Philox` / `Zero`) and a host one (`Ort` / `Bnns`) swaps shaders for
+    /// host steps and rebuilds the executable around the same arena contents.
     pub fn set_rng(&mut self, rng: RngOptions) {
-        self.rng = rng;
+        let was = std::mem::replace(&mut self.rng, rng);
+        if was == rng {
+            return;
+        }
+        if rng_on_device(was) != rng_on_device(rng) {
+            let has_rng =
+                |n: &rlx_ir::Node| matches!(n.op, Op::RngNormal { .. } | Op::RngUniform { .. });
+            if self.graph.nodes().iter().any(has_rng) {
+                *self = self.clone_for_cache();
+            }
+            return;
+        }
+        // Host streams read `self.rng` when they run.
+        for &(i, node) in &self.rng_steps {
+            let (new_kernel, seed) = rng_fill(&self.graph.node(node).op, rng);
+            let Step::Gpu { kernel, push, .. } = &mut self.schedule[i] else {
+                unreachable!("rng step {i} is not a dispatch");
+            };
+            *kernel = new_kernel;
+            push[RNG_SEED_BYTE..RNG_SEED_BYTE + 8].copy_from_slice(&seed.to_le_bytes());
+        }
+        let dev = vulkan_device().expect("rlx-vulkan: no device");
+        let kern = kernels().expect("rlx-vulkan: no kernels");
+        for segment in &self.segments {
+            if let Segment::Gpu { cmd, steps, .. } = segment
+                && self.rng_steps.iter().any(|(i, _)| steps.contains(i))
+            {
+                // Every run waits for its submits, so the buffer is idle.
+                record_dispatches(
+                    dev,
+                    kern,
+                    &self.act_desc_sets,
+                    &self.schedule[steps.clone()],
+                    &self.deps[steps.clone()],
+                    *cmd,
+                );
+            }
+        }
     }
 
     pub fn rng(&self) -> RngOptions {
@@ -2072,7 +2150,7 @@ impl VulkanExecutable {
                 rlx_ir::env::flag("RLX_VULKAN_PROFILE").then(HashMap::new);
             for si in 0..nseg {
                 match &self.segments[si] {
-                    Segment::Gpu(cmd, label) => {
+                    Segment::Gpu { cmd, label, .. } => {
                         let cmd = *cmd;
                         let t0 = profile.as_ref().map(|_| std::time::Instant::now());
                         match self.readback.as_ref().filter(|_| {
@@ -2122,7 +2200,7 @@ impl VulkanExecutable {
                                 (sh, buf)
                             })
                             .collect();
-                        let ev = crate::host::eval_full(op, out_shape, &in_specs);
+                        let ev = crate::host::eval_full(op, out_shape, &in_specs, self.rng);
                         match ev.out {
                             crate::host::HostOut::F32(v) => self.arena.write_f32(*out, &v),
                             crate::host::HostOut::Bytes(b) => self.arena.write_bytes(*out, &b),
@@ -2323,7 +2401,7 @@ impl VulkanExecutable {
                                 (sh, buf)
                             })
                             .collect();
-                        let ev = crate::host::eval_full(&op, &out_shape, &in_specs);
+                        let ev = crate::host::eval_full(&op, &out_shape, &in_specs, self.rng);
                         match ev.out {
                             crate::host::HostOut::F32(v) => self.arena.write_f32(out, &v),
                             crate::host::HostOut::Bytes(b) => self.arena.write_bytes(out, &b),
@@ -2551,7 +2629,7 @@ impl Drop for VulkanExecutable {
                 .segments
                 .iter()
                 .filter_map(|s| match s {
-                    Segment::Gpu(cmd, _) => Some(*cmd),
+                    Segment::Gpu { cmd, .. } => Some(*cmd),
                     Segment::Host { .. }
                     | Segment::SpdHost { .. }
                     | Segment::ScanHost { .. }
@@ -2657,6 +2735,90 @@ fn record_readback(
     })
 }
 
+/// Record a run of dispatches into `cmd`, replacing what it held (the pool
+/// allows resetting single buffers). `deps` is the run's part of the schedule's.
+fn record_dispatches(
+    dev: &crate::device::VulkanDevice,
+    kern: &crate::kernels::Kernels,
+    act_desc_sets: &[vk::DescriptorSet],
+    run: &[Step],
+    run_deps: &[StepDep],
+    cmd: vk::CommandBuffer,
+) {
+    let layout = kern.pipeline_layout;
+    let no_barrier = rlx_ir::env::var("RLX_VULKAN_NOBARRIER").as_deref() == Some("1");
+    let full_barrier = rlx_ir::env::var("RLX_VULKAN_FULLBARRIER").as_deref() == Some("1");
+    unsafe {
+        dev.device
+            .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+            .expect("vk begin cmd");
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        let mut wrote: Vec<SlotSpan> = Vec::new();
+        let mut read: Vec<SlotSpan> = Vec::new();
+        for (j, step) in run.iter().enumerate() {
+            if let Step::Gpu {
+                kernel,
+                push,
+                groups,
+                act_shard,
+            } = step
+            {
+                let dep = &run_deps[j];
+                let raw = dep
+                    .reads
+                    .iter()
+                    .any(|r| wrote.iter().any(|w| r.overlaps(*w)));
+                let waw = wrote.iter().any(|w| dep.write.overlaps(*w));
+                let war = read.iter().any(|r| dep.write.overlaps(*r));
+                let hazard = raw || waw || war;
+                let emit_barrier = j > 0 && !no_barrier && (full_barrier || hazard);
+                if emit_barrier {
+                    dev.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[barrier],
+                        &[],
+                        &[],
+                    );
+                    wrote.clear();
+                    read.clear();
+                }
+                let desc_set = act_desc_sets
+                    .get(*act_shard as usize)
+                    .copied()
+                    .unwrap_or(act_desc_sets[0]);
+                dev.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    layout,
+                    0,
+                    &[desc_set],
+                    &[],
+                );
+                let pipeline = kern.pipeline(kernel);
+                dev.device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.device
+                    .cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+                dev.device.cmd_dispatch(cmd, groups.0, groups.1, groups.2);
+                if dep.write.len > 0 {
+                    wrote.push(dep.write);
+                }
+                for &r in &dep.reads {
+                    if r.len > 0 {
+                        read.push(r);
+                    }
+                }
+            }
+        }
+        dev.device.end_command_buffer(cmd).expect("vk end cmd");
+    }
+}
+
 fn record_segments(
     dev: &crate::device::VulkanDevice,
     kern: &crate::kernels::Kernels,
@@ -2664,13 +2826,9 @@ fn record_segments(
     schedule: &[Step],
     deps: &[StepDep],
 ) -> Vec<Segment> {
-    let layout = kern.pipeline_layout;
-    let no_barrier = rlx_ir::env::var("RLX_VULKAN_NOBARRIER").as_deref() == Some("1");
-    let full_barrier = rlx_ir::env::var("RLX_VULKAN_FULLBARRIER").as_deref() == Some("1");
     let mut segments = Vec::new();
     let n = schedule.len();
     let mut i = 0;
-    let mut dep_i = 0usize;
     while i < n {
         if matches!(schedule[i], Step::ActCopy { .. }) {
             if let Step::ActCopy {
@@ -2686,7 +2844,6 @@ fn record_segments(
                 });
             }
             i += 1;
-            dep_i += 1;
             continue;
         }
         let start = i;
@@ -2701,85 +2858,15 @@ fn record_segments(
                 Some(Step::Gpu { kernel, .. }) => *kernel,
                 _ => "",
             };
-            chunk_start = chunk_end;
-            let run_deps = &deps[dep_i..dep_i + run.len()];
-            dep_i += run.len();
+            let run_deps = &deps[chunk_start..chunk_end];
             let cmd = dev.alloc_primary_cmd();
-            unsafe {
-                dev.device
-                    .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
-                    .expect("vk begin cmd");
-                let barrier = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-                let mut wrote: Vec<SlotSpan> = Vec::new();
-                let mut read: Vec<SlotSpan> = Vec::new();
-                for (j, step) in run.iter().enumerate() {
-                    if let Step::Gpu {
-                        kernel,
-                        push,
-                        groups,
-                        act_shard,
-                    } = step
-                    {
-                        let dep = &run_deps[j];
-                        let raw = dep
-                            .reads
-                            .iter()
-                            .any(|r| wrote.iter().any(|w| r.overlaps(*w)));
-                        let waw = wrote.iter().any(|w| dep.write.overlaps(*w));
-                        let war = read.iter().any(|r| dep.write.overlaps(*r));
-                        let hazard = raw || waw || war;
-                        let emit_barrier = j > 0 && !no_barrier && (full_barrier || hazard);
-                        if emit_barrier {
-                            dev.device.cmd_pipeline_barrier(
-                                cmd,
-                                vk::PipelineStageFlags::COMPUTE_SHADER,
-                                vk::PipelineStageFlags::COMPUTE_SHADER,
-                                vk::DependencyFlags::empty(),
-                                &[barrier],
-                                &[],
-                                &[],
-                            );
-                            wrote.clear();
-                            read.clear();
-                        }
-                        let desc_set = act_desc_sets
-                            .get(*act_shard as usize)
-                            .copied()
-                            .unwrap_or(act_desc_sets[0]);
-                        dev.device.cmd_bind_descriptor_sets(
-                            cmd,
-                            vk::PipelineBindPoint::COMPUTE,
-                            layout,
-                            0,
-                            &[desc_set],
-                            &[],
-                        );
-                        let pipeline = kern.pipeline(kernel);
-                        dev.device
-                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                        dev.device.cmd_push_constants(
-                            cmd,
-                            layout,
-                            vk::ShaderStageFlags::COMPUTE,
-                            0,
-                            push,
-                        );
-                        dev.device.cmd_dispatch(cmd, groups.0, groups.1, groups.2);
-                        if dep.write.len > 0 {
-                            wrote.push(dep.write);
-                        }
-                        for &r in &dep.reads {
-                            if r.len > 0 {
-                                read.push(r);
-                            }
-                        }
-                    }
-                }
-                dev.device.end_command_buffer(cmd).expect("vk end cmd");
-            }
-            segments.push(Segment::Gpu(cmd, label));
+            record_dispatches(dev, kern, act_desc_sets, run, run_deps, cmd);
+            segments.push(Segment::Gpu {
+                cmd,
+                label,
+                steps: chunk_start..chunk_end,
+            });
+            chunk_start = chunk_end;
         }
         // A copy right after GPU work is the loop head's (its segment and its
         // dep): consuming it here dropped `Op::KvAppend`'s row write and set
@@ -2815,9 +2902,6 @@ fn record_segments(
                     thunk: thunk.clone(),
                 }),
                 Step::Gpu { .. } => {}
-            }
-            if !matches!(schedule[i], Step::ActCopy { .. }) {
-                dep_i += 1;
             }
             i += 1;
         }
@@ -3056,6 +3140,29 @@ struct StepDep {
     write: SlotSpan,
 }
 
+/// Whether `rng`'s stream has a shader; the other streams are host steps.
+fn rng_on_device(rng: RngOptions) -> bool {
+    use rlx_ir::RngBackend::{Philox, Zero};
+    matches!(rng.backend, Philox | Zero)
+}
+
+/// Byte offset of the 64-bit seed in the `rng_*` shaders' push block, after
+/// `n`, `out_off`, `mean` / `low` and `scale` / `high`.
+const RNG_SEED_BYTE: usize = 16;
+
+/// The shader and seed that fill `op`'s output under an on-device stream.
+fn rng_fill(op: &Op, rng: RngOptions) -> (&'static str, u64) {
+    let (kernel, key) = match op {
+        Op::RngNormal { key, .. } => ("rng_normal_philox", *key),
+        Op::RngUniform { key, .. } => ("rng_uniform_philox", *key),
+        other => unreachable!("{:?} is not a random fill", other.kind()),
+    };
+    if rng.backend == rlx_ir::RngBackend::Zero {
+        return ("rng_fill_zero", 0);
+    }
+    (kernel, rlx_ir::combine_seed(rng.seed, key))
+}
+
 fn push_gpu_step(
     binder: &mut ActBinder,
     steps: &mut Vec<Step>,
@@ -3086,13 +3193,20 @@ fn push_gpu_step(
 /// bound, so the runner replays them on the first `run()` and skips them after;
 /// on a Llama decode those packs are ~48% of all DRAM traffic (measured on
 /// Metal), and rebuilding a constant every token is pure waste.
+///
+/// The fourth lists the on-device random fills as (step, node).
 fn build_schedule(
     graph: &Graph,
     arena: &Arena,
     rng: RngOptions,
     attn_scratch: Option<SlotSpan>,
     fold_meta: Option<SlotSpan>,
-) -> (Vec<Step>, Vec<StepDep>, std::collections::HashSet<usize>) {
+) -> (
+    Vec<Step>,
+    Vec<StepDep>,
+    std::collections::HashSet<usize>,
+    Vec<(usize, NodeId)>,
+) {
     let mut steps = Vec::new();
     let mut deps: Vec<StepDep> = Vec::new();
     // Both conditions are required, same as Metal / wgpu / CUDA / ROCm:
@@ -3114,6 +3228,7 @@ fn build_schedule(
         m
     };
     let mut static_once_steps: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut rng_steps: Vec<(usize, NodeId)> = Vec::new();
     let mut binder = ActBinder::new();
     let kv_folds = kv_concat_folds(graph, arena);
     let folded_concats: std::collections::HashSet<NodeId> = kv_folds
@@ -7301,47 +7416,22 @@ fn build_schedule(
             // Philox and Zero streams have a shader; `Ort`/`Bnns` are parity
             // streams and keep the host route below.
             //
-            // Note what this also fixes: `host::eval` builds a fresh one-op CPU
-            // graph and never sees this executable's `RngOptions`, so before
-            // this arm `compile_rng(g, opts)` silently produced the *default*
-            // stream on Vulkan no matter what `opts.seed` said. The GPU path
-            // reads `rng` directly, so the seed now takes effect. Ort/Bnns still
-            // go through `host::eval` and still ignore it — narrower, not gone.
-            Op::RngNormal {
-                mean, scale, key, ..
-            }
+            // The seed here is the compile-time one; `set_rng` patches it.
+            Op::RngNormal { mean, scale, .. }
             | Op::RngUniform {
                 low: mean,
                 high: scale,
-                key,
                 ..
-            } if matches!(
-                rng.backend,
-                rlx_ir::RngBackend::Philox | rlx_ir::RngBackend::Zero
-            ) =>
-            {
-                let zero = matches!(rng.backend, rlx_ir::RngBackend::Zero);
-                let (seed_lo, seed_hi) = if zero {
-                    (0u32, 0u32)
-                } else {
-                    let seed = rlx_ir::combine_seed(rng.seed, *key);
-                    ((seed & 0xFFFF_FFFF) as u32, (seed >> 32) as u32)
-                };
+            } if rng_on_device(rng) => {
                 let n = numel(&dims(graph, out));
-                let kernel = if zero {
-                    "rng_fill_zero"
-                } else if matches!(node.op, Op::RngNormal { .. }) {
-                    "rng_normal_philox"
-                } else {
-                    "rng_uniform_philox"
-                };
+                let (kernel, seed) = rng_fill(&node.op, rng);
                 let push = Push::default()
                     .u(n as u32)
                     .u(binder.off(arena, out))
                     .f(*mean)
                     .f(*scale)
-                    .u(seed_lo)
-                    .u(seed_hi)
+                    .u(seed as u32)
+                    .u((seed >> 32) as u32)
                     .bytes();
                 push_gpu_step(
                     &mut binder,
@@ -7351,6 +7441,7 @@ fn build_schedule(
                     push,
                     groups1d(n, 256),
                 );
+                rng_steps.push((steps.len() - 1, out));
             }
 
             // ── Native general low-precision path (`scaled_lowp_*.comp`) ──
@@ -7695,5 +7786,30 @@ fn build_schedule(
     }
     binder.drain_copies(&mut steps, &mut deps);
     debug_assert_eq!(steps.len(), deps.len(), "schedule/deps length mismatch");
-    (steps, deps, static_once_steps)
+    (steps, deps, static_once_steps, rng_steps)
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::*;
+
+    fn gemv(n: u32, k: u32) -> Step {
+        Step::Gpu {
+            kernel: "dequant_matmul",
+            push: Push::default().u(n).u(k).bytes(),
+            groups: (n.div_ceil(64), 1, 1),
+            act_shard: 0,
+        }
+    }
+
+    /// A submission holds about 2²⁷ weights of row-loop GEMVs, however few
+    /// workgroups those are.
+    #[test]
+    fn wide_dequant_gemvs_are_split() {
+        let wide = vec![gemv(19968, 6656); 4];
+        assert_eq!(segment_end(&wide, 0, 4), 1);
+        assert_eq!(segment_end(&wide, 1, 4), 2);
+        let small = vec![gemv(1024, 1024); 100];
+        assert_eq!(segment_end(&small, 0, 100), 100);
+    }
 }

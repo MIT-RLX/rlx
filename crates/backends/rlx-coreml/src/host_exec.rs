@@ -261,6 +261,7 @@ pub fn run_host_node(
     _params: &HashMap<String, Vec<f32>>,
     typed_params: &crate::mil::TypedParams,
     writeback: &mut Vec<StateWriteback>,
+    rng: rlx_ir::RngOptions,
 ) -> Result<Vec<f32>> {
     let node = graph.node(id);
     let load = |nid: NodeId| -> Result<Vec<f32>> {
@@ -334,14 +335,7 @@ pub fn run_host_node(
         } => {
             let out_len = node.shape.num_elements().unwrap_or(0);
             let mut out = vec![0f32; out_len];
-            rlx_ir::fill_normal_like(
-                &mut out,
-                *mean,
-                *scale,
-                rlx_ir::RngOptions::default(),
-                *key,
-                *op_seed,
-            );
+            rlx_ir::fill_normal_like(&mut out, *mean, *scale, rng, *key, *op_seed);
             Ok(out)
         }
         Op::RngUniform {
@@ -352,14 +346,7 @@ pub fn run_host_node(
         } => {
             let out_len = node.shape.num_elements().unwrap_or(0);
             let mut out = vec![0f32; out_len];
-            rlx_ir::fill_uniform_like(
-                &mut out,
-                *low,
-                *high,
-                rlx_ir::RngOptions::default(),
-                *key,
-                *op_seed,
-            );
+            rlx_ir::fill_uniform_like(&mut out, *low, *high, rng, *key, *op_seed);
             Ok(out)
         }
         Op::WelchPeaks { k, n_segments } => {

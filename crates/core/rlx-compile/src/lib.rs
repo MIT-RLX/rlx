@@ -72,7 +72,9 @@ pub use inspect::{
 };
 pub use io_output_gate::SelectPeaksOnlyOutputs;
 pub use legalize::{LegalizeResult, format_legalize_error, legalize_for_backend};
-pub use legalize_broadcast::{LegalizeBroadcast, legalize_custom_attention_mask};
+pub use legalize_broadcast::{
+    LegalizeBroadcast, legalize_custom_attention_mask, run_strided_attention_mask,
+};
 pub use memory::{
     ArenaWidthPolicy, MemoryPlanOptions, ReaderIndex, SMALL_M_GROUPED, SharedWeightLayout,
     WeightSlot, is_elidable_bank_transpose, is_elidable_bank_transpose_gated,

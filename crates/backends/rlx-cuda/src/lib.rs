@@ -136,6 +136,16 @@ pub fn trim_device_memory_pool() {
     arena::trim_f32_arena_pool();
 }
 
+/// Free and total bytes of the device, as the driver reports them now.
+pub fn memory_info() -> Option<(usize, usize)> {
+    device::cuda_context()?.mem_get_info().ok()
+}
+
+/// [`vmem::set_device_limit`] on the default device; false without one.
+pub fn set_shared_param_device_limit(label: &str, bytes: Option<usize>) -> bool {
+    device::cuda_context().is_some_and(|c| vmem::set_device_limit(c.cu_device(), label, bytes))
+}
+
 /// HIP-CPU validation path — runs `.cu` kernels on CPU threads so we
 /// can numerically validate them on Mac/Docker without renting a CUDA
 /// box. Strictly a dev feature; never enabled in production.

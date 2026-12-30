@@ -7951,17 +7951,17 @@ pub(crate) fn encode_gated_delta_net(
 ) {
     // ulong float indices — Fara arenas put GDN scratch past 16 GiB.
     let f32_idx = |byte_off: usize| -> u64 { (byte_off / 4) as u64 };
-    // Simdgroup GDN (n==128) is the default: the column-private kernel launches
+    // Simdgroup GDN (n == 128 and n == 64) is the default: the column-private kernel launches
     // only b*h threads (~48 for Qwen3.6-27B) and left ~99% of the GPU idle —
     // it was 70% of decode time. The simdgroup variant (one simdgroup per state
     // column) is ~1.5× faster on decode and ~6× on prefill, bit-identical.
     // Opt out with RLX_METAL_GDN_SG_DISABLE=1.
-    let use_sg = state_size == 128 && !rlx_ir::env::flag("RLX_METAL_GDN_SG_DISABLE");
-    if use_sg {
-        enc.set_compute_pipeline_state(&k.gated_delta_net_sg);
-    } else {
-        enc.set_compute_pipeline_state(&k.gated_delta_net);
-    }
+    let use_sg = matches!(state_size, 64 | 128) && !rlx_ir::env::flag("RLX_METAL_GDN_SG_DISABLE");
+    enc.set_compute_pipeline_state(match (use_sg, state_size) {
+        (true, 64) => &k.gated_delta_net_sg64,
+        (true, _) => &k.gated_delta_net_sg,
+        (false, _) => &k.gated_delta_net,
+    });
     enc.set_buffer(0, Some(buffer), 0);
     let q_u = f32_idx(q);
     let k_u = f32_idx(k_off);

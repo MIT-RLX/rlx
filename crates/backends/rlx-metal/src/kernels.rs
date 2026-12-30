@@ -10643,13 +10643,97 @@ kernel void gated_delta_net(
         }
     }
 }
-// Simdgroup-cooperative GDN for n == 128 (Bonsai / Qwen3.5). llama.cpp-style:
-// one simdgroup owns one state column; 32 threads × 4 floats keep that column
+// Simdgroup-cooperative GDN for n == 128 (Bonsai / Qwen3.5) and n == 64
+// (Dory 2.0). llama.cpp-style:
+// one simdgroup owns one state column; 32 threads × n/32 floats keep that column
 // in registers and use simd_sum — no threadgroup barriers inside the scan.
 // Grid: (n/NSG, heads, batch) threadgroups, threads (32, NSG, 1).
 // Opt-in via RLX_METAL_GDN_SG=1; column-private kernel above is the default.
-constant uint GDN_SG_N = 128u;
 constant uint GDN_SG_NSG = 4u;
+
+template <uint N>
+void gated_delta_net_sg_impl(
+    device float* arena,
+    constant ulong& q_off,
+    constant ulong& k_off,
+    constant ulong& v_off,
+    constant ulong& g_off,
+    constant ulong& beta_off,
+    constant ulong& state_off,
+    constant ulong& dst_off,
+    constant uint4& dims, // batch, seq, heads, n
+    constant uint& use_carry,
+    constant uint& gate_per_channel,
+    uint3 tgpig,
+    uint3 tpitg
+) {
+    const uint R = N / 32u; // state rows per thread
+    const uint b = dims.x, s = dims.y, h = dims.z, n = dims.w;
+    if (n != N) return;
+
+    const uint tx = tpitg.x; // 0..31 within simdgroup
+    const uint ty = tpitg.y; // simdgroup index in threadgroup
+    const uint bi = tgpig.z;
+    const uint hi = tgpig.y;
+    const uint col = tgpig.x * GDN_SG_NSG + ty; // state column j
+    if (bi >= b || hi >= h || col >= n || tx >= 32u) return;
+
+    const float scale = rsqrt(float(n));
+    const ulong s_base = state_off + (ulong)((bi * h + hi) * n * n);
+    device float* s_mat = arena + s_base;
+
+    // Register tile of column `col`: S[is][col] for is = tx*R .. tx*R+R-1.
+    float ls[R];
+    #pragma unroll
+    for (uint j = 0u; j < R; ++j) {
+        const uint is = tx * R + j;
+        ls[j] = (use_carry != 0u) ? s_mat[is * n + col] : 0.0f;
+    }
+
+    const uint hs_n = h * n;
+    for (uint ti = 0u; ti < s; ++ti) {
+        const uint qkv_step = bi * s * hs_n + ti * hs_n + hi * n;
+        const uint gb_step  = bi * s * h + ti * h + hi;
+        device const float* q_ptr = arena + q_off + qkv_step;
+        device const float* k_ptr = arena + k_off + qkv_step;
+        device const float* v_ptr = arena + v_off + qkv_step;
+        const float g_exp = (gate_per_channel == 0u) ? exp(arena[g_off + gb_step]) : 0.0f;
+        const float beta_t = arena[beta_off + gb_step];
+
+        float s_k = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < R; ++j) {
+            const uint is = tx * R + j;
+            // per-channel decay uses the row/key channel `is`; per-head uses g_exp.
+            const float a = (gate_per_channel != 0u) ? exp(arena[g_off + qkv_step + is]) : g_exp;
+            ls[j] *= a;
+            s_k += ls[j] * k_ptr[is];
+        }
+        s_k = simd_sum(s_k);
+
+        const float d = (v_ptr[col] - s_k) * beta_t;
+
+        float y = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < R; ++j) {
+            const uint is = tx * R + j;
+            ls[j] += k_ptr[is] * d;
+            y += ls[j] * q_ptr[is];
+        }
+        y = simd_sum(y);
+
+        if (tx == 0u) {
+            arena[dst_off + qkv_step + col] = y * scale;
+        }
+    }
+
+    // Write column back (carry / next step).
+    #pragma unroll
+    for (uint j = 0u; j < R; ++j) {
+        const uint is = tx * R + j;
+        s_mat[is * n + col] = ls[j];
+    }
+}
 
 kernel void gated_delta_net_sg(
     device float* arena        [[buffer(0)]],
@@ -10666,71 +10750,27 @@ kernel void gated_delta_net_sg(
     uint3 tgpig                [[threadgroup_position_in_grid]],
     uint3 tpitg                [[thread_position_in_threadgroup]]
 ) {
-    const uint b = dims.x, s = dims.y, h = dims.z, n = dims.w;
-    if (n != GDN_SG_N) return;
+    gated_delta_net_sg_impl<128u>(
+        arena, q_off, k_off, v_off, g_off, beta_off, state_off, dst_off, dims, use_carry, gate_per_channel, tgpig, tpitg);
+}
 
-    const uint tx = tpitg.x; // 0..31 within simdgroup
-    const uint ty = tpitg.y; // simdgroup index in threadgroup
-    const uint bi = tgpig.z;
-    const uint hi = tgpig.y;
-    const uint col = tgpig.x * GDN_SG_NSG + ty; // state column j
-    if (bi >= b || hi >= h || col >= n || tx >= 32u) return;
-
-    const float scale = rsqrt(float(n));
-    const ulong s_base = state_off + (ulong)((bi * h + hi) * n * n);
-    device float* s_mat = arena + s_base;
-
-    // Register tile of column `col`: S[is][col] for is = tx*4 .. tx*4+3.
-    float ls[GDN_SG_NSG];
-    #pragma unroll
-    for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-        const uint is = tx * GDN_SG_NSG + j;
-        ls[j] = (use_carry != 0u) ? s_mat[is * n + col] : 0.0f;
-    }
-
-    const uint hs_n = h * n;
-    for (uint ti = 0u; ti < s; ++ti) {
-        const uint qkv_step = bi * s * hs_n + ti * hs_n + hi * n;
-        const uint gb_step  = bi * s * h + ti * h + hi;
-        device const float* q_ptr = arena + q_off + qkv_step;
-        device const float* k_ptr = arena + k_off + qkv_step;
-        device const float* v_ptr = arena + v_off + qkv_step;
-        const float g_exp = (gate_per_channel == 0u) ? exp(arena[g_off + gb_step]) : 0.0f;
-        const float beta_t = arena[beta_off + gb_step];
-
-        float s_k = 0.0f;
-        #pragma unroll
-        for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-            const uint is = tx * GDN_SG_NSG + j;
-            // per-channel decay uses the row/key channel `is`; per-head uses g_exp.
-            const float a = (gate_per_channel != 0u) ? exp(arena[g_off + qkv_step + is]) : g_exp;
-            ls[j] *= a;
-            s_k += ls[j] * k_ptr[is];
-        }
-        s_k = simd_sum(s_k);
-
-        const float d = (v_ptr[col] - s_k) * beta_t;
-
-        float y = 0.0f;
-        #pragma unroll
-        for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-            const uint is = tx * GDN_SG_NSG + j;
-            ls[j] += k_ptr[is] * d;
-            y += ls[j] * q_ptr[is];
-        }
-        y = simd_sum(y);
-
-        if (tx == 0u) {
-            arena[dst_off + qkv_step + col] = y * scale;
-        }
-    }
-
-    // Write column back (carry / next step).
-    #pragma unroll
-    for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-        const uint is = tx * GDN_SG_NSG + j;
-        s_mat[is * n + col] = ls[j];
-    }
+kernel void gated_delta_net_sg64(
+    device float* arena        [[buffer(0)]],
+    constant ulong& q_off      [[buffer(1)]],
+    constant ulong& k_off      [[buffer(2)]],
+    constant ulong& v_off      [[buffer(3)]],
+    constant ulong& g_off      [[buffer(4)]],
+    constant ulong& beta_off   [[buffer(5)]],
+    constant ulong& state_off  [[buffer(6)]],
+    constant ulong& dst_off    [[buffer(7)]],
+    constant uint4& dims       [[buffer(8)]], // batch, seq, heads, n
+    constant uint& use_carry   [[buffer(9)]],
+    constant uint& gate_per_channel [[buffer(10)]],
+    uint3 tgpig                [[threadgroup_position_in_grid]],
+    uint3 tpitg                [[thread_position_in_threadgroup]]
+) {
+    gated_delta_net_sg_impl<64u>(
+        arena, q_off, k_off, v_off, g_off, beta_off, state_off, dst_off, dims, use_carry, gate_per_channel, tgpig, tpitg);
 }
 
 // ── Gated DeltaNet backward (f32) ────────────────────────────────────
@@ -16231,6 +16271,7 @@ pub struct Kernels {
     pub fft_outer_r2_f32: ComputePipelineState,
     pub gated_delta_net: ComputePipelineState,
     pub gated_delta_net_sg: ComputePipelineState,
+    pub gated_delta_net_sg64: ComputePipelineState,
     pub gated_delta_net_backward: ComputePipelineState,
     pub selective_scan: ComputePipelineState,
     pub lstm: ComputePipelineState,
@@ -17097,6 +17138,7 @@ impl Kernels {
             fft_outer_r2_f32: pipeline("fft_outer_r2_f32"),
             gated_delta_net: pipeline("gated_delta_net"),
             gated_delta_net_sg: pipeline("gated_delta_net_sg"),
+            gated_delta_net_sg64: pipeline("gated_delta_net_sg64"),
             gated_delta_net_backward: pipeline("gated_delta_net_backward"),
             selective_scan: pipeline("selective_scan"),
             lstm: pipeline("lstm"),

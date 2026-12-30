@@ -228,6 +228,11 @@ pub fn strides_for_shape(
 ) -> (u32, u32, u32) {
     let last = shape[shape.len() - 1].unwrap_static() as u32;
     let hd_total = heads * head_dim;
+    // `[B, 1, S, D]`: one K / V head read by every query head (multi-query, or
+    // grouped queries with the groups as the batch).
+    if bhsd && shape.len() == 4 && heads > 1 && shape[1].unwrap_static() == 1 {
+        return (seq_extent * head_dim, 0, head_dim);
+    }
     if (shape.len() == 3 && last == hd_total) || (shape.len() == 4 && !bhsd) {
         strides_bshd(heads, head_dim, seq_extent)
     } else {
@@ -451,6 +456,29 @@ mod tests {
         }
         let out = cpu_attention_packed_bshd_qkv(&packed, b, s, nh, dh);
         assert_eq!(out.len(), b * s * hs);
+    }
+
+    /// A single K / V head is read by every query head: head stride 0, and the
+    /// batch stride of the rows that exist.
+    #[test]
+    fn one_kv_head_broadcasts() {
+        let f = DType::F32;
+        let q = Shape::new(&[2, 16, 5, 128], f);
+        let kv = Shape::new(&[2, 1, 77, 128], f);
+        let mask = Shape::new(&[1, 1, 5, 77], f);
+        let geom = attention_geom(&q, &kv, 16, 128);
+        assert_eq!((geom.batch, geom.seq_q, geom.seq_k), (2, 5, 77));
+        let st = attention_launch_strides(
+            geom,
+            q.dims(),
+            kv.dims(),
+            kv.dims(),
+            q.dims(),
+            Some(mask.dims()),
+        );
+        assert_eq!((st.k_batch, st.k_head, st.k_seq), (77 * 128, 0, 128));
+        assert_eq!((st.q_batch, st.q_head), (16 * 5 * 128, 5 * 128));
+        assert_eq!((st.mask_batch, st.mask_head, st.mask_q), (0, 0, 77));
     }
 
     #[test]

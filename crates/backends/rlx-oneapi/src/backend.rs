@@ -797,7 +797,7 @@ impl OneApiExecutable {
                             (sh, buf)
                         })
                         .collect();
-                    match host::eval(&node.op, &node.shape, &in_specs) {
+                    match host::eval(&node.op, &node.shape, &in_specs, self.rng) {
                         HostOut::F32(out) => {
                             f32v.insert(node.id, out);
                         }
@@ -1010,7 +1010,7 @@ impl OneApiExecutable {
                             (sh, buf)
                         })
                         .collect();
-                    match host::eval(&node.op, &node.shape, &in_specs) {
+                    match host::eval(&node.op, &node.shape, &in_specs, self.rng) {
                         HostOut::F32(out) => arena.write_f32(node.id, &out),
                         HostOut::Bytes(b) => arena.write_bytes(node.id, &b),
                     }

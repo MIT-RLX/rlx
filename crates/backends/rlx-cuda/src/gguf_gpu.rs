@@ -37,7 +37,27 @@ pub fn gguf_fused_m1_env_disabled() -> bool {
     )
 }
 
-/// Max f32 scratch for dequantized weights `[n, k]` across all GGUF ops.
+/// Most bytes of dequantized weight a GGUF matmul holds at once.
+const GGUF_SLICE_BYTES: usize = 64 << 20;
+
+/// Rows of the `[n, k]` weight [`run_dequant_matmul_gguf_gpu`] dequantizes at a
+/// time: all of them while the matrix fits [`GGUF_SLICE_BYTES`], otherwise a
+/// multiple of `matmul_bt`'s 32-column tile, so each output is computed as it
+/// would be unsliced. A 6656 × 19968 feed-forward matrix is 507 MiB as f32 and
+/// a 202048-row LM head 5 GiB, reserved in every executable that has one.
+pub fn gguf_slice_rows(scheme_id: u32, k: usize, n: usize) -> usize {
+    let whole = k * n * 4 <= GGUF_SLICE_BYTES
+        // Rows that share a block cannot be decoded apart.
+        || !k.is_multiple_of((scheme_from_id(scheme_id).gguf_block_size() as usize).max(1))
+        // The Hopper kernel has no output stride.
+        || crate::runtime_config().tma;
+    if whole {
+        return n;
+    }
+    (GGUF_SLICE_BYTES / (k * 4) / 32 * 32).max(32).min(n)
+}
+
+/// Max f32 scratch for dequantized weights across all GGUF ops.
 pub fn dequant_gguf_scratch_bytes(graph: &Graph) -> usize {
     let fused_disabled = gguf_fused_m1_env_disabled();
     let mut max = 0usize;
@@ -63,7 +83,7 @@ pub fn dequant_gguf_scratch_bytes(graph: &Graph) -> usize {
             {
                 continue;
             }
-            max = max.max(k * n * std::mem::size_of::<f32>());
+            max = max.max(k * gguf_slice_rows(scheme_id, k, n) * std::mem::size_of::<f32>());
         }
         // MxFp4x2 decodes into the same f32 [n,k] scratch before matmul_bt.
         if let Op::DequantMatMul { scheme } = &node.op
@@ -254,6 +274,19 @@ pub fn run_dequant_matmul_gguf_gemv_rows(
     out_byte_off: usize,
 ) {
     debug_assert!(gguf_gemv_rows_supported(scheme_id, m, k));
+    if scheme_id == 0
+        && run_q4k_fused(
+            ctx,
+            stream,
+            buffer,
+            (m, n, k),
+            x_byte_off,
+            w_byte_off,
+            out_byte_off,
+        )
+    {
+        return;
+    }
     let kernel = crate::kernels::dequant_matmul_gguf_gemv_rows_kernel(ctx);
     let cfg = LaunchConfig {
         grid_dim: ((n as u32).div_ceil(8), 1, 1),
@@ -444,6 +477,22 @@ pub fn run_dequant_matmul_gguf_gemv_m1(
         return;
     }
 
+    // Q4_K by default: the plain f32 kernel.
+    if scheme_id == 0
+        && gguf_gemv_elem_enabled()
+        && run_q4k_fused(
+            ctx,
+            stream,
+            buffer,
+            (1, n, k),
+            x_byte_off,
+            w_byte_off,
+            out_byte_off,
+        )
+    {
+        return;
+    }
+
     // Q8_0 / Q4_K / Q5_K / Q6_K: one block per row, threads striding its elements
     // (all busy at any k). `RLX_GGUF_GEMV_ELEM=0` keeps the one-thread-per-row
     // scalar kernel for Q4_K / Q6_K.
@@ -505,7 +554,87 @@ pub fn run_dequant_matmul_gguf_gemv_m1(
     }
 }
 
-/// Launch `matmul_bt`: `C[m,n] = A[m,k] @ W[n,k]^T` with row-major arena offsets.
+/// Double-single (compensated) dot-product accumulation — see matmul_bt.cu.
+/// Always on for Q1_0 (`default`) unless `RLX_CUDA_MATMUL_PRECISE=0`; also via
+/// `RLX_CUDA_PARITY` / `RLX_CUDA_NO_TF32`. Improves near-tie argmaxes for 1-bit.
+fn matmul_bt_precise(default: bool) -> bool {
+    let off = matches!(
+        rlx_ir::env::var("RLX_CUDA_MATMUL_PRECISE").as_deref(),
+        Some("0") | Some("false") | Some("off")
+    );
+    !off && (default
+        || rlx_ir::env::flag("RLX_CUDA_PARITY")
+        || rlx_ir::env::flag("RLX_CUDA_NO_TF32")
+        || rlx_ir::env::flag("RLX_CUDA_MATMUL_PRECISE"))
+}
+
+/// `X[m,k] @ W[n,k]^T` with `W` in Q4_K, decoded inside the multiply, in plain
+/// f32 sums: one warp per output row up to 4 rows, shared-memory tiles above.
+/// False when the kernels do not cover it, or where the compensated ones were
+/// asked for ([`matmul_bt_precise`]). `RLX_CUDA_Q4K_FUSED=0` turns them off.
+fn run_q4k_fused(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    buffer: &mut CudaSlice<f32>,
+    (m, n, k): (usize, usize, usize),
+    x_byte_off: usize,
+    w_byte_off: usize,
+    out_byte_off: usize,
+) -> bool {
+    use crate::kernels as ker;
+    let covered = k.is_multiple_of(256)
+        && x_byte_off.is_multiple_of(16)
+        && w_byte_off.is_multiple_of(16)
+        && !matmul_bt_precise(false)
+        && rlx_ir::env::var("RLX_CUDA_Q4K_FUSED").as_deref() != Some("0");
+    if !covered {
+        return false;
+    }
+    // Rows of X in a tile, and the threads that hold them.
+    let (kernel, tile, lanes) = match m {
+        1 => (ker::dequant_matmul_gguf_q4k_gemv1_kernel(ctx), 0, 0),
+        2..=4 => (ker::dequant_matmul_gguf_q4k_gemv4_kernel(ctx), 0, 0),
+        5..=16 => (ker::dequant_matmul_gguf_q4k_gemm16_kernel(ctx), 16, 4),
+        17..=64 => (ker::dequant_matmul_gguf_q4k_gemm32_kernel(ctx), 32, 4),
+        _ => (ker::dequant_matmul_gguf_q4k_gemm128_kernel(ctx), 128, 16),
+    };
+    let few = tile == 0;
+    let cfg = if few {
+        LaunchConfig {
+            grid_dim: (n.div_ceil(8) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        }
+    } else {
+        LaunchConfig {
+            grid_dim: (n.div_ceil(128) as u32, m.div_ceil(tile) as u32, 1),
+            block_dim: (16, lanes, 1),
+            shared_mem_bytes: 0,
+        }
+    };
+    let (m, n, k) = (m as u64, n as u64, k as u64);
+    let (n_k, k_n) = if few { (n, k) } else { (k, n) };
+    let (x, w) = (x_byte_off as u64 / 4, w_byte_off as u64);
+    let out = out_byte_off as u64 / 4;
+    let mut launcher = stream.launch_builder(&kernel.function);
+    launcher
+        .arg(&mut *buffer)
+        .arg(&m)
+        .arg(&n_k)
+        .arg(&k_n)
+        .arg(&x)
+        .arg(&w)
+        .arg(&out);
+    unsafe {
+        launcher
+            .launch(cfg)
+            .expect("rlx-cuda: fused Q4_K matmul launch failed");
+    }
+    true
+}
+
+/// Launch `matmul_bt`: `C[m,n] = A[m,k] @ W[n,k]^T` with row-major arena offsets;
+/// rows of `C` are `ldc` apart.
 fn run_matmul_bt(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
@@ -516,6 +645,7 @@ fn run_matmul_bt(
     x_byte_off: usize,
     w_byte_off: usize,
     out_byte_off: usize,
+    ldc: usize,
     precise_default: bool,
 ) {
     let kernel = matmul_bt_kernel(ctx);
@@ -527,36 +657,19 @@ fn run_matmul_bt(
     let m_u = m as u32;
     let k_u = k as u32;
     let n_u = n as u32;
+    let ldc_u = ldc as u32;
     // 64-bit element offsets: the packed 27B arena is >4 GB, so a u32 offset
     // truncates and the sgemm reads/writes the wrong rows (garbage logits).
     // Kernel params are `unsigned long long` (see matmul_bt.cu).
     let a_off = (x_byte_off / 4) as u64;
     let b_off = (w_byte_off / 4) as u64;
     let c_off = (out_byte_off / 4) as u64;
-    // Double-single (compensated) dot-product accumulation — see matmul_bt.cu.
-    // On by default for strict-parity runs; opt-in elsewhere via
-    // RLX_CUDA_MATMUL_PRECISE. Improves the k-reduction precision so a coarse
-    // 1-bit (Q1_0) model's near-tie argmaxes track the reference.
-    // Double-single (compensated) dot-product accumulation — see matmul_bt.cu.
-    // Always on for Q1_0 (`precise_default`) unless RLX_CUDA_MATMUL_PRECISE=0.
-    // Also via RLX_CUDA_PARITY / RLX_CUDA_NO_TF32. Improves near-tie argmaxes for 1-bit.
-    let precise_off = matches!(
-        rlx_ir::env::var("RLX_CUDA_MATMUL_PRECISE").as_deref(),
-        Some("0") | Some("false") | Some("off")
-    );
-    let precise: u32 = if precise_off {
-        0
-    } else {
-        (precise_default
-            || rlx_ir::env::flag("RLX_CUDA_PARITY")
-            || rlx_ir::env::flag("RLX_CUDA_NO_TF32")
-            || rlx_ir::env::flag("RLX_CUDA_MATMUL_PRECISE")) as u32
-    };
+    let precise = matmul_bt_precise(precise_default) as u32;
 
     // Opt-in Hopper TMA NT GEMM (`RLX_CUDA_TMA` on sm_90). Only when compensated
     // accumulation isn't requested (the TMA kernel does plain FMA) and the tile
     // is eligible; otherwise fall through to `matmul_bt`. Inert off sm_90.
-    if precise == 0 && crate::backend::tma_arch(ctx).is_some() {
+    if precise == 0 && ldc == n && crate::backend::tma_arch(ctx).is_some() {
         let base = {
             let (p, _guard) = buffer.device_ptr(stream);
             p
@@ -605,7 +718,8 @@ fn run_matmul_bt(
         .arg(&a_off)
         .arg(&b_off)
         .arg(&c_off)
-        .arg(&precise);
+        .arg(&precise)
+        .arg(&ldc_u);
     unsafe {
         launcher
             .launch(cfg)
@@ -671,11 +785,79 @@ pub fn run_dequant_matmul_mxfp4x2_gpu(
         x_byte_off,
         scratch_byte_off,
         out_byte_off,
+        n,
         false,
     );
 }
 
-/// Launch `dequant_gguf` into arena scratch, then `C = X @ W^T` via `matmul_bt`.
+/// Dequantize `total` weights at `w_byte_off` to f32 at `dst_byte_off`.
+fn run_dequant_gguf(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    buffer: &mut CudaSlice<f32>,
+    total: usize,
+    scheme_id: u32,
+    w_byte_off: usize,
+    dst_byte_off: usize,
+) {
+    // 64-bit arena offsets — see dequant_gguf.cu. The >4 GB packed-27B arena
+    // overflows u32 → wrong weight slot → garbage.
+    let w_off = w_byte_off as u64;
+    let dst_off = (dst_byte_off / 4) as u64;
+    // Q4_K / Q5_K / Q6_K, NVFP4, Q8_0, FP8-B128.
+    if matches!(scheme_id, 0..=2 | 11 | 20 | 30 | 31) && dst_byte_off.is_multiple_of(16) {
+        let kernel = crate::kernels::dequant_gguf_elem_kernel(ctx);
+        let cfg = LaunchConfig {
+            grid_dim: ((total / 8).div_ceil(256) as u32, 1, 1),
+            block_dim: (256u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let total_u = total as u64;
+        let mut launcher = stream.launch_builder(&kernel.function);
+        launcher
+            .arg(&mut *buffer)
+            .arg(&w_off)
+            .arg(&dst_off)
+            .arg(&total_u)
+            .arg(&scheme_id);
+        unsafe {
+            launcher
+                .launch(cfg)
+                .expect("rlx-cuda: dequant_gguf_elem launch failed");
+        }
+        return;
+    }
+    let num_blocks = total / scheme_from_id(scheme_id).gguf_block_size() as usize;
+    let threads = 256u32.min(num_blocks as u32).max(1);
+    let cfg = LaunchConfig {
+        grid_dim: (num_blocks.div_ceil(threads as usize) as u32, 1, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let nb_u32 = num_blocks as u32;
+    let kernel = dequant_gguf_kernel(ctx);
+    // Materialise the IQ grid LUT on this context once (cached). Bound
+    // as a kernel arg unconditionally — non-IQ schemes ignore the pointer.
+    let lut = crate::iq_grid::cuda_iq_grid_buffer(ctx, stream);
+    use cudarc::driver::DevicePtr;
+    let (lut_ptr, _lut_rec) = lut.device_ptr(stream);
+    let mut launcher = stream.launch_builder(&kernel.function);
+    launcher
+        .arg(&mut *buffer)
+        .arg(&w_off)
+        .arg(&dst_off)
+        .arg(&scheme_id)
+        .arg(&nb_u32)
+        .arg(&lut_ptr);
+    unsafe {
+        launcher
+            .launch(cfg)
+            .expect("rlx-cuda: dequant_gguf launch failed");
+    }
+}
+
+/// Dequantize into arena scratch, then `C = X @ W^T` via `matmul_bt`,
+/// [`gguf_slice_rows`] rows of `W` at a time.
 pub fn run_dequant_matmul_gguf_gpu(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
@@ -691,44 +873,11 @@ pub fn run_dequant_matmul_gguf_gpu(
 ) {
     let scheme = scheme_from_id(scheme_id);
     let block_elems = scheme.gguf_block_size() as usize;
-    let total = k * n;
-    let num_blocks = total / block_elems.max(1);
-    if num_blocks == 0 {
+    let slice = gguf_slice_rows(scheme_id, k, n);
+    if k * n / block_elems.max(1) == 0 {
         panic!(
             "rlx-cuda: dequant_gguf num_blocks=0 (m={m}, k={k}, n={n}, scheme_id={scheme_id}, block_elems={block_elems})"
         );
-    }
-
-    let kernel = dequant_gguf_kernel(ctx);
-    let threads = 256u32.min(num_blocks as u32).max(1);
-    let grid = num_blocks.div_ceil(threads as usize) as u32;
-    let cfg = LaunchConfig {
-        grid_dim: (grid, 1, 1),
-        block_dim: (threads, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    // 64-bit arena offsets — see matmul_bt.cu / dequant_gguf.cu. The >4 GB
-    // packed-27B arena overflows u32 → wrong weight slot → garbage.
-    let dst_f32_off = (scratch_byte_off / 4) as u64;
-    let w_off_u64 = w_byte_off as u64;
-    let nb_u32 = num_blocks as u32;
-    // Materialise the IQ grid LUT on this context once (cached). Bound
-    // as a kernel arg unconditionally — non-IQ schemes ignore the pointer.
-    let lut = crate::iq_grid::cuda_iq_grid_buffer(ctx, stream);
-    use cudarc::driver::DevicePtr;
-    let (lut_ptr, _lut_rec) = lut.device_ptr(stream);
-    let mut launcher = stream.launch_builder(&kernel.function);
-    launcher
-        .arg(&mut *buffer)
-        .arg(&w_off_u64)
-        .arg(&dst_f32_off)
-        .arg(&scheme_id)
-        .arg(&nb_u32)
-        .arg(&lut_ptr);
-    unsafe {
-        launcher
-            .launch(cfg)
-            .expect("rlx-cuda: dequant_gguf launch failed");
     }
 
     // Scheme 24 = GgufQ1_0 — auto-enable compensated matmul by default.
@@ -741,22 +890,46 @@ pub fn run_dequant_matmul_gguf_gpu(
     let precise_min_k =
         rlx_ir::env::var("RLX_CUDA_MATMUL_PRECISE_MIN_K").and_then(|v| v.parse::<usize>().ok());
     let precise_default = scheme_id == 24 || precise_min_k.is_some_and(|t| k >= t);
-    let precise_off = matches!(
-        rlx_ir::env::var("RLX_CUDA_MATMUL_PRECISE").as_deref(),
-        Some("0") | Some("false") | Some("off")
-    );
-    run_matmul_bt(
-        ctx,
-        stream,
-        buffer,
-        m,
-        k,
-        n,
-        x_byte_off,
-        scratch_byte_off,
-        out_byte_off,
-        precise_default && !precise_off,
-    );
+    let precise = matmul_bt_precise(precise_default);
+    if scheme_id == 0
+        && !precise
+        && run_q4k_fused(
+            ctx,
+            stream,
+            buffer,
+            (m, n, k),
+            x_byte_off,
+            w_byte_off,
+            out_byte_off,
+        )
+    {
+        return;
+    }
+    for at in (0..n).step_by(slice) {
+        let rows = slice.min(n - at);
+        run_dequant_gguf(
+            ctx,
+            stream,
+            buffer,
+            k * rows,
+            scheme_id,
+            w_byte_off + slab_bytes_for(scheme, k, at),
+            scratch_byte_off,
+        );
+        run_matmul_bt(
+            ctx,
+            stream,
+            buffer,
+            m,
+            k,
+            rows,
+            x_byte_off,
+            scratch_byte_off,
+            out_byte_off + at * 4,
+            n,
+            precise,
+        );
+    }
 }
 
 /// GPU dequant + grouped matmul for MoE packed expert stacks.
@@ -782,7 +955,6 @@ pub fn run_dequant_grouped_matmul_gguf_gpu(
 ) {
     let scheme = scheme_from_id(scheme_id);
     let slab_bytes = slab_bytes_for(scheme, k, n);
-    let num_blocks = (k * n) / scheme.gguf_block_size() as usize;
 
     stream
         .synchronize()
@@ -814,40 +986,13 @@ pub fn run_dequant_grouped_matmul_gguf_gpu(
         )
         .expect("rlx-cuda: grouped gguf pack_in htod failed");
 
-    let kernel = dequant_gguf_kernel(ctx);
-    let block = 256u32.min(num_blocks as u32).max(1);
-    let grid = num_blocks.div_ceil(block as usize) as u32;
-    let cfg = LaunchConfig {
-        grid_dim: (grid, 1, 1),
-        block_dim: (block, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    let dst_f32_off = (dequant_off / 4) as u64; // 64-bit: >4 GB arena (see dequant_gguf.cu)
-    let nb_u32 = num_blocks as u32;
-
-    let lut = crate::iq_grid::cuda_iq_grid_buffer(ctx, stream);
-    use cudarc::driver::DevicePtr;
-    let (lut_ptr, _lut_rec) = lut.device_ptr(stream);
     for e in 0..num_experts {
         let count = offsets[e + 1] - offsets[e];
         if count == 0 {
             continue;
         }
         let w_off = w_byte_off + e * slab_bytes;
-        let w_off_u64 = w_off as u64; // 64-bit: >4 GB arena (see dequant_gguf.cu)
-        let mut launcher = stream.launch_builder(&kernel.function);
-        launcher
-            .arg(&mut *buffer)
-            .arg(&w_off_u64)
-            .arg(&dst_f32_off)
-            .arg(&scheme_id)
-            .arg(&nb_u32)
-            .arg(&lut_ptr);
-        unsafe {
-            launcher
-                .launch(cfg)
-                .expect("rlx-cuda: grouped dequant_gguf launch failed");
-        }
+        run_dequant_gguf(ctx, stream, buffer, k * n, scheme_id, w_off, dequant_off);
 
         let in_start = offsets[e];
         run_matmul_bt(
@@ -860,6 +1005,7 @@ pub fn run_dequant_grouped_matmul_gguf_gpu(
             pack_in_off + in_start * k * 4,
             dequant_off,
             pack_out_off + in_start * n * 4,
+            n,
             scheme_id == 24,
         );
     }
@@ -962,5 +1108,16 @@ mod tests {
             );
         }
         assert!(!gguf_grouped_small_m_supported(0, ADA_MOE_MAX_ROWS + 1, k));
+    }
+
+    #[test]
+    fn wide_matrices_are_dequantized_in_slices() {
+        // Small enough: whole. k = 128 splits Q4_K's 256-value blocks: whole.
+        assert_eq!(gguf_slice_rows(0, 2048, 2048), 2048);
+        assert_eq!(gguf_slice_rows(0, 128, 1 << 20), 1 << 20);
+        for (k, n) in [(6656, 19968), (19968, 6656), (6656, 202048)] {
+            let r = gguf_slice_rows(0, k, n);
+            assert!(r.is_multiple_of(32) && r < n && r * k * 4 <= GGUF_SLICE_BYTES);
+        }
     }
 }

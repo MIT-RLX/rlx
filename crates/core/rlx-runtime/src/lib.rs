@@ -60,6 +60,36 @@ pub fn set_param_sharing_scope(label: &str) {
     let _ = label;
 }
 
+/// Let go of the device weights shared under `label` ([`with_param_sharing_scope`]).
+///
+/// CUDA and ROCm hold them for later compiles, so a model that is dropped keeps
+/// its weights on the device until this is called. Executables still alive keep
+/// theirs; the next compile under `label` uploads them again. No-op elsewhere:
+/// CPU and Metal free shared weights with their last executable.
+pub fn release_param_sharing_scope(label: &str) {
+    #[cfg(feature = "cuda")]
+    rlx_cuda::vmem::release_scope_label(label);
+    #[cfg(feature = "rocm")]
+    rlx_rocm::vmem::release_scope_label(label);
+    let _ = label;
+}
+
+/// Keep at most `bytes` of the weights shared under `label` in `device`'s own
+/// memory and the rest in host memory its kernels read over the bus: slower per
+/// byte moved out, but a model a little too large still runs. `None` lifts the
+/// limit. Call it before the first compile under `label`; it lasts across
+/// [`release_param_sharing_scope`]. False, changing nothing, where the backend
+/// cannot do it: anything but CUDA (12.2 or later, with
+/// `RLX_CUDA_SHARED_PARAMS`).
+pub fn set_param_sharing_device_limit(device: Device, label: &str, bytes: Option<usize>) -> bool {
+    #[cfg(feature = "cuda")]
+    if device == Device::Cuda {
+        return rlx_cuda::set_shared_param_device_limit(label, bytes);
+    }
+    let _ = (device, label, bytes);
+    false
+}
+
 /// A process-wide lock around scoped compiles, reentrant per thread.
 mod scope_section {
     use std::cell::Cell;
@@ -368,7 +398,7 @@ pub use device_bench::{DeviceBenchResult, benchmark_devices, warm_all};
 pub use device_ext::available_apple_devices;
 pub use device_ext::{
     BROWSER_DEVICE_PRIORITY, available_browser_devices, available_devices,
-    detected_unavailable_devices, devices_for, dispatch_report_for_device,
+    detected_unavailable_devices, device_memory, devices_for, dispatch_report_for_device,
     dispatch_report_for_device_with_options, fastest_device, feature_compiled,
     first_unsupported_op, first_unsupported_op_with_options, full_name, is_available,
     legalize_graph_for_device, legalize_graph_for_device_with_options,

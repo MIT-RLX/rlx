@@ -915,6 +915,33 @@ impl Tensor {
         Self::new(self.handle.clone(), id)
     }
 
+    /// Attention of `self` (`[B, H, Q, D]`) with an additive `mask`
+    /// ([`MaskKind::Bias`], any axis but the last two broadcast). On CUDA `k`
+    /// and `v` may have one head (`[B, 1, S, D]`), read by all `H`.
+    pub fn attention_bias(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        mask: &Tensor,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Self {
+        let inputs = vec![self.id, self.adopt(k), self.adopt(v), self.adopt(mask)];
+        let id = self.handle.with_graph(|g| {
+            let s = rlx_ir::shape::attention_shape(g.shape(self.id));
+            let op = rlx_ir::Op::Attention {
+                num_heads,
+                head_dim,
+                v_head_dim: None,
+                mask_kind: MaskKind::Bias,
+                score_scale: None,
+                attn_logit_softcap: None,
+            };
+            g.add_node(op, inputs, s)
+        });
+        Self::new(self.handle.clone(), id)
+    }
+
     pub fn rope(&self, cos: &Tensor, sin: &Tensor, head_dim: usize) -> Self {
         let cos_id = self.adopt(cos);
         let sin_id = self.adopt(sin);

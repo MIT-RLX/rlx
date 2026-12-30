@@ -116,6 +116,11 @@ pub enum LeafSource {
     Input(String),
     Param(String),
     Const(Vec<f32>),
+    /// A random op's values under the current RNG policy ([`Plan::set_rng`]).
+    Random {
+        op: Op,
+        data: Vec<f32>,
+    },
 }
 
 /// One executable step. `out`/`a`/`b`/… are *slot* indices into the value
@@ -854,9 +859,45 @@ pub(crate) fn lanes(dt: DType) -> usize {
     }
 }
 
+/// `out` filled by the random op `op` under `rng`.
+fn fill_random(op: &Op, rng: rlx_ir::RngOptions, out: &mut [f32]) {
+    match op {
+        Op::RngNormal {
+            mean,
+            scale,
+            key,
+            op_seed,
+        } => rlx_ir::fill_normal_like(out, *mean, *scale, rng, *key, *op_seed),
+        Op::RngUniform {
+            low,
+            high,
+            key,
+            op_seed,
+        } => rlx_ir::fill_uniform_like(out, *low, *high, rng, *key, *op_seed),
+        other => unreachable!("{:?} is not a random op", other.kind()),
+    }
+}
+
 /// Flatten a logical shape to a 2D texture footprint `(rows, cols)`, preserving
 /// row-major element order (cols = last dim).
 impl Plan {
+    /// Recompute the plan's random leaves under `rng`. Returns their slots,
+    /// whose textures an executor may still hold.
+    pub fn set_rng(&mut self, rng: rlx_ir::RngOptions) -> Vec<usize> {
+        let mut slots = Vec::new();
+        for step in &mut self.steps {
+            if let Step::Leaf {
+                out,
+                src: LeafSource::Random { op, data },
+            } = step
+            {
+                fill_random(op, rng, data);
+                slots.push(*out);
+            }
+        }
+        slots
+    }
+
     /// The largest texture side this plan needs: every tensor is one
     /// `rows × cols` texture, and WebGL caps each side at `MAX_TEXTURE_SIZE`
     /// (16384 on most desktop browsers). Index tables are laid out wide and do
@@ -2795,47 +2836,19 @@ fn lower(graph: &Graph) -> Result<Plan> {
                 let scale = norm.output_scale(n, *inverse);
                 emit_fft(&mut b, input_slot(0)?, out, rows, n, block, *inverse, scale);
             }
-            Op::RngUniform {
-                low,
-                high,
-                key,
-                op_seed,
-            } => {
+            Op::RngUniform { .. } | Op::RngNormal { .. } => {
                 // Counter-based and keyed by the node, so the values are fixed
-                // by the graph: computed here with the default RNG policy (the
-                // one an rlx-cpu session uses) and uploaded as a constant.
-                let mut v = vec![0f32; total(&dims)];
-                rlx_ir::fill_uniform_like(
-                    &mut v,
-                    *low,
-                    *high,
-                    rlx_ir::RngOptions::default(),
-                    *key,
-                    *op_seed,
-                );
+                // by the graph and the RNG policy: computed here under the
+                // default one and uploaded as a constant. `Plan::set_rng`
+                // recomputes them.
+                let mut data = vec![0f32; total(&dims)];
+                fill_random(&node.op, rlx_ir::RngOptions::default(), &mut data);
                 b.emit(Step::Leaf {
                     out,
-                    src: LeafSource::Const(v),
-                });
-            }
-            Op::RngNormal {
-                mean,
-                scale,
-                key,
-                op_seed,
-            } => {
-                let mut v = vec![0f32; total(&dims)];
-                rlx_ir::fill_normal_like(
-                    &mut v,
-                    *mean,
-                    *scale,
-                    rlx_ir::RngOptions::default(),
-                    *key,
-                    *op_seed,
-                );
-                b.emit(Step::Leaf {
-                    out,
-                    src: LeafSource::Const(v),
+                    src: LeafSource::Random {
+                        op: node.op.clone(),
+                        data,
+                    },
                 });
             }
             Op::Cholesky

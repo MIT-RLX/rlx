@@ -76,6 +76,14 @@ pub fn run_static_strided(graph: Graph) -> Graph {
     legalize_custom_attention_mask(run_impl(graph, true).0)
 }
 
+/// As [`run`], for a backend whose forward attention kernels take the mask's
+/// strides ([`rlx_ir::mask_strides_for_shape`]; rlx-cuda): a rank-4 additive
+/// mask shared over heads stays one copy. Widened, a `[1, 1, 128, 32K]` mask
+/// for 2 × 16 heads is 0.5 GiB.
+pub fn run_strided_attention_mask(graph: Graph) -> Graph {
+    legalize_attention_mask(run_with_remap(graph).0, true)
+}
+
 /// Run the pass and additionally return a `NodeId` remap from old →
 /// new graph. Useful when callers need to translate references
 /// (inputs, params, outputs) they captured before legalization.
@@ -157,6 +165,10 @@ fn legalize_node(
 /// the batch gave every head above 0 another row's bias or bytes past the
 /// end of the tensor. It is widened to `[B, H, S_q, S_k]` once per mask.
 pub fn legalize_custom_attention_mask(graph: Graph) -> Graph {
+    legalize_attention_mask(graph, false)
+}
+
+fn legalize_attention_mask(graph: Graph, strided: bool) -> Graph {
     let needs = graph.nodes().iter().any(|n| {
         matches!(
             n.op,
@@ -181,7 +193,15 @@ pub fn legalize_custom_attention_mask(graph: Graph) -> Graph {
     for node in graph.nodes() {
         let new_inputs: Vec<NodeId> = node.inputs.iter().map(|id| id_map[id]).collect();
         let new_id = widen_custom_mask(node, &graph, &new_inputs, &mut out)
-            .or_else(|| widen_bias_mask(node, &graph, &new_inputs, &mut out, &mut widened))
+            .or_else(|| {
+                let by_stride = strided
+                    && matches!(node.op, Op::Attention { .. })
+                    && graph.node(*node.inputs.get(3)?).shape.rank() == 4;
+                if by_stride {
+                    return None;
+                }
+                widen_bias_mask(node, &graph, &new_inputs, &mut out, &mut widened)
+            })
             .unwrap_or_else(|| out.add_node(node.op.clone(), new_inputs, node.shape.clone()));
         id_map.insert(node.id, new_id);
     }

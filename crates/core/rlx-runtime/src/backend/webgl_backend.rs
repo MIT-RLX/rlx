@@ -10,6 +10,7 @@ pub struct WebglBackend;
 
 struct WebglExecutable {
     plan: Plan,
+    rng: rlx_ir::RngOptions,
     params: HashMap<String, HostParam>,
     /// this executable's plan, to the shared backend's caches
     #[cfg(target_family = "wasm")]
@@ -196,7 +197,6 @@ impl Backend for WebglBackend {
     }
 
     fn compile(&self, graph: Graph, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
-        let _ = options;
         if let Some(reason) = crate::browser_support::collective_block_reason(&graph) {
             panic!("{reason}");
         }
@@ -249,12 +249,15 @@ impl Backend for WebglBackend {
                 );
             }
         }
-        Box::new(WebglExecutable {
+        let mut exe = WebglExecutable {
             plan,
+            rng: rlx_ir::RngOptions::default(),
             params: HashMap::new(),
             #[cfg(target_family = "wasm")]
             id: shared::next_id(),
-        })
+        };
+        exe.set_rng(options.rng);
+        Box::new(exe)
     }
 }
 
@@ -288,6 +291,24 @@ impl ExecutableGraph for WebglExecutable {
         self.params
             .insert(name.to_string(), HostParam::F32(data.to_vec()));
         self.forget_uploaded(name);
+    }
+
+    fn set_rng(&mut self, rng: rlx_ir::RngOptions) {
+        if std::mem::replace(&mut self.rng, rng) == rng {
+            return;
+        }
+        let slots = self.plan.set_rng(rng);
+        #[cfg(target_family = "wasm")]
+        if let Some(gl) = shared::existing() {
+            for &slot in &slots {
+                gl.forget_leaf_of(self.id, slot);
+            }
+        }
+        let _ = slots;
+    }
+
+    fn rng(&self) -> rlx_ir::RngOptions {
+        self.rng
     }
 
     fn run(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
@@ -345,6 +366,7 @@ impl ExecutableGraph for WebglExecutable {
     fn clone_box(&self) -> Box<dyn ExecutableGraph> {
         Box::new(WebglExecutable {
             plan: self.plan.clone(),
+            rng: self.rng,
             params: self.params.clone(),
             #[cfg(target_family = "wasm")]
             id: shared::next_id(),

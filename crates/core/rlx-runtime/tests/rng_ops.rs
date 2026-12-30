@@ -448,3 +448,74 @@ fn set_rng_switches_native_backend_rocm() {
     assert_eq!(philox, again);
     assert_ne!(philox, zero);
 }
+
+/// Every backend draws what the policy says, whether it came with the compile
+/// options or from `set_rng` afterwards. Vulkan, oneAPI, CoreML and WebGL each
+/// dropped it somewhere on the way, and a graph reseeded between runs repeated
+/// its first draws.
+///
+/// The TPU is left out: XLA's own `rng` does not promise these streams.
+#[test]
+fn every_backend_follows_the_policy() {
+    let _gpu = common::serialize_gpu();
+    const N: usize = 65;
+    const KEY: u64 = 0x5eed_1234_abcd_0001;
+    let shape = Shape::new(&[N], DType::F32);
+    let mut g = Graph::new("rng_policy");
+    let w = g.input("w", shape.clone());
+    let normal = Op::RngNormal {
+        mean: 0.5,
+        scale: 2.0,
+        key: KEY,
+        op_seed: None,
+    };
+    let uniform = Op::RngUniform {
+        low: -1.0,
+        high: 3.0,
+        key: KEY + 1,
+        op_seed: None,
+    };
+    let a = g.add_node(normal, vec![], shape.clone());
+    let b = g.add_node(uniform, vec![], shape.clone());
+    let a = g.binary(rlx_ir::op::BinaryOp::Mul, a, w, shape.clone());
+    let b = g.binary(rlx_ir::op::BinaryOp::Mul, b, w, shape);
+    g.set_outputs(vec![a, b]);
+    let weights: Vec<f32> = (0..N).map(|i| 0.5 + i as f32 / 100.0).collect();
+
+    let check = |what: String, got: Vec<Vec<f32>>, rng: RngOptions| {
+        let (mut a, mut b) = (vec![0.0; N], vec![0.0; N]);
+        rlx_ir::fill_normal_like(&mut a, 0.5, 2.0, rng, KEY, None);
+        rlx_ir::fill_uniform_like(&mut b, -1.0, 3.0, rng, KEY + 1, None);
+        for (got, want) in got.iter().zip([a, b]) {
+            assert_eq!(got.len(), N, "{what}");
+            for ((g, r), w) in got.iter().zip(&want).zip(&weights) {
+                assert!((g - r * w).abs() < 5e-5, "{what}: {g} vs {}", r * w);
+            }
+        }
+    };
+    for device in rlx_runtime::available_devices() {
+        if device == Device::Tpu || !rlx_runtime::device_ext::supports_graph(device, &g) {
+            println!("{device:?}: skipped");
+            continue;
+        }
+        let compile =
+            |rng| Session::new(device).compile_with(g.clone(), &CompileOptions::new().rng(rng));
+        let mut reused = compile(RngOptions::philox(9));
+        for rng in [
+            RngOptions::philox(1),
+            RngOptions::philox(2),
+            RngOptions::zero(),
+            RngOptions::ort(3),
+            RngOptions::ort(4),
+            RngOptions::philox(1),
+        ] {
+            let fresh = compile(rng).run(&[("w", &weights)]);
+            check(format!("{device:?} compiled with {rng:?}"), fresh, rng);
+            reused.set_rng(rng);
+            assert_eq!(reused.rng(), rng, "{device:?}");
+            let got = reused.run(&[("w", &weights)]);
+            check(format!("{device:?} set_rng {rng:?}"), got, rng);
+        }
+        println!("{device:?}: ok");
+    }
+}

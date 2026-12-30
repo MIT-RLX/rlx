@@ -5112,6 +5112,15 @@
         layer: EnvLayer::Backend("cuda"),
     },
     EnvVarEntry {
+        name: "RLX_CUDA_Q4K_FUSED",
+        group: "cuda",
+        summary: "Q4_K matmuls decoded inside the multiply in plain f32 sums (default 1; 0 restores the compensated kernels)",
+        kind: EnvKind::BoolOr { default: true },
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("cuda"),
+    },
+    EnvVarEntry {
         name: "RLX_CUDA_Q4K_GEMV_COOP",
         group: "cuda",
         summary: "Opt in to the cooperative block-per-row Q4_K GEMV",

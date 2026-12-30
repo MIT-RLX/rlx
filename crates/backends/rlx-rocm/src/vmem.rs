@@ -283,12 +283,28 @@ pub fn scope() -> u64 {
 }
 
 pub fn set_scope_from_label(label: &str) {
+    set_scope(scope_of(label));
+}
+
+/// Forget the shared weights of `label`'s scope on every device. Executables
+/// that map them keep them until they drop; the next compile under the label
+/// uploads again.
+pub fn release_scope_label(label: &str) {
+    let scope = scope_of(label);
+    if let Some(reg) = REGIONS.get() {
+        reg.lock()
+            .expect("rlx-rocm: shared-param registry poisoned")
+            .retain(|&(_, s), _| s != scope);
+    }
+}
+
+fn scope_of(label: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in label.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    set_scope(h | 1);
+    h | 1
 }
 
 /// One executable's VA range: `[ shared_lo | private activations | shared_hi ]`.

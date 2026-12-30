@@ -33,7 +33,9 @@ extern "C" __global__ void matmul_bt(
     // model can flip a near-tie argmax; the compensated sum converges to the
     // true dot product both paths approximate. `precise == 0` keeps the fast
     // single-f32 path untouched.
-    unsigned int precise
+    unsigned int precise,
+    // Row stride of C: `n`, or more when B is a slice of a taller matrix.
+    unsigned int ldc
 ) {
     __shared__ float tile_a[TILE_M][TILE_K];
     __shared__ float tile_b[TILE_K][TILE_N];
@@ -148,7 +150,7 @@ extern "C" __global__ void matmul_bt(
             if (global_col >= n) {
                 continue;
             }
-            arena[c_off + global_row * n + global_col] =
+            arena[c_off + (unsigned long long)global_row * ldc + global_col] =
                 precise ? (acc[i][j] + comp[i][j]) : acc[i][j];
         }
     }

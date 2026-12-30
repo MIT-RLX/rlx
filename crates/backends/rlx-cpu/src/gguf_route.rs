@@ -95,6 +95,8 @@ pub(crate) struct RouteInputs {
     pub q4k_exact: bool,
     /// Built with the `int8-gemv` feature on x86_64.
     pub int8_gemv: bool,
+    /// [`crate::q4k_simd`] runs here.
+    pub q4k_simd: bool,
 }
 
 impl RouteInputs {
@@ -109,6 +111,7 @@ impl RouteInputs {
                 .unwrap_or(usize::MAX),
             q4k_exact: rlx_ir::env::flag("RLX_Q4K_EXACT_GEMV"),
             int8_gemv: cfg!(all(feature = "int8-gemv", target_arch = "x86_64")),
+            q4k_simd: crate::q4k_simd::available(),
         }
     }
 }
@@ -146,6 +149,12 @@ pub(crate) fn plan(m: usize, k: usize, n: usize, scheme: QuantScheme, inp: &Rout
             int8
         };
     }
+    if scheme == QuantScheme::GgufQ4K && k.is_multiple_of(QK_K) && packed_simd_wins(m, k, n, inp) {
+        return Plan {
+            path: Path::Packed,
+            activations: Activations::F32,
+        };
+    }
     if prefer_cached_blas(m, k, n, inp) {
         Plan {
             path: Path::CachedBlas,
@@ -157,6 +166,33 @@ pub(crate) fn plan(m: usize, k: usize, n: usize, scheme: QuantScheme, inp: &Rout
             activations: packed_activations(m, scheme, inp),
         }
     }
+}
+
+/// Whether [`crate::q4k_simd`] beats BLAS over cached f32 weights, which are
+/// 7 times the bytes. It does once a matrix's f32 form is past the caches; and
+/// a model of such matrices then never fills the dequant cache.
+///
+/// 12 matrices of 6144 x 6144, ms (i9-12900H with OpenBLAS; a loaded Apple
+/// M-series with Accelerate, only good for the order of the two):
+///
+/// | rows of `x` | i9 packed | i9 cached | M packed | M cached |
+/// |---|---|---|---|---|
+/// | 1 | 4.6 | 28 | 19 | 36 |
+/// | 8 | 13 | 41 | 65 | 92 |
+/// | 32 | 38 | 67 | 223 | 87 |
+/// | 128 | 142 | 191 | 850 | 157 |
+///
+/// 24 of 1024 x 1024: 2.1 against 1.4 at one row (i9), so small ones stay
+/// cached.
+fn packed_simd_wins(m: usize, k: usize, n: usize, inp: &RouteInputs) -> bool {
+    const MIN_ELEMS: usize = 1 << 22;
+    /// Past this Apple's matrix unit wins.
+    const MAX_ROWS: usize = if cfg!(target_arch = "x86_64") {
+        usize::MAX
+    } else {
+        8
+    };
+    inp.q4k_simd && !inp.reproducible && m <= MAX_ROWS && k.saturating_mul(n) >= MIN_ELEMS
 }
 
 /// Cached BLAS or the packed kernel.
@@ -220,7 +256,7 @@ mod tests {
     /// Every combination of the run-time state nobody opts in with: cache
     /// thrashing or not, reproducible or not, legacy or not, one thread or many.
     fn ambient_states() -> impl Iterator<Item = RouteInputs> {
-        (0..16u8).map(|b| RouteInputs {
+        (0..32u8).map(|b| RouteInputs {
             legacy: b & 1 != 0,
             reproducible: b & 2 != 0,
             thrashing: b & 4 != 0,
@@ -228,6 +264,7 @@ mod tests {
             q4k_fused_min_n: usize::MAX,
             q4k_exact: false,
             int8_gemv: false,
+            q4k_simd: b & 16 != 0,
         })
     }
 
@@ -267,6 +304,7 @@ mod tests {
             q4k_fused_min_n: usize::MAX,
             q4k_exact: false,
             int8_gemv: false,
+            q4k_simd: false,
         };
         assert_eq!(
             plan(1, 2048, 512, QuantScheme::GgufQ4K, &inp),
@@ -324,6 +362,21 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Large Q4_K matrices stay packed, in f32, whatever the cache holds;
+    /// small ones, other schemes and reproducible runs keep the cache.
+    #[test]
+    fn large_q4k_matrices_never_reach_the_cache() {
+        for inp in ambient_states().filter(|i| !i.legacy && !i.thrashing) {
+            let path = |k, n, scheme| plan(1, k, n, scheme, &inp).path;
+            let packed = inp.q4k_simd && !inp.reproducible;
+            let q4k = QuantScheme::GgufQ4K;
+            assert_eq!(path(4096, 4096, q4k) == Path::Packed, packed, "{inp:?}");
+            assert_eq!(path(1024, 1024, q4k), Path::CachedBlas);
+            assert_eq!(path(4096, 4096, QuantScheme::GgufQ6K), Path::CachedBlas);
+            assert!(!plan(1, 4096, 4096, q4k, &inp).activations.is_int8());
         }
     }
 

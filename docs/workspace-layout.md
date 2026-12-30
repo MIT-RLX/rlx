@@ -79,6 +79,7 @@ numerics/  — downstream domain packages (register against the custom-op scaffo
   rlx-geo            exact integer Delaunay + discrete Voronoi custom ops
   rlx-lbm            moment-encoded lattice Boltzmann (HOME-LBM) — D2Q9 / D3Q27
   rlx-bbo            black-box optimization + FMQ/QGBS search
+  rlx-bounded-es     gradient-free sampling from a model's values (bounded extremum seeking)
   rlx-rl             flow-map generative policies (FMQ / QGBS)
   rlx-peft           parameter-efficient adaptation — LoRA / IA3 / AdaLoRA / DoRA / OFT
   rlx-rng            bit-exact numpy + PyTorch random streams (MT19937 / PCG64 / randperm)

@@ -13,7 +13,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 877  
+**Registered names:** 878  
 **Unregistered mentions (migration leftovers):** 148
 
 ## Groups
@@ -21,7 +21,7 @@ semantics. Curated Public list: `just env-catalog`.
 - [compile](#compile) — 32
 - [coreml](#coreml) — 20
 - [cpu](#cpu) — 44
-- [cuda](#cuda) — 82
+- [cuda](#cuda) — 83
 - [debug](#debug) — 22
 - [device](#device) — 4
 - [egpu](#egpu) — 8
@@ -221,6 +221,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_CUDA_PATH_TRACE` | Bisect | Bool | Backend(cuda) | Trace which implementation path each op takes |
 | `RLX_CUDA_PINNED_IO` | Bisect | Bool | Backend(cuda) | Pinned host staging for faster D2H; on by default, set 0 to disable |
 | `RLX_CUDA_PTX_CACHE` | Bisect | Path | Backend(cuda) | Directory for the compiled PTX cache (overrides XDG_CACHE_HOME) |
+| `RLX_CUDA_Q4K_FUSED` | Bisect | BoolOr | Backend(cuda) | Q4_K matmuls decoded inside the multiply in plain f32 sums (default 1; 0 restores the compensated kernels) |
 | `RLX_CUDA_Q4K_GEMV_COOP` | Internal | Bool | Backend(cuda) | Opt in to the cooperative block-per-row Q4_K GEMV |
 | `RLX_CUDA_Q4K_GEMV_WARP` | Bisect | Bool | Backend(cuda) | Warp-per-row Q4_K decode GEMV; full occupancy at small k, unlike the block-per-row coop kernel |
 | `RLX_CUDA_RNN_HOST_FALLBACK` | Internal | Bool | Backend(cuda) | Force RNN ops onto the host D2H-CPU-H2D path |

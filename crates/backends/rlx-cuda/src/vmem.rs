@@ -60,19 +60,51 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use cudarc::driver::sys as cu;
 
-/// Allocation properties for device-pinned VMM memory on `device`.
-fn alloc_prop(device: cu::CUdevice) -> cu::CUmemAllocationProp {
+/// Where a physical block lives. Kernels address both alike; host pages are
+/// read over the bus, at a tenth of the device's bandwidth or less.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Device,
+    Host,
+}
+
+/// A device attribute, 0 where the driver does not know it.
+fn attribute(device: cu::CUdevice, which: cu::CUdevice_attribute) -> i32 {
+    let mut v = 0;
+    let r = unsafe { cu::cuDeviceGetAttribute(&mut v, which, device) };
+    if r == cu::CUresult::CUDA_SUCCESS {
+        v
+    } else {
+        0
+    }
+}
+
+/// Allocation properties for pinned VMM memory that `device` can map.
+fn alloc_prop(device: cu::CUdevice, place: Place) -> cu::CUmemAllocationProp {
     let mut prop: cu::CUmemAllocationProp = unsafe { std::mem::zeroed() };
     prop.type_ = cu::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type_ = cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = device;
+    (prop.location.type_, prop.location.id) = match place {
+        Place::Device => (cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, device),
+        Place::Host => (
+            cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA,
+            attribute(
+                device,
+                cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+            )
+            .max(0),
+        ),
+    };
     prop
 }
 
 /// Driver-recommended allocation granularity (typically 2 MiB). Every physical
 /// block and virtual reservation must be a multiple of it.
 pub fn granularity(device: cu::CUdevice) -> Result<usize, cu::CUresult> {
-    let prop = alloc_prop(device);
+    granularity_of(device, Place::Device)
+}
+
+fn granularity_of(device: cu::CUdevice, place: Place) -> Result<usize, cu::CUresult> {
+    let prop = alloc_prop(device, place);
     let mut gran: usize = 0;
     let r = unsafe {
         cu::cuMemGetAllocationGranularity(
@@ -100,9 +132,14 @@ struct PhysMem {
 }
 
 impl PhysMem {
-    fn new(device: cu::CUdevice, bytes: usize, gran: usize) -> Result<Self, cu::CUresult> {
+    fn new(
+        device: cu::CUdevice,
+        bytes: usize,
+        gran: usize,
+        place: Place,
+    ) -> Result<Self, cu::CUresult> {
         let bytes = round_up(bytes.max(1), gran);
-        let prop = alloc_prop(device);
+        let prop = alloc_prop(device, place);
         let mut handle: cu::CUmemGenericAllocationHandle = 0;
         let r = unsafe { cu::cuMemCreate(&mut handle, bytes, &prop, 0) };
         if r != cu::CUresult::CUDA_SUCCESS {
@@ -134,6 +171,10 @@ pub struct SharedParamRegion {
     gran: usize,
     blocks: Vec<(usize, PhysMem)>,
     committed: usize,
+    /// Device bytes committed so far, and how many may be: the rest is host
+    /// memory. See [`set_device_limit`].
+    on_device: usize,
+    device_limit: usize,
     /// `(name, bytes)` → byte offset within the region.
     layout: HashMap<(String, usize), usize>,
     cursor: usize,
@@ -141,16 +182,34 @@ pub struct SharedParamRegion {
 }
 
 impl SharedParamRegion {
-    fn new(device: cu::CUdevice) -> Result<Self, cu::CUresult> {
+    fn new(device: cu::CUdevice, device_limit: usize) -> Result<Self, cu::CUresult> {
+        // Offsets are shared by both kinds of block, so multiples of both.
+        let mut gran = granularity(device)?;
+        if device_limit != usize::MAX {
+            gran = gran.max(granularity_of(device, Place::Host)?);
+        }
         Ok(Self {
             device,
-            gran: granularity(device)?,
+            gran,
             blocks: Vec::new(),
             committed: 0,
+            on_device: 0,
+            device_limit,
             layout: HashMap::new(),
             cursor: 0,
             uploaded: HashSet::new(),
         })
+    }
+
+    /// Where a further block of `bytes` goes. Once one is on the host the later
+    /// ones are too, so the limit names a prefix of the parameters.
+    fn place(&self, bytes: usize) -> Place {
+        let spilled = self.committed > self.on_device;
+        if spilled || self.on_device + bytes > self.device_limit {
+            Place::Host
+        } else {
+            Place::Device
+        }
     }
 
     /// Back at least `need` bytes with physical memory, adding blocks as needed.
@@ -161,9 +220,18 @@ impl SharedParamRegion {
             // growth (at ~3 GB committed, a `committed/2` chunk would reserve a
             // spare 1.5 GB for one small tensor — measured as VRAM going UP).
             const CHUNK: usize = 64 * 1024 * 1024;
-            let want = (need - self.committed).max(CHUNK.min(need)).max(self.gran);
-            let block = PhysMem::new(self.device, want, self.gran)?;
+            let rest = need - self.committed;
+            let mut want = rest.max(CHUNK.min(need));
+            if self.place(want) != self.place(rest) {
+                want = rest;
+            }
+            let want = round_up(want, self.gran);
+            let place = self.place(want);
+            let block = PhysMem::new(self.device, want, self.gran, place)?;
             let bytes = block.bytes;
+            if place == Place::Device {
+                self.on_device += bytes;
+            }
             self.blocks.push((self.committed, block));
             self.committed += bytes;
         }
@@ -179,7 +247,14 @@ impl SharedParamRegion {
         SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 256-byte alignment keeps every slot legal for the vector loads and
         // cuBLAS calls that read params directly.
-        let off = round_up(self.cursor, 256);
+        let mut off = round_up(self.cursor, 256);
+        // The first tensor on the host starts there: none lies in both.
+        if off + bytes > self.committed
+            && self.committed == self.on_device
+            && self.place(off + bytes - self.committed) == Place::Host
+        {
+            off = self.committed;
+        }
         self.ensure_capacity(off + bytes)?;
         self.layout.insert(key, off);
         self.cursor = off + bytes;
@@ -223,7 +298,8 @@ pub fn with_region<R>(
     // `or_insert_with` is not usable here: constructing a region is fallible
     // and the `?` has to propagate.
     if let std::collections::hash_map::Entry::Vacant(slot) = guard.entry(key) {
-        slot.insert(SharedParamRegion::new(device)?);
+        let limit = limits().lock().unwrap().get(&scope).copied();
+        slot.insert(SharedParamRegion::new(device, limit.unwrap_or(usize::MAX))?);
     }
     Ok(f(guard.get_mut(&key).expect("just inserted")))
 }
@@ -260,12 +336,66 @@ pub fn scope() -> u64 {
 /// Convenience: derive a stable scope id from any label (a weights path, a model
 /// name) and install it.
 pub fn set_scope_from_label(label: &str) {
+    set_scope(scope_of(label));
+}
+
+fn limits() -> &'static Mutex<HashMap<u64, usize>> {
+    static LIMITS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+    LIMITS.get_or_init(Default::default)
+}
+
+/// Keep at most `bytes` of the weights shared under `label` on the device and
+/// the rest, in the order the first graph names them, in pinned host memory the
+/// kernels read over the bus; `None` lifts the limit. Applies to weights placed
+/// from now on under a label nothing has been compiled with, or released.
+/// False, changing nothing, where the driver cannot map host memory.
+pub fn set_device_limit(device: cu::CUdevice, label: &str, bytes: Option<usize>) -> bool {
+    let mut limits = limits().lock().unwrap();
+    let Some(bytes) = bytes else {
+        limits.remove(&scope_of(label));
+        return true;
+    };
+    // Not before CUDA 12.2, nor on every platform: ask for one block.
+    let block = granularity_of(device, Place::Host)
+        .and_then(|gran| PhysMem::new(device, gran, gran, Place::Host));
+    if block.is_err() {
+        return false;
+    }
+    limits.insert(scope_of(label), bytes);
+    true
+}
+
+/// Bytes shared under `label` that live on the device and on the host.
+pub fn region_bytes(device: cu::CUdevice, label: &str) -> (usize, usize) {
+    let Some(reg) = REGIONS.get() else {
+        return (0, 0);
+    };
+    let reg = reg
+        .lock()
+        .expect("rlx-cuda: shared-param registry poisoned");
+    reg.get(&(device, scope_of(label)))
+        .map_or((0, 0), |r| (r.on_device, r.committed - r.on_device))
+}
+
+/// Forget the shared weights of `label`'s scope on every device. Executables
+/// that map them keep them until they drop; the next compile under the label
+/// uploads again.
+pub fn release_scope_label(label: &str) {
+    let scope = scope_of(label);
+    if let Some(reg) = REGIONS.get() {
+        reg.lock()
+            .expect("rlx-cuda: shared-param registry poisoned")
+            .retain(|&(_, s), _| s != scope);
+    }
+}
+
+fn scope_of(label: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in label.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    set_scope(h | 1); // never 0 — that means "no sharing"
+    h | 1 // never 0 — that means "no sharing"
 }
 
 /// One executable's address space: `[ private activations | shared u64 params ]`.
@@ -311,7 +441,7 @@ impl VirtualArena {
         };
 
         // This executable's private activation pages at the front (`0..shared_base`).
-        let act = match PhysMem::new(device, act_bytes, gran) {
+        let act = match PhysMem::new(device, act_bytes, gran, Place::Device) {
             Ok(p) => p,
             Err(e) => return Err(unwind(e, 0)),
         };

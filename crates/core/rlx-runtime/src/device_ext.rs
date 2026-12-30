@@ -135,6 +135,17 @@ pub fn feature_compiled(device: Device) -> bool {
     }
 }
 
+/// Free and total memory of `device` in bytes, where its backend can tell:
+/// CUDA today.
+pub fn device_memory(device: Device) -> Option<(usize, usize)> {
+    #[cfg(feature = "cuda")]
+    if device == Device::Cuda {
+        return rlx_cuda::memory_info();
+    }
+    let _ = device;
+    None
+}
+
 pub fn is_available(device: Device) -> bool {
     #[cfg(feature = "cuda")]
     if device == Device::Cuda {

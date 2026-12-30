@@ -266,3 +266,94 @@ fn zero_backend_fills_zeros() {
     let got = run_vulkan(uniform_graph(n, 0.0, 1.0), opts);
     assert_exact("zero uniform", &got, &cpu_uniform(n, 0.0, 1.0, opts));
 }
+
+/// `w ⊙ (normal + uniform)`: two fills among other dispatches, and a param
+/// whose value a policy change must not lose.
+fn mixed_graph(n: usize) -> Graph {
+    use rlx_ir::infer::GraphExt;
+    let shape = Shape::new(&[n], DType::F32);
+    let mut g = Graph::new("rng_mixed");
+    let w = g.param("w", shape.clone());
+    let normal = Op::RngNormal {
+        mean: 0.0,
+        scale: 1.0,
+        key: KEY,
+        op_seed: None,
+    };
+    let uniform = Op::RngUniform {
+        low: -1.0,
+        high: 1.0,
+        key: KEY + 1,
+        op_seed: None,
+    };
+    let a = g.add_node(normal, vec![], shape.clone());
+    let b = g.add_node(uniform, vec![], shape);
+    let s = g.add(a, b);
+    let y = g.mul(s, w);
+    g.set_outputs(vec![y]);
+    g
+}
+
+fn cpu_mixed(w: &[f32], opts: RngOptions) -> Vec<f32> {
+    let a = cpu_normal(w.len(), 0.0, 1.0, opts);
+    let mut b = vec![0.0; w.len()];
+    rlx_ir::fill_uniform_like(&mut b, -1.0, 1.0, opts, KEY + 1, None);
+    a.iter()
+        .zip(&b)
+        .zip(w)
+        .map(|((a, b), w)| (a + b) * w)
+        .collect()
+}
+
+/// `set_rng` used to store the policy and leave the recorded command buffers
+/// with the compile-time seed, so a loop that reseeds before each run drew the
+/// same numbers every time.
+#[test]
+fn set_rng_reaches_a_compiled_graph() {
+    let _gpu = common::serialize_gpu();
+    if skip() {
+        return;
+    }
+    let _g = gpu_lock();
+    let w: Vec<f32> = (0..100).map(|i| 0.5 + i as f32 / 100.0).collect();
+    let mut exe = VulkanExecutable::compile_rng(mixed_graph(w.len()), philox(1));
+    exe.set_param("w", &w);
+    // Seeds above 2^32 reach the shader's high word; the repeat goes back.
+    for seed in [1, 2, 3 << 40, 3, 2] {
+        exe.set_rng(philox(seed));
+        for run in ["first", "second"] {
+            let got = exe.run(&[]).remove(0);
+            let what = format!("seed {seed}, {run} run");
+            assert_close(&what, &got, &cpu_mixed(&w, philox(seed)));
+        }
+    }
+}
+
+/// Every stream can follow every other, on-device or host, and the host ones
+/// use the seed too.
+#[test]
+fn set_rng_switches_between_streams() {
+    let _gpu = common::serialize_gpu();
+    if skip() {
+        return;
+    }
+    let _g = gpu_lock();
+    let w: Vec<f32> = (0..64).map(|i| 1.0 - i as f32 / 100.0).collect();
+    let mut exe = VulkanExecutable::compile_rng(mixed_graph(w.len()), philox(1));
+    exe.set_param("w", &w);
+    for opts in [
+        RngOptions::zero(),
+        philox(4),
+        RngOptions::ort(4),
+        RngOptions::ort(5),
+        RngOptions::bnns(5),
+        RngOptions::zero(),
+        RngOptions::bnns(6),
+        philox(6),
+    ] {
+        exe.set_rng(opts);
+        assert_eq!(exe.rng(), opts);
+        let got = exe.run(&[]).remove(0);
+        assert_close(&format!("{opts:?}"), &got, &cpu_mixed(&w, opts));
+    }
+}
