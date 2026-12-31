@@ -1022,11 +1022,31 @@ mod tests {
         );
     }
 
+    /// Whether this host brings an IPv6 multicast back to itself. A container
+    /// with IPv6 on its loopback only does not.
+    #[cfg(not(windows))]
+    fn hears_own_multicast_v6() -> bool {
+        let Ok(sock) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+            return false;
+        };
+        for i in 0..=MAX_IFINDEX {
+            let _ = sock.join_multicast_v6(&DISC_GROUP_V6, i);
+        }
+        let port = sock.local_addr().unwrap().port();
+        sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        multicast_v6(&sock, b"echo", port, 0..=MAX_IFINDEX);
+        sock.recv_from(&mut [0u8; 8]).is_ok()
+    }
+
     /// Mesh rendezvous hears both families on its one dual-stack socket: rank 1
     /// announces ONLY by IPv6 multicast, rank 2 ONLY over IPv4.
     #[cfg(not(windows))]
     #[test]
     fn discover_peers_hears_ipv6_multicast_and_ipv4() {
+        if !hears_own_multicast_v6() {
+            eprintln!("no IPv6 multicast — skipping");
+            return;
+        }
         let Some(port) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
             .ok()
             .map(|s| s.local_addr().unwrap().port())

@@ -405,9 +405,12 @@ pub fn fusion_passes_for_supported(
     // (gate/up here, QKV below). For batch-1 decode that concat re-copies ~1.18GB
     // of CONSTANT weights every token (≈2× the weight bandwidth) — reading the
     // weights in place (separate matmuls) is faster. The activation-only
-    // `FuseSwiGLU` (silu·mul) still runs.
-    let no_weight_concat =
-        opts.no_weight_concat || rlx_ir::env::flag("RLX_NO_WEIGHT_CONCAT_FUSION");
+    // `FuseSwiGLU` (silu·mul) still runs. Always so on the CPU, which re-runs
+    // the whole schedule: GPU backends build the pack once and skip it, there it
+    // was zeroed and rebuilt before every run (`=0` brings it back, and with it
+    // rlx-cpu's `FusedNomicLayer`, which is matched on the packed gate/up).
+    let no_weight_concat = opts.no_weight_concat
+        || rlx_ir::env::flag_or("RLX_NO_WEIGHT_CONCAT_FUSION", target == FusionTarget::Cpu);
     if supports_op(supported, OpKind::FusedSwiGLU) && !no_weight_concat {
         passes.push(&FuseSwiGLUDualMatmul);
     }
@@ -849,9 +852,10 @@ mod tests {
         let passes = fusion_passes(FusionTarget::Cpu, FusionOptions::default());
         assert_eq!(
             passes.len(),
-            23,
+            21,
             "CPU claims While (LowerIf), conv-bias-act, attention-backward-all and \
-             Fft+WelchPeaks; no mark_elementwise (unfuse-only backends skip mark)"
+             Fft+WelchPeaks; no mark_elementwise (unfuse-only backends skip mark), \
+             no weight-concat fusions (it would rebuild the packs every run)"
         );
         assert_eq!(passes[0].name(), "LowerIf");
         assert_eq!(passes[2].name(), "fuse_matmul_bias_act");
@@ -958,6 +962,19 @@ mod tests {
                 .iter()
                 .any(|p| p.name() == "unfuse_elementwise_regions")
         );
+    }
+
+    /// The CPU rebuilds a concatenated weight on every run, so it keeps the
+    /// weights apart; a backend that builds the pack once still makes one.
+    #[test]
+    fn only_backends_that_keep_weight_packs_build_them() {
+        let has = |target| {
+            fusion_passes(target, FusionOptions::default())
+                .iter()
+                .any(|p| p.name() == "fuse_shared_input_matmul")
+        };
+        assert!(!has(FusionTarget::Cpu));
+        assert!(has(FusionTarget::Cuda));
     }
 
     #[test]

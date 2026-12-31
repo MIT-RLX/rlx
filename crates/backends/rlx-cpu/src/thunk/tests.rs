@@ -94,6 +94,43 @@ fn conv2d_im2col_matches_naive() {
             max_abs < 1e-3,
             "case {idx}: im2col vs naive max abs diff {max_abs}"
         );
+
+        // Large ones run in tiles, as a 3-D convolution of one depth slice.
+        for budget in [1, 700, 1 << 20] {
+            let mut out_tiled = vec![0f32; out_ref.len()];
+            crate::conv_fwd::conv3d_forward_ncdhw_f32_budgeted(
+                &inp,
+                &wt,
+                &mut out_tiled,
+                n,
+                c_in,
+                1,
+                h,
+                w,
+                c_out,
+                1,
+                h_out,
+                w_out,
+                1,
+                kh,
+                kw,
+                1,
+                sh,
+                sw,
+                0,
+                ph,
+                pw,
+                1,
+                dh,
+                dw,
+                groups,
+                budget,
+                None,
+            );
+            for (a, b) in out_ref.iter().zip(&out_tiled) {
+                assert!((a - b).abs() < 1e-3, "case {idx}, budget {budget}: {a} {b}");
+            }
+        }
     }
 }
 

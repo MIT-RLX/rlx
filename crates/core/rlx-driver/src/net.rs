@@ -32,7 +32,7 @@
 
 use crate::symmetric::{CollectiveError, Rank, SymmetricBuffer, SymmetricTransport};
 use crate::transport::{Transport, default_barrier};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +41,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 // Frame kinds. Header is fixed 13 bytes: [kind:u8][a:u32 le][b:u32 le][len:u32 le].
-const HELLO: u8 = 1; // a = connector rank, no payload
+const HELLO: u8 = 1; // a = connector rank, b = its run (0 = none given), no payload
 const SEND: u8 = 2; // a = src rank, b = tag, payload = bytes
 const PUT: u8 = 3; // a = src rank, b = offset, payload = bytes to write
 const GETREQ: u8 = 4; // a = requester rank, payload = [offset:u32 le][len:u32 le]
@@ -173,6 +173,24 @@ fn env_mesh_reverse() -> Vec<(u32, u32)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `RLX_RUN_ID` as the number a `HELLO` carries: 0 when it is not set.
+fn env_run_id() -> u32 {
+    rlx_ir::env::read("RLX_RUN_ID")
+        .ok()
+        .map_or(0, |v| run_number(v.trim()))
+}
+
+/// FNV-1a of a run's name; never 0 for one that is not empty.
+fn run_number(name: &str) -> u32 {
+    if name.is_empty() {
+        return 0;
+    }
+    let h = name.bytes().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    h.max(1)
 }
 
 fn env_recv_timeout() -> Option<Duration> {
@@ -439,6 +457,26 @@ impl NetTransport {
         heap_size: usize,
         reversed: &[(u32, u32)],
     ) -> io::Result<Self> {
+        Self::mesh(
+            rank,
+            world,
+            listener,
+            peers,
+            heap_size,
+            reversed,
+            env_run_id(),
+        )
+    }
+
+    fn mesh(
+        rank: u32,
+        world: u32,
+        listener: TcpListener,
+        peers: Vec<SocketAddr>,
+        heap_size: usize,
+        reversed: &[(u32, u32)],
+        run: u32,
+    ) -> io::Result<Self> {
         assert_eq!(
             peers.len(),
             world as usize,
@@ -446,23 +484,7 @@ impl NetTransport {
         );
         assert!(rank < world, "rank out of range");
 
-        let inner = Arc::new(NetInner {
-            rank,
-            world,
-            heap_size,
-            writers: (0..world).map(|_| Mutex::new(None)).collect(),
-            inbox: Mutex::new(HashMap::new()),
-            inbox_cv: Condvar::new(),
-            heap: RwLock::new(vec![0u8; heap_size]),
-            getresp: Mutex::new(HashMap::new()),
-            getresp_cv: Condvar::new(),
-            shutdown: AtomicBool::new(false),
-            lost: (0..world).map(|_| AtomicBool::new(false)).collect(),
-            conn_gen: (0..world)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            recv_timeout: env_recv_timeout(),
-        });
+        let inner = Self::empty_inner(rank, world, heap_size);
         let mut readers = Vec::new();
 
         // Connect to every higher-ranked peer, and to the lower ones of
@@ -472,29 +494,53 @@ impl NetTransport {
         let dial: Vec<u32> = (0..world)
             .filter(|&p| p != rank && ((p > rank) != flipped(rank, p)))
             .collect();
-        let mut expect: std::collections::BTreeSet<u32> = (0..world)
+        let wanted: BTreeSet<u32> = (0..world)
             .filter(|&p| p != rank && !dial.contains(&p))
             .collect();
         for p in dial {
             let stream = connect_retry(peers[p as usize])?;
             stream.set_nodelay(true).ok();
             let mut wr = stream.try_clone()?;
-            write_frame(&mut wr, HELLO, rank, 0, &[])?;
+            write_frame(&mut wr, HELLO, rank, run, &[])?;
             let rd = stream.try_clone()?;
             let inner2 = inner.clone();
             readers.push(thread::spawn(move || reader_loop(rd, inner2, p, 0)));
             *inner.writers[p as usize].lock().unwrap() = Some(wr);
         }
 
-        // Accept the rest, each announcing its rank, until every one has: a
-        // count of connections is not enough. A persistent worker from the
-        // run before, still dialing until it is stopped, announces a rank
+        readers.extend(Self::accept_ranks(&inner, &listener, wanted, run)?);
+
+        Ok(Self {
+            inner,
+            readers: Mutex::new(readers),
+        })
+    }
+}
+
+impl NetTransport {
+    /// Accept a connection from every rank in `wanted` and start its reader.
+    /// `run` is ours; 0 takes any.
+    fn accept_ranks(
+        inner: &Arc<NetInner>,
+        listener: &TcpListener,
+        wanted: BTreeSet<u32>,
+        run: u32,
+    ) -> io::Result<Vec<JoinHandle<()>>> {
+        // Until every rank has announced itself: a count of connections is
+        // not enough. A persistent worker from the run before, still dialing
+        // until it is stopped, announces a rank
         // that its new process announces again — counted twice, it took the
         // place of rank 0's connection, which then sat unaccepted while rank
         // 0 waited at the first barrier. A rank announced again replaces its
         // earlier connection (that process is the one being replaced), and a
         // connection that is not a HELLO from an expected rank is dropped.
-        let wanted: std::collections::BTreeSet<u32> = expect.clone();
+        //
+        // The stale process can also be the last to be heard before every rank
+        // has been, and then nothing replaces it. Only a run's id tells it
+        // apart: with one, a HELLO from another run is dropped.
+        let rank = inner.rank;
+        let mut expect = wanted.clone();
+        let mut readers = Vec::new();
         while !expect.is_empty() {
             let (stream, addr) = listener.accept()?;
             stream.set_nodelay(true).ok();
@@ -503,6 +549,12 @@ impl NetTransport {
             // up the mesh.
             rd.set_read_timeout(Some(Duration::from_secs(10))).ok();
             let peer = match read_frame(&mut rd) {
+                Ok((HELLO, peer, theirs, _)) if run != 0 && theirs != run => {
+                    eprintln!(
+                        "[rlx-driver] rank {rank}: dropped a connection from {addr}: rank {peer} of another run (RLX_RUN_ID differs)"
+                    );
+                    continue;
+                }
                 Ok((HELLO, peer, _, _)) if wanted.contains(&peer) => peer,
                 Ok((kind, peer, _, _)) => {
                     eprintln!(
@@ -534,15 +586,9 @@ impl NetTransport {
             let inner2 = inner.clone();
             readers.push(thread::spawn(move || reader_loop(rd, inner2, peer, gen_)));
         }
-
-        Ok(Self {
-            inner,
-            readers: Mutex::new(readers),
-        })
+        Ok(readers)
     }
-}
 
-impl NetTransport {
     fn empty_inner(rank: u32, world: u32, heap_size: usize) -> Arc<NetInner> {
         Arc::new(NetInner {
             rank,
@@ -574,23 +620,7 @@ impl NetTransport {
         heap_size: usize,
     ) -> io::Result<Self> {
         let inner = Self::empty_inner(0, world, heap_size);
-        let mut readers = Vec::new();
-        for _ in 1..world {
-            let (stream, _addr) = listener.accept()?;
-            stream.set_nodelay(true).ok();
-            let mut rd = stream.try_clone()?;
-            let (kind, peer, _b, _payload) = read_frame(&mut rd)?;
-            if kind != HELLO || peer == 0 || peer >= world {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("expected HELLO from a worker rank, got kind={kind} rank={peer}"),
-                ));
-            }
-            let wr = stream.try_clone()?;
-            let inner2 = inner.clone();
-            readers.push(thread::spawn(move || reader_loop(rd, inner2, peer, 0)));
-            *inner.writers[peer as usize].lock().unwrap() = Some(wr);
-        }
+        let readers = Self::accept_ranks(&inner, &listener, (1..world).collect(), env_run_id())?;
         Ok(Self {
             inner,
             readers: Mutex::new(readers),
@@ -611,7 +641,7 @@ impl NetTransport {
         let stream = connect_retry(coord_addr)?;
         stream.set_nodelay(true).ok();
         let mut wr = stream.try_clone()?;
-        write_frame(&mut wr, HELLO, rank, 0, &[])?;
+        write_frame(&mut wr, HELLO, rank, env_run_id(), &[])?;
         let rd = stream.try_clone()?;
         let inner2 = inner.clone();
         let readers = vec![thread::spawn(move || reader_loop(rd, inner2, 0, 0))];
@@ -909,6 +939,11 @@ mod tests {
                 let peers = peers.clone();
                 let stale = if r == 2 { stale.take() } else { None };
                 std::thread::spawn(move || {
+                    // Rank 1 is at rank 2 before rank 0 is: rank 2 stops
+                    // accepting once it has heard both ranks.
+                    if r == 0 {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
                     let t = NetTransport::from_listener(r as u32, 3, l, peers, 64).unwrap();
                     // The old process goes away once the mesh is up.
                     if let Some(s) = stale {
@@ -943,6 +978,46 @@ mod tests {
             .collect();
         let got: Vec<Vec<u8>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(got, vec![vec![1, 2], vec![0, 2], vec![0, 1]]);
+    }
+
+    /// The same when the real rank 1 is the last to connect, where nothing
+    /// would replace the stale one: the run's id keeps it out.
+    #[test]
+    fn a_hello_from_another_run_is_dropped() {
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap())
+            .collect();
+        let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let (old, new) = (run_number("monday"), run_number("tuesday"));
+        assert!(old != new && old != 0 && new != 0 && run_number("") == 0);
+        let mut stale = TcpStream::connect(peers[2]).unwrap();
+        write_frame(&mut stale, HELLO, 1, old, &[]).unwrap();
+        let handles: Vec<_> = listeners
+            .into_iter()
+            .enumerate()
+            .map(|(r, l)| {
+                let peers = peers.clone();
+                std::thread::spawn(move || {
+                    if r == 1 {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    let t = NetTransport::mesh(r as u32, 3, l, peers, 64, &[], new).unwrap();
+                    for p in (0..3u32).filter(|&p| p != r as u32) {
+                        t.send_bytes(p, 7, &[r as u8]).unwrap();
+                    }
+                    (0..3u32)
+                        .filter(|&p| p != r as u32)
+                        .map(|p| {
+                            let got = t.recv_bytes_timeout(p, 7, Duration::from_secs(20));
+                            u32::from(got.unwrap().expect("a message from every rank")[0])
+                        })
+                        .collect::<Vec<u32>>()
+                })
+            })
+            .collect();
+        let got: Vec<Vec<u32>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(got, vec![vec![1, 2], vec![0, 2], vec![0, 1]]);
+        drop(stale);
     }
 
     use super::*;

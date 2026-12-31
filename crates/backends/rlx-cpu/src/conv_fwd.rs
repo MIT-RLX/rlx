@@ -392,6 +392,12 @@ fn conv3d_forward_impl(
     let out_at = SendPtr(out.as_mut_ptr());
     let out_len = out.len();
     let work_per_slice = k * c_out_per_g * hw_out;
+    // A single slice (a 2-D convolution of one image) leaves the threads to the GEMM.
+    let gemm = if units == 1 {
+        crate::blas::sgemm_auto
+    } else {
+        crate::blas::sgemm
+    };
     crate::pool::par_for(
         units,
         crate::pool::grain_for(work_per_slice),
@@ -481,7 +487,7 @@ fn conv3d_forward_impl(
                     }
                     let acc_used = &mut acc[..c_out_per_g * len];
                     if len == tile {
-                        crate::blas::sgemm(wt_g, &col, acc_used, c_out_per_g, k, len);
+                        gemm(wt_g, &col, acc_used, c_out_per_g, k, len);
                     } else {
                         // The last tile is short, so the column buffer's stride
                         // no longer equals its logical width. Compact it rather
@@ -489,7 +495,7 @@ fn conv3d_forward_impl(
                         for row in 0..k {
                             col.copy_within(row * tile..row * tile + len, row * len);
                         }
-                        crate::blas::sgemm(wt_g, &col[..k * len], acc_used, c_out_per_g, k, len);
+                        gemm(wt_g, &col[..k * len], acc_used, c_out_per_g, k, len);
                     }
                     // One contiguous run per output channel: a depth slice is
                     // contiguous in NCDHW, and so is a position range within it.

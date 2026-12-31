@@ -1611,11 +1611,10 @@ pub(crate) fn exec_activation_f64(t: &Thunk, base: *mut u8) {
             let inp = sl_f64(*src, base, len);
             let out = sl_mut_f64(*dst, base, len);
             if crate::pool::should_parallelize(len) {
-                use rayon::prelude::*;
                 let n = crate::pool::chunk_floor(len).max(1);
-                out.par_chunks_mut(n)
-                    .zip(inp.par_chunks(n))
-                    .for_each(|(o, i)| apply_activation_f64(i, o, *kind));
+                crate::pool::par_chunks_mut(out, n, 1, |k, o| {
+                    apply_activation_f64(&inp[k * n..k * n + o.len()], o, *kind);
+                });
             } else {
                 apply_activation_f64(inp, out, *kind);
             }
@@ -1628,16 +1627,13 @@ pub(crate) fn exec_activation_f64(t: &Thunk, base: *mut u8) {
 fn binary_f64_same(d: &mut [f64], l: &[f64], r: &[f64], f: impl Fn(f64, f64) -> f64 + Sync) {
     let len = d.len();
     if crate::pool::should_parallelize(len) {
-        use rayon::prelude::*;
         let n = crate::pool::chunk_floor(len).max(1);
-        d.par_chunks_mut(n)
-            .zip(l.par_chunks(n))
-            .zip(r.par_chunks(n))
-            .for_each(|((o, a), b)| {
-                for ((o, a), b) in o.iter_mut().zip(a).zip(b) {
-                    *o = f(*a, *b);
-                }
-            });
+        crate::pool::par_chunks_mut(d, n, 1, |k, o| {
+            let (a, b) = (&l[k * n..k * n + o.len()], &r[k * n..k * n + o.len()]);
+            for ((o, a), b) in o.iter_mut().zip(a).zip(b) {
+                *o = f(*a, *b);
+            }
+        });
     } else {
         for ((o, a), b) in d.iter_mut().zip(l).zip(r) {
             *o = f(*a, *b);
@@ -1705,11 +1701,8 @@ pub(crate) fn binary_f64_broadcast(
         }
     };
     if crate::pool::should_parallelize(len) {
-        use rayon::prelude::*;
-        d.par_chunks_mut(inner)
-            .with_min_len((crate::pool::chunk_floor(len) / inner).max(1))
-            .enumerate()
-            .for_each(|(k, o)| one_row(k, o));
+        let min = (crate::pool::chunk_floor(len) / inner).max(1);
+        crate::pool::par_chunks_mut(d, inner, min, one_row);
     } else {
         for (k, o) in d.chunks_mut(inner).enumerate() {
             one_row(k, o);
@@ -2112,9 +2105,9 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
                     let f = $f;
                     if par {
                         // One chunk per worker, not rayon's per-element split.
-                        use rayon::prelude::*;
-                        d.par_chunks_mut(crate::pool::chunk_floor(len))
-                            .for_each(|c| c.iter_mut().for_each(|v| *v = f(*v)));
+                        crate::pool::par_chunks_mut(d, crate::pool::chunk_floor(len), 1, |_, c| {
+                            c.iter_mut().for_each(|v| *v = f(*v));
+                        });
                     } else {
                         for v in d.iter_mut() {
                             *v = f(*v);
@@ -3945,11 +3938,8 @@ pub(crate) fn transpose_walk_f64(
         }
     };
     if crate::pool::should_parallelize(len) {
-        use rayon::prelude::*;
-        out.par_chunks_mut(inner)
-            .with_min_len((crate::pool::chunk_floor(len) / inner).max(1))
-            .enumerate()
-            .for_each(|(k, o)| one_row(k, o));
+        let min = (crate::pool::chunk_floor(len) / inner).max(1);
+        crate::pool::par_chunks_mut(out, inner, min, one_row);
     } else {
         for (k, o) in out.chunks_mut(inner).enumerate() {
             one_row(k, o);

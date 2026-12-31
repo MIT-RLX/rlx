@@ -272,7 +272,14 @@ fn compile_glsl_to_spirv(name: &str, src: &str, shader_dir: &Path) -> Vec<u32> {
         .validate(&module)
         .unwrap_or_else(|e| panic!("rlx-vulkan: validation error in {name}.comp: {e:?}"));
 
-    let spv_opts = spv::Options::default();
+    // GLSL leaves `shared` variables undefined at entry, and every kernel here
+    // writes them before it reads them. naga's default (WebGPU's rule) stores
+    // zero to each at the top of every workgroup, which drivers expand into one
+    // store per element: RADV took minutes to compile `attention_tiled`.
+    let spv_opts = spv::Options {
+        zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::None,
+        ..Default::default()
+    };
     let pipe_opts = spv::PipelineOptions {
         shader_stage: ShaderStage::Compute,
         entry_point: "main".to_string(),

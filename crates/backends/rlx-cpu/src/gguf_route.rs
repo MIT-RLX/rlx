@@ -186,13 +186,9 @@ pub(crate) fn plan(m: usize, k: usize, n: usize, scheme: QuantScheme, inp: &Rout
 /// cached.
 fn packed_simd_wins(m: usize, k: usize, n: usize, inp: &RouteInputs) -> bool {
     const MIN_ELEMS: usize = 1 << 22;
-    /// Past this Apple's matrix unit wins.
-    const MAX_ROWS: usize = if cfg!(target_arch = "x86_64") {
-        usize::MAX
-    } else {
-        8
-    };
-    inp.q4k_simd && !inp.reproducible && m <= MAX_ROWS && k.saturating_mul(n) >= MIN_ELEMS
+    // Past 8 rows Apple's matrix unit wins.
+    let few = cfg!(target_arch = "x86_64") || m <= 8;
+    inp.q4k_simd && !inp.reproducible && few && k.saturating_mul(n) >= MIN_ELEMS
 }
 
 /// Cached BLAS or the packed kernel.

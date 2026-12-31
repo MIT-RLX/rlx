@@ -22,7 +22,6 @@
 //! Not bit-identical to the f32 path: the activation is rounded to int8, as in
 //! llama.cpp. That is why it sits behind a default-off feature.
 
-use rayon::prelude::*;
 use rlx_gguf::{Q4K_BLOCK_BYTES, Q8K_BLOCK_BYTES, QK_K};
 use rlx_ir::quant::QuantScheme;
 use std::arch::x86_64::*;
@@ -103,9 +102,14 @@ fn rows(w: &[u8], out: &mut [f32], row_bytes: usize, dot: impl Fn(&[u8]) -> f32 
     if w.len() < out.len() * row_bytes {
         return false;
     }
-    out.par_iter_mut()
-        .enumerate()
-        .for_each(|(j, o)| *o = dot(&w[j * row_bytes..(j + 1) * row_bytes]));
+    crate::pool::par_chunks_mut(
+        out,
+        1,
+        crate::pool::outer_chunk(out.len()).min(64),
+        |j, o| {
+            o[0] = dot(&w[j * row_bytes..(j + 1) * row_bytes]);
+        },
+    );
     true
 }
 

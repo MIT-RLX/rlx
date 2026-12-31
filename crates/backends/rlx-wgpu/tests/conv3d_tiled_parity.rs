@@ -110,6 +110,9 @@ fn case(c_in: usize, c_out: usize, dims: [usize; 3], k: usize, s: usize, p: usiz
 
 #[test]
 fn odd_width_and_channel_remainders() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
+        return;
+    }
     case(3, 5, [4, 5, 7], 3, 1, 1, 1);
     case(2, 6, [3, 4, 1], 3, 1, 1, 1);
     case(3, 4, [3, 3, 2], 3, 1, 1, 1);
@@ -122,6 +125,9 @@ fn odd_width_and_channel_remainders() {
 
 #[test]
 fn strided_and_dilated() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
+        return;
+    }
     case(3, 4, [6, 7, 9], 3, 2, 1, 1);
     case(4, 7, [6, 6, 11], 3, 1, 2, 2);
     case(2, 3, [5, 5, 13], 3, 2, 4, 3);
@@ -129,6 +135,9 @@ fn strided_and_dilated() {
 
 #[test]
 fn padding_wider_than_the_volume() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
+        return;
+    }
     // MeshNet's dilation 16 on a small window: whole rows of taps in padding
     case(3, 4, [6, 5, 7], 3, 1, 16, 16);
 }
@@ -138,6 +147,9 @@ fn padding_wider_than_the_volume() {
 /// needs the value before the activation.
 #[test]
 fn activation_folded_into_the_store() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
+        return;
+    }
     use rlx_ir::op::Activation;
     let (c_in, c_out, dims, k, dil) = (3, 6, [4, 5, 7], 3, 2);
     let x = ramp(c_in * dims.iter().product::<usize>(), 3);
@@ -207,6 +219,9 @@ fn activation_folded_into_the_store() {
 /// cannot fold.
 #[test]
 fn leaky_relu_folded_into_the_store() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
+        return;
+    }
     use rlx_ir::op::BinaryOp;
     let (c_in, c_out, dims, k) = (4, 5, [5, 4, 9], 3);
     let x = ramp(c_in * dims.iter().product::<usize>(), 5);
@@ -262,6 +277,9 @@ fn leaky_relu_folded_into_the_store() {
 
 #[test]
 fn pointwise_conv_and_channel_argmax_fused() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
+        return;
+    }
     // c_out 7: a remainder tile; channel 5 a copy of channel 2, so they tie
     // and the first must win, as the argmax kernel picks
     let (c_in, c_out, dims) = (5, 7, [3, 5, 9]);
@@ -332,6 +350,9 @@ fn pointwise_conv_and_channel_argmax_fused() {
 /// conv's logits, ranked with the earlier channel first among equals.
 #[test]
 fn pointwise_conv_top_k() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
+        return;
+    }
     // c_out 11: a remainder tile; channel 6 a copy of channel 3, so they tie
     let (c_in, c_out, dims, k) = (5, 11, [3, 5, 9], 4);
     let per = dims.iter().product::<usize>();

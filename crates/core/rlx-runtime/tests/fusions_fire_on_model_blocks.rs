@@ -151,8 +151,11 @@ struct Case {
     build: fn() -> Graph,
     /// Producer control: op counts the unfused block must have.
     pattern: &'static [(OpKind, usize)],
-    /// Exact op counts after fusion, on every device.
+    /// Exact op counts after fusion, on every device but the CPU where `cpu`
+    /// says otherwise.
     fused: &'static [(OpKind, usize)],
+    /// The CPU's counts, where they differ.
+    cpu: Option<&'static [(OpKind, usize)]>,
 }
 
 const CASES: &[Case] = &[
@@ -174,6 +177,14 @@ const CASES: &[Case] = &[
             (OpKind::FusedSwiGLU, 1),
             (OpKind::Activation, 0),
         ],
+        // It would rebuild both weight packs on every run, so it reads the
+        // seven weights in place.
+        cpu: Some(&[
+            (OpKind::MatMul, 7),
+            (OpKind::Concat, 0),
+            (OpKind::FusedSwiGLU, 0),
+            (OpKind::Activation, 1),
+        ]),
     },
     Case {
         name: "bert_encoder_layer",
@@ -193,8 +204,28 @@ const CASES: &[Case] = &[
             (OpKind::LayerNorm, 0),
             (OpKind::Attention, 0),
         ],
+        cpu: None,
     },
 ];
+
+/// The registered backends that take fused ops. The XDNA NPU has a kernel per
+/// plain op and claims no fused kind, so nothing may fuse for it.
+fn fusing_devices() -> Vec<Device> {
+    let mut devices = registered_devices();
+    devices.retain(|&d| {
+        let fuses = d != Device::Xdna;
+        if !fuses && let Some(b) = backend_for(d) {
+            let claimed = b.supported_ops().iter().map(|k| format!("{k:?}"));
+            let fused: Vec<_> = claimed.filter(|k| k.starts_with("Fused")).collect();
+            assert!(
+                fused.is_empty(),
+                "{d:?} claims {fused:?}: check it here too"
+            );
+        }
+        fuses
+    });
+    devices
+}
 
 fn compiled(device: Device, g: &Graph, options: &CompileOptions) -> Counts {
     let r = compile_graph_stages(device, g.clone(), options);
@@ -203,7 +234,7 @@ fn compiled(device: Device, g: &Graph, options: &CompileOptions) -> Counts {
 
 #[test]
 fn block_fusions_fire_on_every_device() {
-    let devices = registered_devices();
+    let devices = fusing_devices();
     assert!(!devices.is_empty(), "no backend registered");
     let mut failures = Vec::new();
     for case in CASES {
@@ -220,7 +251,11 @@ fn block_fusions_fire_on_every_device() {
         }
         for &device in &devices {
             let after = compiled(device, &g, &CompileOptions::default());
-            for &(k, n) in case.fused {
+            let fused = case
+                .cpu
+                .filter(|_| device == Device::Cpu)
+                .unwrap_or(case.fused);
+            for &(k, n) in fused {
                 if count(&after, k) != n {
                     failures.push(format!(
                         "{} on {device:?}: expected {n}× {k:?}, got {}. Fused: {after:?}",
@@ -266,7 +301,7 @@ fn fuse_entry_matches_runtime_compile() {
     // runtime builds FusedSwiGLU) and to options that kept regions CUDA unfuses.
     for case in CASES {
         let g = (case.build)();
-        for device in registered_devices() {
+        for device in fusing_devices() {
             let via_fuse = counts(&fuse(g.clone(), fusion_target_for(device)));
             let via_runtime = compiled(device, &g, &CompileOptions::default());
             assert_eq!(

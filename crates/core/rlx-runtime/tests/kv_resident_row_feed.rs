@@ -126,3 +126,42 @@ fn a_fed_handle_reads_back_what_the_device_holds() {
         eprintln!("  {name}: reads back and rebinds");
     }
 }
+
+/// Keys split into heads leave a step as a transpose, which a backend may hold
+/// as a strided view: the fed row is a row of the output's shape, not of the
+/// buffer behind it.
+#[test]
+fn a_transposed_output_feeds_its_own_rows() {
+    let _gpu = common::serialize_gpu();
+    const HEADS: usize = 2;
+    for (name, dev) in devices() {
+        // [3 rows, 2 heads, ROW] -> [2 heads, 3 rows, ROW], fed into a cache of
+        // CAP rows per head.
+        let mut g = Graph::new("kv_feed_heads");
+        let cache = g.input("past_k", Shape::new(&[HEADS, CAP, ROW], F));
+        let new = g.input("new", Shape::new(&[3, HEADS, ROW], F));
+        let rows = g.transpose_(new, vec![1, 0, 2]);
+        let one = g.param("one", Shape::new(&[1], F));
+        let seen = g.mul(cache, one);
+        g.set_outputs(vec![seen, rows]);
+        let mut c = Session::new(dev).compile(g);
+        c.set_param("one", &[1.0]);
+        c.finalize_params();
+        let mut want = vec![0.0f32; HEADS * CAP * ROW];
+        if !c.bind_gpu_handle("past_k", &want) || !c.register_kv_row_feed("past_k", 1) {
+            eprintln!("  {name}: no resident KV row feed — skipping");
+            continue;
+        }
+        let new: Vec<f32> = (0..3 * HEADS * ROW).map(|i| 1.0 + i as f32).collect();
+        let _ = c.run_read_outputs(&[("new", &new)], Some(&[0]));
+        for h in 0..HEADS {
+            // Row 2 of head `h` into row 1 of its cache.
+            assert!(c.feed_kv_row(h * 3 + 2, h * CAP + 1, ROW), "{name}");
+            let from = (2 * HEADS + h) * ROW;
+            want[(h * CAP + 1) * ROW..][..ROW].copy_from_slice(&new[from..from + ROW]);
+        }
+        let got = c.run_read_outputs(&[("new", &new)], Some(&[0]));
+        assert_eq!(got[0], want, "{name}");
+        eprintln!("  {name}: heads fed");
+    }
+}

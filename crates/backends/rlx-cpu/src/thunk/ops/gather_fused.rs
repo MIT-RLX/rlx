@@ -269,13 +269,12 @@ pub(crate) unsafe fn exec_gather_fused(g: &FusedGather, base: *mut u8) {
         g.run(base, 0, g.rows);
         return;
     }
-    use rayon::prelude::*;
     // Disjoint output rows per chunk.
     let b = base as usize;
     let per = g.rows.div_ceil(chunks);
-    (0..chunks).into_par_iter().for_each(|c| {
+    crate::pool::par_for(chunks, 1, &|c, cnt| {
         let i0 = c * per;
-        let i1 = (i0 + per).min(g.rows);
+        let i1 = ((c + cnt) * per).min(g.rows);
         if i0 < i1 {
             g.run(b as *mut u8, i0, i1);
         }

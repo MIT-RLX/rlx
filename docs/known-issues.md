@@ -25,6 +25,7 @@ Generated from [`known_issues.rs`](../crates/core/rlx-runtime/src/doctor/known_i
 | [RLX-CUDA-003](#rlx-cuda-003) | error | CUDA backend built, but no NVIDIA driver loaded | detected |
 | [RLX-WGPU-001](#rlx-wgpu-001) | info | wgpu on Vulkan/DX12 runs elementwise ops on the host | detected |
 | [RLX-VULKAN-001](#rlx-vulkan-001) | error | Vulkan backend built, but no Vulkan driver (ICD) installed | detected |
+| [RLX-VULKAN-002](#rlx-vulkan-002) | info | No GPU is visible: only software Vulkan (llvmpipe) at most | detected |
 | [RLX-ENV-001](#rlx-env-001) | warning | An RLX_* variable is set that nothing reads | detected |
 | [RLX-CHECK-001](#rlx-check-001) | error | A device failed its check run | detected |
 | [RLX-BUILD-001](#rlx-build-001) | error | cargo older than 1.99 rejects the workspace manifests | build time |
@@ -184,6 +185,14 @@ Generated from [`known_issues.rs`](../crates/core/rlx-runtime/src/doctor/known_i
 - **Symptom:** `device Vulkan is not available`
 - **Cause:** No Vulkan ICD manifest in /usr/share/vulkan/icd.d or /etc/vulkan/icd.d.
 - **Fix:** AMD/Intel: `sudo apt install mesa-vulkan-drivers`; NVIDIA: the proprietary driver ships its ICD. Check with `vulkaninfo --summary`.
+
+## RLX-VULKAN-002
+
+**No GPU is visible: only software Vulkan (llvmpipe) at most** (info)
+
+- **Symptom:** `[rlx-vulkan] skipping software adapter "llvmpipe …"`
+- **Cause:** Vulkan drivers are installed but there is no /dev/dri: a machine without a GPU, or a container it was not passed to. Docker Desktop on macOS cannot pass the Mac's GPU to a container at all.
+- **Fix:** Linux host: `docker run --device /dev/dri` (add `--device /dev/kfd` for ROCm, `--gpus all` for NVIDIA). On a Mac run rlx outside Docker for Metal; in the container use the CPU backend. RLX_VULKAN_ALLOW_SOFTWARE=1 runs the Vulkan path on llvmpipe for testing.
 
 ## RLX-ENV-001
 

@@ -243,3 +243,65 @@ fn old_group_128_type_42_files_read_as_pq2_0() {
     assert_eq!(f.get("w").unwrap().dtype, GgmlType::PQ2_0);
     assert_eq!(f.dequant_f32("w").unwrap().0, src);
 }
+
+/// Damaged headers are errors, or are read as they stand; they never panic.
+#[test]
+fn a_zero_alignment_is_an_error() {
+    let mut w = GgufWriter::new();
+    w.set_arch("llama");
+    w.set_meta("general.alignment", MetaValue::U32(32));
+    w.add_tensor_bytes("a", vec![1], GgmlType::F32, vec![0; 4])
+        .unwrap();
+    let mut out = std::io::Cursor::new(Vec::new());
+    w.write(&mut out).unwrap();
+    let mut bytes = out.into_inner();
+    let key = b"general.alignment";
+    let at = bytes.windows(key.len()).position(|x| x == key).unwrap() + key.len() + 4;
+    assert_eq!(bytes[at..at + 4], 32u32.to_le_bytes());
+    bytes[at..at + 4].fill(0);
+    let err = GgufFile::from_bytes(bytes).err().expect("alignment 0");
+    assert!(err.to_string().contains("alignment"), "{err}");
+}
+
+/// Floats are read at any address: a file can put a tensor anywhere.
+#[test]
+fn floats_are_read_at_odd_addresses() {
+    let mut raw = vec![0u8; 24];
+    for start in 0..4 {
+        raw[start..start + 4].copy_from_slice(&1.5f32.to_le_bytes());
+        let got = rlx_gguf::dequant_typed(GgmlType::F32, &raw[start..start + 4], 1, "x").unwrap();
+        assert_eq!(got, [1.5]);
+        raw[start..start + 2].copy_from_slice(&0x3e00u16.to_le_bytes());
+        let got = rlx_gguf::dequant_typed(GgmlType::F16, &raw[start..start + 2], 1, "x").unwrap();
+        assert_eq!(got, [1.5]);
+        raw[start..start + 2].copy_from_slice(&0x3fc0u16.to_le_bytes());
+        let got = rlx_gguf::dequant_typed(GgmlType::BF16, &raw[start..start + 2], 1, "x").unwrap();
+        assert_eq!(got, [1.5]);
+    }
+}
+
+/// A shape or an offset whose size in bytes does not fit an integer is an error,
+/// not a small tensor after wrapping round.
+#[test]
+fn sizes_that_wrap_round_are_errors() {
+    let mut w = GgufWriter::new();
+    w.set_arch("llama");
+    w.add_tensor_bytes("abc", vec![2, 3], GgmlType::F32, vec![0; 24])
+        .unwrap();
+    let mut out = std::io::Cursor::new(Vec::new());
+    w.write(&mut out).unwrap();
+    let good = out.into_inner();
+    // name, rank (u32), two dimensions (u64), type (u32), offset (u64)
+    let dims = good.windows(3).position(|x| x == b"abc").unwrap() + 3 + 4;
+    assert_eq!(good[dims..dims + 8], 2u64.to_le_bytes());
+    for (at, value) in [
+        (dims, 1u64 << 62),
+        (dims + 8, 1 << 61),
+        (dims + 20, u64::MAX - 7),
+    ] {
+        let mut bad = good.clone();
+        bad[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        let err = GgufFile::from_bytes(bad).err().expect("a size that wraps");
+        assert!(err.to_string().contains("tensor abc"), "{err}");
+    }
+}

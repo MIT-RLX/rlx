@@ -515,10 +515,10 @@ impl Entry {
             return params.to_string();
         };
         let order = self.param_order();
-        let keys = order
-            .iter()
-            .filter(|k| o.contains_key(*k))
-            .chain(o.keys().filter(|k| !order.contains(k)));
+        // A `Value`'s own order depends on serde_json's features.
+        let mut rest: Vec<&String> = o.keys().filter(|k| !order.contains(k)).collect();
+        rest.sort();
+        let keys = order.iter().filter(|k| o.contains_key(*k)).chain(rest);
         let parts: Vec<String> = keys
             .map(|k| format!("{}:{}", Value::String(k.clone()), o[k]))
             .collect();

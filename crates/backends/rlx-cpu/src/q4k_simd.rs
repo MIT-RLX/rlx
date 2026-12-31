@@ -550,7 +550,12 @@ mod tests {
         let mut w: Vec<u8> = (0..blocks * Q4K_BLOCK_BYTES)
             .map(|_| bytes(&mut seed))
             .collect();
-        for (i, b) in w.chunks_exact_mut(Q4K_BLOCK_BYTES).enumerate() {
+        for (i, b) in w
+            .as_chunks_mut::<Q4K_BLOCK_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let d = half::f16::from_f32(1e-3 * (1 + i % 5) as f32);
             b[..2].copy_from_slice(&d.to_le_bytes());
             let dmin = half::f16::from_f32(2e-3 * (1 + i % 3) as f32);

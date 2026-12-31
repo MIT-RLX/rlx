@@ -333,6 +333,10 @@ fn check(label: &str, got: &[f32], want: &[f32]) {
 
 #[test]
 fn f16_conv3d_networks_match_f32() {
+    let metal = rlx_runtime::is_available(Device::Metal);
+    if rlx_ir::env::skip_unless_device("metal", cfg!(target_os = "macos"), metal) {
+        return;
+    }
     let pieces = (0..8).map(|s| {
         (
             [

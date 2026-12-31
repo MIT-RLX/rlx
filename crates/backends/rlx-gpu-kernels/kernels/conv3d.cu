@@ -62,9 +62,7 @@ extern "C" __global__ void conv3d(
 // offsets) or f16 bits (`conv3d_cot_h`, separate half buffers, for a graph
 // run in f16: half the bytes read). Accumulation and the output are f32.
 
-#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-#include <hip/hip_fp16.h>
-#else
+#if !(defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__))
 #include <cuda_fp16.h>
 #endif
 
@@ -75,7 +73,12 @@ extern "C" __global__ void conv3d(
 __device__ __forceinline__ float conv3d_load(const float* p, unsigned int i) { return p[i]; }
 __device__ __forceinline__ float conv3d_load(const unsigned short* p, unsigned int i) {
     unsigned short b = p[i];
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    // The compiler's type: `hip/hip_fp16.h` is not always installed.
+    return (float)*reinterpret_cast<const _Float16*>(&b);
+#else
     return __half2float(*reinterpret_cast<const __half*>(&b));
+#endif
 }
 
 template <typename TIn>

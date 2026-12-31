@@ -856,7 +856,17 @@ impl MlxExecutable {
         }
 
         self.refresh_gpu_handles_from_outputs(&outs)?;
-        self.last_outputs = outs.iter().filter_map(|a| a.clone_handle().ok()).collect();
+        // A row feed copies out of the output's buffer, so a fed output that is
+        // a strided view (a transpose) is laid out row-major first; one that
+        // already is costs nothing.
+        self.last_outputs = outs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match self.kv_row_feeds.values().any(|&o| o == i) {
+                true => crate::ops::contiguous(a),
+                false => a.clone_handle(),
+            })
+            .collect::<Result<_, _>>()?;
         Ok(outs)
     }
 

@@ -2,7 +2,33 @@
 // Copyright (C) 2026 The RLX Contributors.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Whether `configure` linked a vendor BLAS.
+static BLAS_LINKED: AtomicBool = AtomicBool::new(false);
+
+fn link_a_blas() {
+    println!("cargo:rustc-cfg=rlx_cpu_blas");
+    BLAS_LINKED.store(true, Relaxed);
+}
+
 fn main() {
+    configure();
+    // Without a BLAS the GEMM runs the `gemm` crate's blocked kernels. `blas`
+    // turns `portable-gemm` on for the hosts where none is found; with one
+    // linked nothing changes. A wasm build keeps its own simd128 kernel
+    // (`wasm_gemm`) unless it asked for `pure-rust`.
+    println!("cargo:rustc-check-cfg=cfg(rlx_cpu_blocked_gemm)");
+    if !BLAS_LINKED.load(Relaxed)
+        && std::env::var_os("CARGO_FEATURE_PORTABLE_GEMM").is_some()
+        && (std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("wasm")
+            || std::env::var_os("CARGO_FEATURE_PURE_RUST").is_some())
+    {
+        println!("cargo:rustc-cfg=rlx_cpu_blocked_gemm");
+    }
+}
+
+fn configure() {
     // `rlx_cpu_blas` is set by THIS script exactly when a real BLAS is linked,
     // and gates the FFI + BLAS code paths in src/blas.rs / src/gguf_matmul.rs.
     // When unset the kernels use the portable SIMD/scalar gemm. Declaring it
@@ -84,7 +110,7 @@ fn main() {
     // CPU matmul path on every Apple device. Accelerate ships on all of them.
     if target_vendor == "apple" {
         println!("cargo:rustc-link-lib=framework=Accelerate");
-        println!("cargo:rustc-cfg=rlx_cpu_blas");
+        link_a_blas();
         println!("cargo:rustc-cfg=rlx_cpu_blas_accelerate");
         // Accelerate's sparse LU (`sparse_lu`, macOS 15.5+) through a C shim:
         // its API is overloaded inlines
@@ -107,7 +133,7 @@ fn main() {
             println!("cargo:rustc-link-search=native={root}/redist/intel64");
         }
         println!("cargo:rustc-link-lib=mkl_rt");
-        println!("cargo:rustc-cfg=rlx_cpu_blas");
+        link_a_blas();
         println!("cargo:rustc-cfg=rlx_cpu_blas_mkl");
         return;
     }
@@ -154,7 +180,7 @@ fn main() {
         for name in spec.split_whitespace() {
             println!("cargo:rustc-link-lib={name}");
         }
-        println!("cargo:rustc-cfg=rlx_cpu_blas"); // generic cblas+lapack ABI
+        link_a_blas(); // generic cblas+lapack ABI
         // A spec naming OpenBLAS itself (`openblas`, `static=openblas`, …), e.g. a static
         // link for a cross build, is OpenBLAS: enable its thread control, or its pthread
         // pool (all cores by default) runs under Rayon's. Measured on a Raspberry Pi CM4
@@ -239,7 +265,7 @@ fn main() {
     } else {
         println!("cargo:rustc-link-lib=openblas");
     }
-    println!("cargo:rustc-cfg=rlx_cpu_blas");
+    link_a_blas();
     println!("cargo:rustc-cfg=rlx_cpu_blas_openblas");
 }
 

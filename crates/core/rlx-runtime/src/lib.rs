@@ -132,6 +132,16 @@ mod scope_section {
     }
 }
 
+/// Whether, on the CPU, a decode step of several tokens gives each the bits a
+/// step of its own gives (`rlx_cpu::gguf_matmul::few_rows_match_one`: packed
+/// GGUF weights, no BLAS, AVX-512).
+pub fn cpu_few_rows_match_one() -> bool {
+    #[cfg(feature = "cpu")]
+    return rlx_cpu::gguf_matmul::few_rows_match_one();
+    #[cfg(not(feature = "cpu"))]
+    false
+}
+
 /// `f` with [`set_param_sharing_scope`]`(label)` in force, the scope before
 /// it restored after: for a model that compiles its graphs at different times
 /// (a package's prompt function and decode step), alongside other models

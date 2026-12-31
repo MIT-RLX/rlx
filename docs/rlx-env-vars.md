@@ -13,14 +13,14 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 878  
+**Registered names:** 883  
 **Unregistered mentions (migration leftovers):** 148
 
 ## Groups
 
 - [compile](#compile) — 32
 - [coreml](#coreml) — 20
-- [cpu](#cpu) — 44
+- [cpu](#cpu) — 45
 - [cuda](#cuda) — 83
 - [debug](#debug) — 22
 - [device](#device) — 4
@@ -29,16 +29,16 @@ semantics. Curated Public list: `just env-catalog`.
 - [gpu](#gpu) — 9
 - [gpu-host](#gpu-host) — 1
 - [metal](#metal) — 234
-- [misc](#misc) — 117
+- [misc](#misc) — 119
 - [mlx](#mlx) — 32
 - [oneapi](#oneapi) — 5
 - [onnx](#onnx) — 6
 - [qnn](#qnn) — 1
 - [quant](#quant) — 1
 - [rocm](#rocm) — 43
-- [runtime](#runtime) — 29
+- [runtime](#runtime) — 30
 - [tpu](#tpu) — 4
-- [vulkan](#vulkan) — 29
+- [vulkan](#vulkan) — 30
 - [webgl](#webgl) — 3
 - [wgpu](#wgpu) — 118
 - [xdna](#xdna) — 20
@@ -69,7 +69,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_LOG_F64_LOWERING` | Internal | Bool | Compile | Log why an F64 graph was left unlowered (no double-single form) on a GPU backend |
 | `RLX_MEM_VERIFY` | Internal | Bool | Compile | Run the memory-planner invariant self-check |
 | `RLX_NO_IO_PEAKS_OUTPUT` | Public | Bool | Compile | Disable compile-time IO-gated peaks-only fusion |
-| `RLX_NO_WEIGHT_CONCAT_FUSION` | Internal | Bool | Compile | Skip the fusions that concatenate weights into one buffer |
+| `RLX_NO_WEIGHT_CONCAT_FUSION` | Internal | Bool | Compile | Skip the fusions that concatenate weights into one buffer (default on for the CPU, which would rebuild it every run) |
 | `RLX_NUMBER_FORMAT` | Public | String | Compile | Run graphs in this number format: f32|f64|f64x2|f16|bf16|f8|f6|f4|fNeXmY|fXmYeZ[@none|@tensor|@b<N>] |
 | `RLX_NUMBER_FORMAT_KEEP` | Public | String | Compile | Comma list of op kinds (e.g. Softmax,RmsNorm) whose outputs stay unrounded under RLX_NUMBER_FORMAT; `!Kind` rounds ONLY that kind |
 | `RLX_NUMBER_FORMAT_KEEP_PARAMS` | Public | String | Compile | Comma list of param-name substrings whose weights stay f32 under RLX_NUMBER_FORMAT |
@@ -127,6 +127,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_CPU_DUMP_NODE_DATA` | Internal | String | Backend(cpu) | Write listed nodes' raw f32 arena buffers to files |
 | `RLX_CPU_DUMP_THUNKS` | Internal | String | Backend(cpu) | Print compiled thunks in a <lo>:<hi> index range |
 | `RLX_CPU_EXEC_IN_POOL` | Internal | Bool | Backend(cpu) | Run each CPU schedule on a thread-pool worker, so parallel kernels join by spinning instead of parking the caller |
+| `RLX_CPU_KEEP_WARM` | Public | Bool | Backend(cpu) | Keep rayon workers spinning briefly between parallel regions (default: only where waking them measures slow, as in a VM); 0 never, 1 always |
 | `RLX_CPU_MATMUL_F64_ACCUM` | Public | Bool | Backend(cpu) | Accumulate the CPU matmul K-reduction in f64 (precision/validated mode; default-off, vendor-BLAS fast path untouched) |
 | `RLX_CPU_NO_GATHER_FOLD` | Bisect | Bool | Backend(cpu) | Run fused leading-axis Gathers (rlx_opt::gather_fold) as separate thunks |
 | `RLX_CPU_ROW_TABS` | Internal | U64 | Backend(cpu) | Per-row sum of |x| for one node id |
@@ -665,7 +666,9 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_QWEN3_F16_WEIGHTS` | Internal | Bool | Tooling | Store Qwen3 weights in f16 to halve decode weight bandwidth |
 | `RLX_QWEN3_FUSED_QKV` | Internal | Bool | Tooling | Fuse Q/K/V into one DequantMatMul (packed weights only) |
 | `RLX_QWEN3_GQA_NATIVE` | Internal | Bool | Tooling | Index K/V natively in the SDPA kernels instead of expanding for GQA |
+| `RLX_QWEN3_GQA_NATIVE_PREFILL` | Internal | Bool | Tooling | The same for the prompt graph (rlx-qwen3 turns it on for the CPU) |
 | `RLX_QWEN3_HOST_EMBED` | Internal | Bool | Tooling | Native packed CPU Qwen3: gather token embeddings from the GGUF on the host instead of an F32 table per graph |
+| `RLX_QWEN3_LOOKUP` | Internal | Bool | Tooling | Packed CPU Qwen3: guess tokens from repeated text and check several a step (default on; same tokens either way) |
 | `RLX_QWEN3_PREFILL_DECODE` | Internal | Bool | Tooling | Qwen3 resident decode: feed the prompt through the decode graph token by token instead of compiling a prefill graph |
 | `RLX_RANK` | Internal | String | Runtime | This process's rank in a distributed run |
 | `RLX_REGIONS` | Internal | Bool | Tooling | Cortex-M trainer: keep scalar elementwise regions fused for the region interpreter |
@@ -836,6 +839,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_PROFILE` | Public | String | Runtime | Comma list of profiles (debug, nans, parity, deterministic, ci, or [profile.NAME] from RLX_CONFIG); later wins |
 | `RLX_PROGRAM_LOG` | Public | Bool | Runtime | Print package-program (WASM) stdout/stderr |
 | `RLX_REPRODUCIBLE` | Public | Bool | Runtime | Fixed device and kernel choices instead of host-dependent ones (see rlx_ir::reproducible) |
+| `RLX_RUN_ID` | Public | String | Runtime | Name of this distributed run, the same on every rank: a mesh then turns away processes left over from another run |
 | `RLX_STAGE_KEEP_WARM` | Public | Bool | Runtime | A distributed worker keeps its device busy with a small matmul while its stage waits for the next request, so an integrated GPU does not power down between requests (opt-in; costs power) |
 | `RLX_STAGE_PROFILE` | Internal | Bool | Runtime | Distributed inference stages print where a step's time goes (state in, run, state out), every 16 steps |
 | `RLX_TRACE` | Public | String | Runtime | Comma list: each token T sets RLX_T_TRACE (e.g. metal,gguf) |
@@ -856,6 +860,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Name | Stability | Kind | Layer | Summary |
 |------|-----------|------|-------|---------|
 | `RLX_GLSLANG` | Internal | Path | Backend(vulkan) | Path to `glslangValidator` for GLSL->SPIR-V (naga lacks memoryBarrierShared) |
+| `RLX_VULKAN_ALLOW_SOFTWARE` | Public | Bool | Backend(vulkan) | Keep software adapters (llvmpipe/lavapipe) instead of skipping them |
 | `RLX_VULKAN_ARENA` | Bisect | String | Backend(vulkan) | Vulkan arena placement: host (system RAM instead of host-mapped VRAM) |
 | `RLX_VULKAN_ARENA_DEBUG` | Bisect | Bool | Backend(vulkan) | Report Vulkan arena allocation and slot reuse |
 | `RLX_VULKAN_ATTN_SPLIT` | Bisect | String | Backend(vulkan) | 0 disables split-K decode attention (attention_split + attention_combine) |

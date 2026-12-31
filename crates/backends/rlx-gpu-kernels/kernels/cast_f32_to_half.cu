@@ -11,12 +11,27 @@
 //   0 = F16
 //   1 = BF16
 
-// Compiled by NVRTC (CUDA) and by hipRTC (ROCm), which has no `cuda_*.h`.
+// Compiled by NVRTC (CUDA) and by hipRTC (ROCm), which has no `cuda_*.h`, and
+// `hip/hip_fp16.h` only where the HIP development package is installed: the
+// compiler's own `_Float16` needs neither.
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-#include <hip/hip_fp16.h>
+__device__ __forceinline__ unsigned short rlx_f32_to_f16_rn(float v) {
+    _Float16 h = (_Float16)v;
+    return *reinterpret_cast<const unsigned short*>(&h);
+}
+__device__ __forceinline__ float rlx_f16_to_f32(unsigned short b) {
+    return (float)*reinterpret_cast<const _Float16*>(&b);
+}
 #else
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+__device__ __forceinline__ unsigned short rlx_f32_to_f16_rn(float v) {
+    __half h = __float2half_rn(v);
+    return *reinterpret_cast<const unsigned short*>(&h);
+}
+__device__ __forceinline__ float rlx_f16_to_f32(unsigned short b) {
+    return __half2float(*reinterpret_cast<const __half*>(&b));
+}
 #endif
 
 // f32 -> bf16, round to nearest even (NaN stays a quiet NaN).
@@ -45,8 +60,7 @@ extern "C" __global__ void cast_f32_to_half(
     float v = src[i];
     unsigned short out;
     if (dtype == 0u) {
-        __half h = __float2half_rn(v);
-        out = *reinterpret_cast<const unsigned short*>(&h);
+        out = rlx_f32_to_f16_rn(v);
     } else {
         out = rlx_f32_to_bf16_rn(v);
     }
@@ -69,8 +83,7 @@ extern "C" __global__ void widen_half_to_f32(
          i < n; i += stride) {
         unsigned short b = src[i];
         if (dtype == 0u) {
-            __half h = *reinterpret_cast<const __half*>(&b);
-            dst[i] = __half2float(h);
+            dst[i] = rlx_f16_to_f32(b);
         } else {
             dst[i] = __uint_as_float(((unsigned int)b) << 16);
         }

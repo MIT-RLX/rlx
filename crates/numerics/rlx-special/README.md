@@ -23,6 +23,7 @@ SciPy 1.17.1 vs a clang `-O2 -ffp-contract=on` build of the Boost headers,
 | SciPy | mismatches vs Boost |
 |---|---|
 | `betainc`, `betaincc`, `stdtr` | **0** |
+| `betaincc` in the Linux x86-64 wheel, which computes it with more than 53 bits | 55 %, by at most 7.5e-13 |
 | `gammainc`, `gammaincc`, `stats.chi2.sf`, `erf`, `erfc`, `gammaln`, `gamma` | 10–84 % — these are SciPy's cephes-derived `xsf`, not Boost |
 
 Those are ported separately, from `scipy/xsf`'s `include/xsf/cephes/*.h`, as

@@ -89,14 +89,19 @@ mod tests {
     fn swiglu_gate_first_is_a_missed_fusion() {
         let r = check("swiglu");
         assert_eq!(r.errors(), 0);
-        let miss = r
+        let miss: Vec<_> = r
             .diagnostics
             .iter()
             .filter(|d| d.code == "missed-fusion")
-            .count();
-        assert!(miss >= 1, "expected a missed fusion");
+            .map(|d| (&d.message, d.node))
+            .collect();
+        assert!(
+            miss.iter().any(|(m, _)| m.contains("SwigluGateBeforeUp")),
+            "expected the gate-first SwiGLU, got {miss:#?}"
+        );
         // Deduped across backends → not one-per-target.
-        assert!(miss <= 3, "missed fusions should be deduped, got {miss}");
+        let unique: std::collections::HashSet<_> = miss.iter().collect();
+        assert_eq!(unique.len(), miss.len(), "repeated: {miss:#?}");
     }
 
     #[test]

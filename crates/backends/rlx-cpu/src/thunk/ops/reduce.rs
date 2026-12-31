@@ -498,12 +498,16 @@ pub(crate) fn compile_cumsum_backward(
     rng_shared: &std::sync::Arc<std::sync::RwLock<rlx_ir::RngOptions>>,
     rng: rlx_ir::RngOptions,
 ) -> Thunk {
-    let Op::CumsumBackward { exclusive, .. } = &node.op else {
+    let Op::CumsumBackward { axis, exclusive } = &node.op else {
         unreachable!()
     };
     {
         let dy_shape = &graph.node(node.inputs[0]).shape;
         let rank = dy_shape.rank();
+        assert!(
+            *axis == -1 || *axis == rank as i32 - 1,
+            "CumsumBackward: run rlx_ir::canonical_layout first (axis {axis} of rank {rank})"
+        );
         let cols = dy_shape.dim(rank - 1).unwrap_static();
         let rows = dy_shape.num_elements().unwrap() / cols;
         Thunk::CumsumBackward {

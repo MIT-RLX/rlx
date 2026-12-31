@@ -89,6 +89,9 @@ const TRANSCENDENTAL_ULPS: u32 = 64;
 
 #[test]
 fn every_binary_op_in_a_kept_region_matches_the_unfused_kernel() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let Some(_gpu) = common::serialize_gpu() else {
         return;
     };

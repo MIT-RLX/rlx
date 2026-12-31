@@ -1323,19 +1323,19 @@ pub(crate) fn exec_conv2_d(t: &Thunk, base: *mut u8) {
             //     MNIST CNN shapes; mirrors Conv2D1x1 / Conv2dBackwardWeight.
             //   * Winograd / direct — opt-in (`RLX_WINOGRAD` / `RLX_DIRECT_CONV`);
             //     win only at higher channel counts.
-            //   * reference scalar nested loop — `RLX_FAST_CONV=0` or when the
-            //     im2col scratch would be huge (degenerate ISTFT-as-conv sizes).
+            //   * reference scalar nested loop — `RLX_FAST_CONV=0`.
             // Eligibility for Winograd/direct: stride-1, no pad, dilation-1.
             let s1_nopad = sh == 1 && sw == 1 && ph == 0 && pw == 0 && dh == 1 && dw == 1;
             let winograd_ok = s1_nopad && kh == 3 && kw == 3 && groups == 1;
             // im2col materializes a `[c_in_per_g·kh·kw, h_out·w_out]` patch matrix.
-            // For a large-kernel / large-output conv — e.g. an ISTFT-as-conv vocoder
-            // head (kernel 1024, decomposed stride-256 ConvTranspose → forward conv
-            // over a 36k-sample length) that col buffer is c_in·1024·36k ≈ 38 billion
-            // f32 (150+ GB) and OOMs the box, while the naive direct kernel needs
-            // ZERO scratch. Guard the fast path on the col size so those degenerate
-            // shapes take the (constant-memory) naive kernel instead.
-            const IM2COL_MAX_COL_ELEMS: usize = 512 * 1024 * 1024; // 2 GB f32 scratch
+            // For a large output (a 512x512 image decoder: 288·9·512² = 680 M) or a
+            // large kernel (an ISTFT-as-conv vocoder head: c_in·1024·36k ≈ 38 billion)
+            // that is gigabytes. Those go through it in tiles of output positions: the
+            // 3-D kernel does that, and this is its case of one depth slice. Its loop
+            // for unit strides is as fast from 256 MB on; the other one gathers a slice
+            // on one thread, so it only takes what would need over 2 GB.
+            let unit = sh == 1 && sw == 1 && dh == 1 && dw == 1 && groups == 1;
+            let max_col_elems = if unit { 64 << 20 } else { 512 << 20 };
             let col_elems = (c_in_per_g * kh * kw).saturating_mul(h_out * w_out);
             if fast_conv_enabled() && groups == c_in && c_out == c_in && kh * kw > 1 {
                 // Depthwise (MobileNet / YuNet blocks): im2col would build a patch matrix and
@@ -1352,10 +1352,15 @@ pub(crate) fn exec_conv2_d(t: &Thunk, base: *mut u8) {
                 conv2d_forward_direct(
                     inp, wt, out, n, c_in, h, w, c_out, h_out, w_out, kh, kw, groups,
                 );
-            } else if fast_conv_enabled() && col_elems <= IM2COL_MAX_COL_ELEMS {
+            } else if fast_conv_enabled() && col_elems <= max_col_elems {
                 conv2d_forward_im2col(
                     inp, wt, out, n, c_in, h, w, c_out, h_out, w_out, kh, kw, sh, sw, ph, pw, dh,
                     dw, groups,
+                );
+            } else if fast_conv_enabled() {
+                crate::conv_fwd::conv3d_forward_ncdhw_f32(
+                    inp, wt, out, n, c_in, 1, h, w, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw,
+                    0, ph, pw, 1, dh, dw, groups, None,
                 );
             } else {
                 conv2d_forward_naive(
@@ -2420,6 +2425,14 @@ pub(crate) fn conv2d_forward_depthwise(
     dw: usize,
 ) {
     let work = n * c * h_out * w_out * kh * kw;
+    // A 1-D layer along H (one column) is the same bytes as one along W (one row),
+    // which the row loop below runs a vector at a time instead of one value per row.
+    let one_column = w == 1 && w_out == 1 && kw == 1 && pw == 0;
+    let (h, w, h_out, w_out, kh, kw, sh, sw, ph, pw, dh, dw) = if one_column {
+        (w, h, w_out, h_out, kw, kh, sw, sh, pw, ph, dw, dh)
+    } else {
+        (h, w, h_out, w_out, kh, kw, sh, sw, ph, pw, dh, dw)
+    };
     depthwise_planes(
         inp,
         wt,
@@ -3306,6 +3319,9 @@ mod tests {
             (1, 4, 6, 10, 5, 5, 1, 1, 2, 2, 1, 1),
             (1, 3, 8, 8, 3, 3, 1, 1, 2, 2, 2, 2),
             (1, 6, 5, 1, 3, 1, 1, 1, 1, 0, 1, 1),
+            (2, 3, 40, 1, 9, 1, 2, 1, 4, 0, 1, 1),
+            (1, 4, 33, 1, 3, 1, 1, 1, 6, 0, 5, 1),
+            (1, 2, 9, 1, 3, 1, 1, 1, 1, 1, 1, 1),
             (1, 2, 4, 4, 1, 1, 1, 1, 0, 0, 1, 1),
             (1, 3, 7, 9, 3, 5, 2, 1, 0, 3, 1, 1),
             (1, 64, 24, 40, 3, 3, 1, 1, 1, 1, 1, 1),
@@ -3370,6 +3386,73 @@ mod tests {
                 t[0] * 1e6,
                 t[1] * 1e6
             );
+        }
+    }
+
+    /// Timing, not correctness: a 1-D depthwise layer along H (Conformer, codec
+    /// decoders), one value per row against one row.
+    #[test]
+    #[ignore]
+    fn depthwise_one_column_timing() {
+        for (c, h, k) in [(256, 500, 31), (512, 4000, 7)] {
+            let x: Vec<f32> = (0..c * h).map(|i| (i % 17) as f32).collect();
+            let w: Vec<f32> = (0..c * k).map(|i| (i % 5) as f32).collect();
+            let (mut by_row, mut swapped) = (vec![0f32; c * h], vec![0f32; c * h]);
+            let p = k / 2;
+            let time = |f: &mut dyn FnMut()| {
+                (0..7)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        f();
+                        t.elapsed().as_secs_f64() * 1e3
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let old = time(&mut || {
+                depthwise_planes(
+                    &x,
+                    &w,
+                    &mut by_row,
+                    1,
+                    c,
+                    h,
+                    1,
+                    h,
+                    1,
+                    k,
+                    1,
+                    1,
+                    1,
+                    p,
+                    0,
+                    1,
+                    1,
+                    false,
+                )
+            });
+            let new = time(&mut || {
+                conv2d_forward_depthwise(
+                    &x,
+                    &w,
+                    &mut swapped,
+                    1,
+                    c,
+                    h,
+                    1,
+                    h,
+                    1,
+                    k,
+                    1,
+                    1,
+                    1,
+                    p,
+                    0,
+                    1,
+                    1,
+                )
+            });
+            assert_eq!(by_row, swapped);
+            println!("depthwise {c}x{h}, kernel {k}: by row {old:.2} ms, as one row {new:.2} ms");
         }
     }
 

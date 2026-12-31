@@ -4737,6 +4737,9 @@ pub(super) fn text_to_speech(
                 .with_context(|| format!("voices.{name} names a tensor"))?;
             voices.push((name.clone(), own.weights.take_table(t)?));
         }
+        // The first one speaks when none is asked for. `serde_json` sorts the
+        // names or keeps the order of the file, depending on what else is built.
+        voices.sort_by(|a, b| a.0.cmp(&b.0));
     }
     stages.weights[0] = std::mem::replace(&mut own.weights, PackageWeights::empty());
     let decoder = match entry.get("decoder").filter(|d| !d.is_null()) {

@@ -117,6 +117,19 @@ pub fn fp8_cores(arch: &str) -> Option<Fp8Cores> {
     }
 }
 
+/// Whether hipBLASLt is built for `arch` at all. AMD builds it for gfx908 and
+/// later compute parts and for RDNA3 / RDNA4; Vega (gfx900, gfx906, the
+/// gfx902 / gfx909 / gfx90c APUs) and RDNA1 / RDNA2 (gfx10xx) have rocBLAS
+/// kernels only. Asking it for a GEMM there cannot succeed, so those GPUs go
+/// straight to hipBLAS.
+pub fn ships_kernels_for(arch: &str) -> bool {
+    let base = arch.split(':').next().unwrap_or(arch);
+    !(matches!(
+        base,
+        "gfx900" | "gfx902" | "gfx904" | "gfx906" | "gfx909" | "gfx90c"
+    ) || base.starts_with("gfx10"))
+}
+
 /// Whether `Op::ScaledMatMul` (per-tensor FP8) is scheduled as a native
 /// hipBLASLt GEMM on this device: any FP8 matrix cores — OCP ones read rlx's
 /// codes as they are, FNUZ ones (MI300) get them converted first
@@ -707,6 +720,18 @@ mod fp8_arch_tests {
         assert_eq!(fp8_cores("gfx950:sramecc+:xnack-"), Some(Fp8Cores::Ocp));
         assert_eq!(fp8_cores("gfx1201"), Some(Fp8Cores::Ocp));
         assert_eq!(fp8_cores("gfx942"), Some(Fp8Cores::Fnuz));
+        for (arch, ships) in [
+            ("gfx900", false), // Radeon Pro Vega 56 / 64
+            ("gfx906:sramecc-:xnack-", false),
+            ("gfx1030", false),
+            ("gfx908", true),
+            ("gfx90a", true),
+            ("gfx942", true),
+            ("gfx1100", true),
+            ("gfx1201", true),
+        ] {
+            assert_eq!(ships_kernels_for(arch), ships, "{arch}");
+        }
         assert_eq!(fp8_cores("gfx90a"), None); // MI210 / MI250X: no FP8
         assert_eq!(fp8_cores("gfx1103"), None);
         assert_eq!(fp8_cores("gfx1100"), None);

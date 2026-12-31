@@ -79,7 +79,7 @@ lookup or shape math. A Thunk variant has one compile arm
 |----------------------|----------------------------------------------|
 | `blas` *(default)*   | platform CBLAS + LAPACK via FFI: Accelerate on Apple, OpenBLAS elsewhere |
 | `blas-mkl`           | Intel MKL (`mkl_rt`, honours `MKL_ROOT`) instead of OpenBLAS |
-| `portable-gemm`      | no-BLAS builds: `m ≥ 8` GEMMs via the `gemm` crate's blocked kernels |
+| `portable-gemm`      | where no BLAS is linked: `m ≥ 8` GEMMs via the `gemm` crate's blocked kernels (AVX-512 / AVX2 / NEON). Part of `blas`, for hosts where OpenBLAS is not installed |
 | `parity-gemm`        | route `sgemm_auto` through the `gemm` crate, bit-exact with candle |
 | `int8-gemv`          | x86-64 AVX2 int8 decode GEMVs for Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q4_1 (int8-rounded activation, as llama.cpp) |
 | `wave-exec`          | inter-thunk parallelism: independent thunks run concurrently (`RLX_CPU_WAVES=0` disables) |
@@ -163,6 +163,16 @@ rlx-bispectrum (unpinned medians): torus 0.14 → 0.10 ms, DnonDn
 their arenas exceed the limit, so they keep rayon.
 
 Enable it through rlx-runtime's `cpu-spin-pool` feature.
+
+## Slow-wake hosts (VMs, Docker Desktop)
+
+Waking a parked worker takes microseconds on bare metal and about a millisecond
+in some VMs, where it cost more than most kernels. The first parallel region
+measures it; only on a slow host do workers then keep polling for up to 4 ms
+after each region, graphs run on the calling thread, small GEMMs split into
+fewer tasks, and large ones into strips the workers claim one by one (so a
+stalled vCPU delays one strip). Another split can change a GEMM's last bits. `RLX_CPU_KEEP_WARM=0` / `1` overrides the measurement;
+`RLX_VERBOSE=1` prints it.
 
 ## Install
 

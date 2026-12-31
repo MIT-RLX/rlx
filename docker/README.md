@@ -34,6 +34,10 @@ docker compose -f docker/docker-compose.yml run --rm validate
 - **lavapipe** is a conformant CPU Vulkan device, so a green parity run is real
   evidence the SPIR-V kernels and push-constant (std430) layout are correct —
   independent of the GLSL→SPIR-V toolchain on the host.
+- rlx skips software Vulkan devices by default (they are slower than its CPU
+  backend); `run-validation.sh` sets `RLX_VULKAN_ALLOW_SOFTWARE=1` to keep
+  lavapipe, and `RLX_REQUIRE_DEVICE=1` so a missing device fails the run instead
+  of skipping its tests. Set both yourself when running tests by hand.
 - Build artifacts land in the `/target` volume (or a container-local dir),
   never in the host's macOS `target/`.
 - Apple Silicon hosts run the `arm64` image; `run-validation.sh` globs the

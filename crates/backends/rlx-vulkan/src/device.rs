@@ -195,6 +195,21 @@ impl VulkanDevice {
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
+        // A software rasterizer (llvmpipe/lavapipe) is picked only when there
+        // is no GPU. It runs the shaders on the CPU — slower than rlx-cpu, and
+        // compiling a shader's first dispatch takes it seconds — so report no
+        // Vulkan device and let callers fall back to the CPU backend, as
+        // rlx-wgpu does. RLX_VULKAN_ALLOW_SOFTWARE=1 keeps it, for exercising
+        // the GPU path on a machine without a GPU.
+        if props.device_type == vk::PhysicalDeviceType::CPU
+            && !rlx_ir::env::flag("RLX_VULKAN_ALLOW_SOFTWARE")
+        {
+            unsafe { instance.destroy_instance(None) };
+            eprintln!(
+                "[rlx-vulkan] skipping software adapter {name:?}; set RLX_VULKAN_ALLOW_SOFTWARE=1 to use it"
+            );
+            return Err(format!("only a software adapter ({name})"));
+        }
 
         // Enable VK_KHR_portability_subset on the logical device when the
         // physical device requires it (MoltenVK), else creation fails.

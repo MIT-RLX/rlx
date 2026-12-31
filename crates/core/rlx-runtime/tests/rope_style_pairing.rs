@@ -174,6 +174,9 @@ fn metal_honours_both_pairings() {
 #[cfg(feature = "gpu")]
 #[test]
 fn wgpu_honours_both_pairings() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let _gpu = common::serialize_gpu();
     check(Device::Gpu, RopeStyle::NeoX);
     check(Device::Gpu, RopeStyle::GptJ);

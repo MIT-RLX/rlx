@@ -138,18 +138,33 @@ impl CompileCache {
         if self.entries.len() >= self.capacity
             && let Some(evict_key) = self.order.pop_front()
         {
-            sync_evicted_entry(&mut self.entries, evict_key);
-            self.entries.retain(|(k, _)| *k != evict_key);
-            if self.weight_donor == Some(evict_key) {
-                // The buffer itself survives as long as a sharer holds it; what
-                // must not survive is the key, or a later entry would try to
-                // share from an entry that is gone.
-                self.weight_donor = None;
-            }
+            self.drop_entry(evict_key);
         }
         self.entries.push((key, compiled));
         self.order.push_back(key);
         &mut self.entries.last_mut().unwrap().1
+    }
+
+    /// Drop one entry; `false` if it was not here. For a caller that bounds what
+    /// its larger entries hold more tightly than `capacity` does.
+    pub fn remove(&mut self, key: u64) -> bool {
+        if !self.contains(key) {
+            return false;
+        }
+        self.order.retain(|k| *k != key);
+        self.drop_entry(key);
+        true
+    }
+
+    fn drop_entry(&mut self, key: u64) {
+        sync_evicted_entry(&mut self.entries, key);
+        self.entries.retain(|(k, _)| *k != key);
+        if self.weight_donor == Some(key) {
+            // The buffer itself survives as long as a sharer holds it; what
+            // must not survive is the key, or a later entry would try to
+            // share from an entry that is gone.
+            self.weight_donor = None;
+        }
     }
 
     /// Compile `key` if absent, then give it weights — retaining another entry's
@@ -262,14 +277,7 @@ impl CompileCache {
         if self.entries.len() >= self.capacity
             && let Some(evict_key) = self.order.pop_front()
         {
-            sync_evicted_entry(&mut self.entries, evict_key);
-            self.entries.retain(|(k, _)| *k != evict_key);
-            if self.weight_donor == Some(evict_key) {
-                // The buffer itself survives as long as a sharer holds it; what
-                // must not survive is the key, or a later entry would try to
-                // share from an entry that is gone.
-                self.weight_donor = None;
-            }
+            self.drop_entry(evict_key);
         }
         self.entries.push((key, compiled));
         self.order.push_back(key);
@@ -1737,6 +1745,18 @@ mod tests {
         // Same key three times: build closure runs once.
         assert_eq!(calls.get(), 1);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn a_removed_entry_leaves_its_place() {
+        let mut cache = CompileCache::new(Device::Cpu, 2);
+        let _ = cache.get_or_compile(1, || tiny_graph(4));
+        let _ = cache.get_or_compile(2, || tiny_graph(8));
+        assert!(cache.remove(1) && !cache.remove(1));
+        let _ = cache.get_or_compile(3, || tiny_graph(16));
+        assert!(cache.contains(2) && cache.contains(3) && cache.len() == 2);
+        let _ = cache.get_or_compile(4, || tiny_graph(32));
+        assert!(!cache.contains(2) && cache.contains(3) && cache.contains(4));
     }
 
     #[test]

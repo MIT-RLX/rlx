@@ -207,7 +207,24 @@ impl Drop for MappedArena {
 }
 
 /// An unnamed shared-memory object of `size` bytes.
-#[cfg(unix)]
+///
+/// On Linux an anonymous file (`memfd_create`). `shm_open` puts the object in
+/// `/dev/shm`, which Docker caps at 64 MB: the resize below still succeeds and
+/// the first write past the cap kills the process with SIGBUS.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn create_object(size: usize) -> Option<SharedWeight> {
+    // SAFETY: a NUL-terminated name, and a descriptor owned from here on.
+    let fd = unsafe { libc::memfd_create(c"rlx-weight".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let weight = SharedWeight { fd };
+    // SAFETY: `fd` is open; `weight` closes it on either path.
+    (unsafe { libc::ftruncate(fd, size as libc::off_t) } == 0).then_some(weight)
+}
+
+/// An unnamed shared-memory object of `size` bytes.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn create_object(size: usize) -> Option<SharedWeight> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -241,6 +258,20 @@ fn create_object(size: usize) -> Option<SharedWeight> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Larger than the 64 MB Docker gives `/dev/shm`: writing it was a SIGBUS.
+    #[test]
+    fn a_weight_may_exceed_dev_shm() {
+        let n = 80 << 20;
+        let mut a = MappedArena::new(n).unwrap();
+        assert_eq!(a.map_shared("big", "w", 0, n, 0), Some(false));
+        let page = page_size();
+        a.as_mut_slice()
+            .iter_mut()
+            .step_by(page)
+            .for_each(|b| *b = 1);
+        assert_eq!(a.as_slice()[n - page], 1);
+    }
 
     #[test]
     fn a_weight_mapped_twice_is_one_copy() {

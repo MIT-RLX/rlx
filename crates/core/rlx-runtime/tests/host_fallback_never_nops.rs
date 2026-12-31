@@ -195,7 +195,19 @@ fn routers() -> Vec<Router> {
 /// its generic `Step::HostOp` arm, and the note beside `SUPPORTED_OPS` records
 /// what that cost when the claim was there too (`cpu=0.4 vs gpu=0`). Declining
 /// the claim is what fixed it, and this test is what notices if it comes back.
+///
+/// Only GPU backends have a router, so a build with none of them has nothing to
+/// check: it reports the test as ignored rather than passed or failed.
 #[test]
+#[cfg_attr(
+    not(any(
+        feature = "vulkan",
+        feature = "gpu",
+        feature = "cuda",
+        feature = "rocm"
+    )),
+    ignore = "needs a backend with a router: vulkan, gpu, cuda or rocm"
+)]
 fn no_backend_both_claims_and_host_routes_a_cpu_nop_op() {
     let routers = routers();
     assert!(

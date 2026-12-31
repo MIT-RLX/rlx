@@ -721,6 +721,61 @@ pub(crate) fn exec_layer_norm2d(t: &Thunk, base: *mut u8) {
     }
 }
 
+/// One row of RMS normalization, `out = x / √(mean(x²) + eps) · g + b`.
+fn rms_norm_row(x: &[f32], g: &[f32], b: &[f32], out: &mut [f32], eps: f32) {
+    // The portable arithmetic is pinned to one running sum.
+    if crate::config::portable() {
+        return rms_norm_row_body::<1>(x, g, b, out, eps);
+    }
+    #[cfg(rlx_cpu_x86)]
+    {
+        #[target_feature(enable = "avx2")]
+        fn avx2(x: &[f32], g: &[f32], b: &[f32], out: &mut [f32], eps: f32) {
+            rms_norm_row_body::<16>(x, g, b, out, eps);
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: just detected.
+            return unsafe { avx2(x, g, b, out, eps) };
+        }
+    }
+    rms_norm_row_body::<16>(x, g, b, out, eps);
+}
+
+/// Two passes: mean(x²) = mean((x−mean)²) + mean². Subtracting the row mean first
+/// keeps the deviation sum well-conditioned when a large per-row DC offset
+/// (pre-norm residual streams) otherwise swamps the small variations in the
+/// one-pass f32 Σx². This is the canonical form all backends match.
+///
+/// The sums run in `LANES` lanes, which the compiler may not do to one running
+/// sum; the lanes are the same whatever the CPU, and so is the result.
+#[inline(always)]
+fn rms_norm_row_body<const LANES: usize>(
+    x: &[f32],
+    g: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    eps: f32,
+) {
+    #[inline(always)]
+    fn sum<const LANES: usize>(x: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+        let (lanes, rest) = x.as_chunks::<LANES>();
+        let mut acc = [0f32; LANES];
+        for x in lanes {
+            for (a, v) in acc.iter_mut().zip(x) {
+                *a += f(*v);
+            }
+        }
+        acc.iter().sum::<f32>() + rest.iter().map(|v| f(*v)).sum::<f32>()
+    }
+    let inv_h = 1.0 / x.len() as f32;
+    let mean = sum::<LANES>(x, |v| v) * inv_h;
+    let square = sum::<LANES>(x, |v| (v - mean) * (v - mean));
+    let inv_rms = (square * inv_h + mean * mean + eps).sqrt().recip();
+    for (((out, x), g), b) in out.iter_mut().zip(x).zip(g).zip(b) {
+        *out = x * inv_rms * g + b;
+    }
+}
+
 #[inline(always)]
 pub(crate) fn exec_rms_norm(t: &Thunk, base: *mut u8) {
     let Thunk::RmsNorm {
@@ -742,31 +797,17 @@ pub(crate) fn exec_rms_norm(t: &Thunk, base: *mut u8) {
             let gamma = sl(*g, base, h);
             let beta = sl(*b, base, h);
             let output = sl_mut(*dst, base, rows * h);
-            let inv_h = 1.0 / h as f32;
-            for row in 0..rows {
+            let out_addr = output.as_mut_ptr() as usize;
+            let one = |row: usize| {
                 let in_row = &input[row * h..(row + 1) * h];
-                let out_row = &mut output[row * h..(row + 1) * h];
-                // RMS = sqrt(mean(x^2) + eps); scale = 1/RMS.
-                // Two-pass: mean(x²) = mean((x−mean)²) + mean². Subtracting the
-                // row mean first keeps the deviation sum well-conditioned when a
-                // large per-row DC offset (pre-norm residual streams) otherwise
-                // swamps the small variations in the one-pass f32 Σx². This is
-                // the canonical form all backends match.
-                let mut sum = 0f32;
-                for &v in in_row {
-                    sum += v;
-                }
-                let mean = sum * inv_h;
-                let mut sumsq = 0f32;
-                for &v in in_row {
-                    let d = v - mean;
-                    sumsq += d * d;
-                }
-                let inv_rms = (sumsq * inv_h + mean * mean + *eps).sqrt().recip();
-                for i in 0..h {
-                    out_row[i] = in_row[i] * inv_rms * gamma[i] + beta[i];
-                }
-            }
+                // SAFETY: each row of the output is written by one task.
+                let out_row =
+                    std::slice::from_raw_parts_mut((out_addr as *mut f32).add(row * h), h);
+                rms_norm_row(in_row, gamma, beta, out_row, *eps);
+            };
+            // Rows are independent, so the split does not change a bit.
+            let grain = crate::pool::grain_for(4 * h);
+            crate::pool::par_for(rows, grain, &|off, cnt| (off..off + cnt).for_each(one));
         }
     }
 }

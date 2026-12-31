@@ -85,7 +85,13 @@ pub mod onnx_ref;
 pub mod op_registry;
 pub mod supported_ops;
 pub use supported_ops::SUPPORTED_OPS;
+#[cfg(all(not(rlx_cpu_blas), rlx_cpu_blocked_gemm))]
+mod dot_gemm;
+#[cfg(all(target_arch = "x86_64", not(rlx_cpu_blas), rlx_cpu_blocked_gemm))]
+mod panel_gemm;
 pub mod pool;
+#[cfg(all(target_arch = "x86_64", not(rlx_cpu_blas), rlx_cpu_blocked_gemm))]
+mod prompt_attention;
 pub(crate) mod q4k_simd;
 #[cfg(rlx_cpu_sparse_lu)]
 pub mod sparse_lu;
@@ -97,6 +103,8 @@ pub mod tile;
 pub mod training_bwd;
 pub mod umap_knn;
 pub mod vmath;
+#[cfg(not(target_family = "wasm"))]
+mod warm;
 /// The wasm SIMD intrinsics: `core::arch::wasm32`, or on Memory64 the same
 /// set under `core::arch::wasm64` (nightly `simd_wasm64`, which `build.py
 /// --mem64` turns on for every crate).

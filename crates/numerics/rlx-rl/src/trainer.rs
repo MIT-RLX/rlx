@@ -11,8 +11,8 @@ use crate::distillation::esd_regression_target;
 use crate::env::RlEnv;
 use crate::flow_curriculum::sample_r_t;
 use crate::graph::{
-    CompiledFlowMapAgent, CompiledTwinCritic, ParamSlot, WeightStore, build_actor_graphs,
-    build_critic_graphs, init_actor_weights, init_critic_weights,
+    CompiledFlowMapAgent, CompiledTwinCritic, CriticGraphBundle, ParamSlot, WeightStore,
+    build_actor_graphs, build_critic_graphs, init_actor_weights, init_critic_weights,
 };
 use crate::guidance::{clip_action, fmq_eta_effective, normalize_grad};
 use crate::policy::{EvalConfig, sample_noise, select_action};
@@ -54,7 +54,12 @@ impl FmqTrainer {
         let mut agent_anchor = CompiledFlowMapAgent::compile(&session, &infer_bundle);
         let mut agent_offline = CompiledFlowMapAgent::compile(&session, &actor_bundle);
         let mut agent_online = CompiledFlowMapAgent::compile(&session, &actor_bundle);
-        let critic_bundle = build_critic_graphs(&train_spec);
+        // Only training runs on a batch; Q values and gradients are asked for
+        // one sample at a time.
+        let critic_bundle = CriticGraphBundle {
+            train: build_critic_graphs(&train_spec).train,
+            ..build_critic_graphs(&infer_spec)
+        };
         let mut critic = CompiledTwinCritic::compile(&session, &critic_bundle);
         let mut target_critic = CompiledTwinCritic::compile(&session, &critic_bundle);
 

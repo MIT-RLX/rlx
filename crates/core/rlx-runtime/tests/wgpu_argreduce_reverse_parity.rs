@@ -34,6 +34,9 @@ fn host_steps(g: &Graph) -> Option<String> {
 
 #[test]
 fn argreduce_and_reverse_match_cpu_on_the_gpu() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let Some(_gpu) = common::serialize_gpu() else {
         return;
     };

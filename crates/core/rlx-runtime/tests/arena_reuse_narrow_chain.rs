@@ -369,6 +369,9 @@ fn narrow_sum_slot_reuse_metal() {
 #[cfg(feature = "gpu")]
 #[test]
 fn narrow_sum_slot_reuse_wgpu() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let _gpu = common::serialize_gpu();
     run_ladder(Device::Gpu);
 }

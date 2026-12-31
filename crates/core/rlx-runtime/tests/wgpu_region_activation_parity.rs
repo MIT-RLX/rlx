@@ -84,6 +84,9 @@ fn exact_on_wgpu(act: Activation) -> bool {
 
 #[test]
 fn every_region_fusable_activation_matches_the_unfused_kernel() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let Some(_gpu) = common::serialize_gpu() else {
         return;
     };

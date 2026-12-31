@@ -88,50 +88,21 @@ pub(crate) fn dequant_block(scheme: QuantScheme, block: &[u8], out: &mut [f32; Q
                 .try_into()
                 .unwrap(),
         ),
-        // IQ-family: no dedicated block-level helper, but the
-        // whole-tensor dequant works fine on a single QK_K block —
-        // pass the 256-elem slice straight through. ~Same cost as
-        // dedicated block functions, just slightly less inlinable.
-        QuantScheme::GgufIQ4XS => {
-            let v = rlx_gguf::iq_dequant::dequant_iq4_xs(block, QK_K).expect("IQ4_XS block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ2XXS => {
-            let v = rlx_gguf::iq_dequant::dequant_iq2_xxs(block, QK_K).expect("IQ2_XXS block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ2XS => {
-            let v = rlx_gguf::iq_dequant::dequant_iq2_xs(block, QK_K).expect("IQ2_XS block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ2S => {
-            let v = rlx_gguf::iq_dequant::dequant_iq2_s(block, QK_K).expect("IQ2_S block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ3XXS => {
-            let v = rlx_gguf::iq_dequant::dequant_iq3_xxs(block, QK_K).expect("IQ3_XXS block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ3S => {
-            let v = rlx_gguf::iq_dequant::dequant_iq3_s(block, QK_K).expect("IQ3_S block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ1S => {
-            let v = rlx_gguf::iq_dequant::dequant_iq1_s(block, QK_K).expect("IQ1_S block");
-            out.copy_from_slice(&v);
-        }
-        QuantScheme::GgufIQ1M => {
-            let v = rlx_gguf::iq_dequant::dequant_iq1_m(block, QK_K).expect("IQ1_M block");
-            out.copy_from_slice(&v);
-        }
-        // 32-element block schemes that go through dequant_block need
-        // the caller to slice `out`; IQ4_NL is the only one not handled
-        // above. Mirrors the Q4_0/Q8_0 idiom.
-        QuantScheme::GgufIQ4NL => {
-            rlx_gguf::iq_dequant::dequant_iq4_nl(block, rlx_gguf::iq_dequant::QK4_NL)
-                .map(|v| out[..rlx_gguf::iq_dequant::QK4_NL].copy_from_slice(&v))
-                .expect("IQ4_NL block")
-        }
+        QuantScheme::GgufIQ4XS => rlx_gguf::iq_dequant::dequant_iq4_xs_block(block, out),
+        QuantScheme::GgufIQ2XXS => rlx_gguf::iq_dequant::dequant_iq2_xxs_block(block, out),
+        QuantScheme::GgufIQ2XS => rlx_gguf::iq_dequant::dequant_iq2_xs_block(block, out),
+        QuantScheme::GgufIQ2S => rlx_gguf::iq_dequant::dequant_iq2_s_block(block, out),
+        QuantScheme::GgufIQ3XXS => rlx_gguf::iq_dequant::dequant_iq3_xxs_block(block, out),
+        QuantScheme::GgufIQ3S => rlx_gguf::iq_dequant::dequant_iq3_s_block(block, out),
+        QuantScheme::GgufIQ1S => rlx_gguf::iq_dequant::dequant_iq1_s_block(block, out),
+        QuantScheme::GgufIQ1M => rlx_gguf::iq_dequant::dequant_iq1_m_block(block, out),
+        // 32-element block: caller slices `out`.
+        QuantScheme::GgufIQ4NL => rlx_gguf::iq_dequant::dequant_iq4_nl_block(
+            block,
+            (&mut out[..rlx_gguf::iq_dequant::QK4_NL])
+                .try_into()
+                .unwrap(),
+        ),
         // One bf16 per "block": the upper 16 bits of the f32.
         QuantScheme::GgufBF16 => {
             out[0] = f32::from_bits(u32::from(u16::from_le_bytes([block[0], block[1]])) << 16);
@@ -329,34 +300,86 @@ fn gguf_matmul_bt_rows_dot(
     block_bytes: usize,
     block_elems: usize,
 ) {
-    let blocks_per_row = k / block_elems;
-    let row_bytes = blocks_per_row * block_bytes;
-    let mut wrow = vec![0f32; k];
+    let row_bytes = k / block_elems * block_bytes;
     let mut blk = [0f32; QK_K];
-    for j in 0..n {
+    let mut widen = |j: usize, dst: &mut [f32]| {
         let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
-        for (b, dst) in wrow.chunks_exact_mut(block_elems).enumerate() {
-            dequant_block(
-                scheme,
-                &row[b * block_bytes..(b + 1) * block_bytes],
-                &mut blk,
-            );
+        let blocks = row.chunks_exact(block_bytes);
+        for (block, dst) in blocks.zip(dst.chunks_exact_mut(block_elems)) {
+            dequant_block(scheme, block, &mut blk);
             dst.copy_from_slice(&blk[..block_elems]);
         }
+    };
+    // More rows are worth the tiled product: a strip of W widened, multiplied, and
+    // its buffer used again. Not under `portable`, whose sums are those below.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if m >= 4 && !crate::config::portable() {
+        const STRIP: usize = 64;
+        let mut w = vec![0f32; STRIP.min(n) * k];
+        let mut c = vec![0f32; m * STRIP.min(n)];
+        for j0 in (0..n).step_by(STRIP) {
+            let cols = STRIP.min(n - j0);
+            for (j, dst) in w.chunks_exact_mut(k).take(cols).enumerate() {
+                widen(j0 + j, dst);
+            }
+            crate::blas::sgemm_bt(x, &w[..cols * k], &mut c[..m * cols], m, k, cols, 1.0);
+            for (row, c) in out.chunks_exact_mut(n).zip(c.chunks_exact(cols)) {
+                row[j0..j0 + cols].copy_from_slice(c);
+            }
+        }
+        return;
+    }
+    let mut wrow = vec![0f32; k];
+    for j in 0..n {
+        widen(j, &mut wrow);
         for mi in 0..m {
             out[mi * n + j] = dot_f32(&x[mi * k..(mi + 1) * k], &wrow);
         }
     }
 }
 
-/// A dot product in eight independent lanes, so it vectorizes without
-/// reassociating a single sum.
+/// A dot product in sixteen independent lanes: it vectorizes without reassociating
+/// a single sum, and four vectors at a time do not wait for each other.
 #[inline]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0f32; 8];
-    let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return dot_f32_simd128(a, b);
+    #[allow(unreachable_code)]
+    dot_f32_lanes(a, b)
+}
+
+/// [`dot_f32_lanes`] with the sums kept in registers, where LLVM leaves them in
+/// memory and each step waits for the last one's store. Same bits.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn dot_f32_simd128(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::wasm32::*;
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    let mut s = [f32x4_splat(0.0); 4];
     for (x, y) in ca.iter().zip(cb) {
-        for i in 0..8 {
+        // SAFETY: `at + 4 <= 16` floats of each chunk, read unaligned.
+        let term = |s: v128, at: usize| unsafe {
+            let (x, y) = (x.as_ptr().add(at), y.as_ptr().add(at));
+            f32x4_add(s, f32x4_mul(v128_load(x.cast()), v128_load(y.cast())))
+        };
+        s = [term(s[0], 0), term(s[1], 4), term(s[2], 8), term(s[3], 12)];
+    }
+    let mut acc = [0f32; 16];
+    for (dst, v) in acc.as_chunks_mut::<4>().0.iter_mut().zip(s) {
+        // SAFETY: four floats, written unaligned.
+        unsafe { v128_store(dst.as_mut_ptr().cast(), v) };
+    }
+    let mut s = acc.iter().sum::<f32>();
+    for (x, y) in ra.iter().zip(rb) {
+        s += x * y;
+    }
+    s
+}
+
+fn dot_f32_lanes(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 16];
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    for (x, y) in ca.iter().zip(cb) {
+        for i in 0..16 {
             acc[i] += x[i] * y[i];
         }
     }
@@ -417,7 +440,208 @@ pub fn gguf_matmul_bt_cached(
     scheme: QuantScheme,
     _w_off: usize,
 ) {
+    #[cfg(not(target_family = "wasm"))]
+    if gguf_matmul_bt_few_rows(x, w_bytes, out, m, k, n, scheme) {
+        return;
+    }
+    #[cfg(rlx_cpu_blocked_gemm)]
+    if gguf_matmul_bt_strips(x, w_bytes, out, m, k, n, scheme) {
+        return;
+    }
     gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
+}
+
+/// Whether a packed GGUF product, and attention, over a few activation rows
+/// gives each row the bits a run of its own gives: both take the in-place row
+/// kernels here. A decoder may then check several tokens in one step and get
+/// what one step each gets.
+pub fn few_rows_match_one() -> bool {
+    #[cfg(all(rlx_cpu_x86, not(rlx_cpu_blas), not(target_family = "wasm")))]
+    {
+        let route = RouteInputs::current();
+        return std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+            && !crate::config::portable()
+            && !route.reproducible
+            && !route.legacy
+            && !route.int8_gemv
+            && route.q4k_fused_min_n == usize::MAX;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// A few activation rows (a small batch, a short run of tokens) without a BLAS:
+/// each packed weight row dotted with all of them while it is in cache. W is
+/// read once, and every row comes out as it would alone, to the bit.
+/// `false`: too many rows, or no in-place kernel for `scheme` here.
+#[cfg(all(not(rlx_cpu_blas), not(target_family = "wasm")))]
+fn gguf_matmul_bt_few_rows(
+    x: &[f32],
+    w_bytes: &[u8],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    scheme: QuantScheme,
+) -> bool {
+    // From here on unpacking W for the blocked kernels pays for itself.
+    const FEW: usize = 16;
+    let elems = scheme.gguf_block_size() as usize;
+    if !(2..=FEW).contains(&m) || k == 0 || !k.is_multiple_of(elems) {
+        return false;
+    }
+    let ty = match scheme {
+        QuantScheme::GgufQ4K => Some(rlx_gguf::GgmlType::Q4K),
+        QuantScheme::GgufQ6K => Some(rlx_gguf::GgmlType::Q6K),
+        QuantScheme::GgufQ8_0 if k.is_multiple_of(64) => Some(rlx_gguf::GgmlType::Q8_0),
+        _ => None,
+    };
+    let rows = ty.and_then(rlx_gguf::rows_dot_f32);
+    let one: rlx_gguf::RowDot = match scheme {
+        _ if crate::config::portable() => return false,
+        _ if rows.is_some() => |_, _| unreachable!(),
+        // Unpacking for each row again is worth it for fewer of them.
+        _ if m >= FEW / 2 => return false,
+        QuantScheme::GgufQ4K => q4k_dot_row_f32,
+        _ => match packed_row_dot(scheme) {
+            Some(dot) => dot,
+            None => return false,
+        },
+    };
+    let row_bytes = k / elems * scheme.gguf_block_bytes() as usize;
+    assert!(x.len() >= m * k && out.len() >= m * n && w_bytes.len() >= n * row_bytes);
+    let base = out.as_mut_ptr() as usize;
+    crate::pool::par_for(n, crate::pool::grain_for(m * k), &|off, cnt| {
+        for j in off..off + cnt {
+            let row = &w_bytes[j * row_bytes..][..row_bytes];
+            let mut sums = [0f32; FEW];
+            match rows {
+                Some(dot) => dot(row, &x[..m * k], &mut sums[..m]),
+                None => {
+                    for (s, x) in sums[..m].iter_mut().zip(x.chunks_exact(k)) {
+                        *s = one(row, x);
+                    }
+                }
+            }
+            for (r, s) in sums[..m].iter().enumerate() {
+                // SAFETY: column `j` of `out` is this task's alone, and in bounds.
+                unsafe { *(base as *mut f32).add(r * n + j) = *s };
+            }
+        }
+    });
+    true
+}
+
+/// Prefill without a BLAS: dequantize a strip of output rows of W, run the
+/// blocked GEMM on it, reuse the buffer. No f32 copy of the weight is kept, and
+/// each block is dequantized once per call. `false`: not a shape for it.
+#[cfg(all(not(rlx_cpu_blas), rlx_cpu_blocked_gemm))]
+fn gguf_matmul_bt_strips(
+    x: &[f32],
+    w_bytes: &[u8],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    scheme: QuantScheme,
+) -> bool {
+    // Independent of the thread count, so the result is too.
+    const ROWS: usize = 64;
+    // Rows of `x` up to which packing W for the blocked GEMM costs more than
+    // its faster kernel saves.
+    const DOT_ROWS: usize = 64;
+    // Rows of `x` a `panel_gemm` task takes, at most: past this they spill from
+    // its core's cache, which costs more than unpacking W again.
+    #[cfg(target_arch = "x86_64")]
+    const PANEL_ROWS: usize = 256;
+    let (elems, bytes) = (
+        scheme.gguf_block_size() as usize,
+        scheme.gguf_block_bytes() as usize,
+    );
+    let row_bytes = k / elems.max(1) * bytes;
+    if crate::config::portable()
+        || elems == 0
+        || elems > QK_K
+        || !k.is_multiple_of(elems)
+        || w_bytes.len() < n * row_bytes
+        || !crate::blas::gemm_is_blocked(m, k, n.min(ROWS))
+    {
+        return false;
+    }
+    assert!(x.len() >= m * k && out.len() >= m * n);
+    let c = out.as_mut_ptr() as usize;
+    #[cfg(target_arch = "x86_64")]
+    if elems.is_multiple_of(16)
+        && crate::panel_gemm::DEPTH.is_multiple_of(elems)
+        && crate::panel_gemm::available()
+    {
+        use crate::panel_gemm::{PANEL, panel_gemm};
+        let per = m.div_ceil(m.div_ceil(PANEL_ROWS)).next_multiple_of(8);
+        let panels = n.div_ceil(PANEL);
+        crate::pool::par_claim(m.div_ceil(per) * panels, &|t| {
+            let (m0, n0) = (t / panels * per, t % panels * PANEL);
+            let fill = |j: usize, p: usize, row: &mut [f32]| {
+                let packed = &w_bytes[(n0 + j) * row_bytes + p / elems * bytes..];
+                let mut block = [0f32; QK_K];
+                for (row, packed) in row.chunks_exact_mut(elems).zip(packed.chunks_exact(bytes)) {
+                    dequant_block(scheme, packed, &mut block);
+                    row.copy_from_slice(&block[..elems]);
+                }
+            };
+            // SAFETY: AVX-512 is there; columns n0.. of `out` are this task's
+            // alone, and the extents were checked above.
+            unsafe {
+                let c = (c as *mut f32).add(m0 * n + n0);
+                panel_gemm(
+                    &x[m0 * k..],
+                    per.min(m - m0),
+                    PANEL.min(n - n0),
+                    k,
+                    c,
+                    n,
+                    fill,
+                );
+            }
+        });
+        return true;
+    }
+    crate::pool::par_claim(n.div_ceil(ROWS), &|t| {
+        let n0 = t * ROWS;
+        let rows = ROWS.min(n - n0);
+        let mut w = vec![0f32; rows * k];
+        let mut block = [0f32; QK_K];
+        let packed = w_bytes[n0 * row_bytes..].chunks_exact(bytes);
+        for (w, packed) in w.chunks_exact_mut(elems).zip(packed) {
+            dequant_block(scheme, packed, &mut block);
+            w.copy_from_slice(&block[..elems]);
+        }
+        // SAFETY: columns n0..n0 + rows of `out` are this task's alone, and
+        // the extents were checked above.
+        unsafe {
+            if m <= DOT_ROWS && crate::dot_gemm::dot_gemm(x, &w, m, k, (c as *mut f32).add(n0), n) {
+                return;
+            }
+            crate::blas::fb_cblas_sgemm(
+                101,
+                111,
+                112,
+                m as i32,
+                rows as i32,
+                k as i32,
+                1.0,
+                x.as_ptr(),
+                k as i32,
+                w.as_ptr(),
+                k as i32,
+                0.0,
+                (c as *mut f32).add(n0),
+                n as i32,
+            );
+        }
+    });
+    true
 }
 
 /// Default GGUF matmul entry: cached BLAS when available, else legacy fused blocks.
@@ -477,6 +701,13 @@ pub fn gguf_grouped_matmul_bt(
     num_experts: usize,
     scheme: QuantScheme,
 ) {
+    // With a BLAS each expert goes through the f32 cache on its own, so none
+    // looks too large; the stack may be. One that the cache cannot hold would
+    // be dequantized again every step. Reproducible runs keep one path
+    // whatever the budget is.
+    let cache = !cfg!(rlx_cpu_blas)
+        || rlx_ir::reproducible::reproducible()
+        || crate::dequant_cache::can_hold(num_experts * k * n * size_of::<f32>());
     gguf_grouped_matmul_bt_ex(
         x,
         w_bytes,
@@ -487,7 +718,7 @@ pub fn gguf_grouped_matmul_bt(
         n,
         num_experts,
         scheme,
-        /*cache=*/ true,
+        cache,
     );
 }
 
@@ -745,6 +976,37 @@ fn gguf_matmul_bt_m1_sequential(
         }
         return;
     }
+    if k.is_multiple_of(block_elems)
+        && num_blocks == k / block_elems * out.len()
+        && let Some(dot) = packed_row_dot(scheme)
+    {
+        let rows = w_bytes.chunks_exact(k / block_elems * block_bytes);
+        for (slot, row) in out.iter_mut().zip(rows) {
+            *slot = dot(row, &x_row[..k]);
+        }
+        return;
+    }
+    // Nothing else runs here on wasm; elsewhere one thread is the rare case and
+    // keeps its sums.
+    #[cfg(target_family = "wasm")]
+    if k.is_multiple_of(block_elems)
+        && num_blocks == k / block_elems * out.len()
+        && !crate::config::portable()
+    {
+        let n = out.len();
+        gguf_matmul_bt_rows_dot(
+            x_row,
+            w_bytes,
+            out,
+            1,
+            k,
+            n,
+            scheme,
+            block_bytes,
+            block_elems,
+        );
+        return;
+    }
     let mut block_f32 = [0f32; QK_K];
     for bi in 0..num_blocks {
         let off = bi * block_bytes;
@@ -806,10 +1068,9 @@ macro_rules! gguf_qk_kernels {
             /// Row-parallel GEMV (`m == 1`) specialized to one precision.
             #[cfg(not(target_family = "wasm"))]
             fn $gemv(x_row: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize, block_bytes: usize) {
-                use rayon::prelude::*;
                 let blocks_per_row = k / QK_K;
                 let row_bytes = blocks_per_row * block_bytes;
-                out.par_iter_mut().enumerate().for_each(|(j, slot)| {
+                par_rows(out, k, |j, slot| {
                     let start = j * row_bytes;
                     let Some(row) = w_bytes.get(start..start + row_bytes) else {
                         *slot = 0.0;
@@ -819,7 +1080,8 @@ macro_rules! gguf_qk_kernels {
                     let mut acc = 0f32;
                     for b in 0..blocks_per_row {
                         $dq(&row[b * block_bytes..(b + 1) * block_bytes], &mut blk);
-                        acc += dot256(&x_row[b * QK_K..(b + 1) * QK_K], &blk);
+                        let xs = &x_row[b * QK_K..(b + 1) * QK_K];
+                        acc += block_dot(xs, &blk, || dot256(xs, &blk));
                     }
                     *slot = acc;
                 });
@@ -845,7 +1107,8 @@ macro_rules! gguf_qk_kernels {
                         $dq(&row[b * block_bytes..(b + 1) * block_bytes], &mut blk);
                         let off = b * QK_K;
                         for (mi, a) in acc.iter_mut().enumerate() {
-                            *a += dot256(&x[mi * k + off..mi * k + off + QK_K], &blk);
+                            let xs = &x[mi * k + off..mi * k + off + QK_K];
+                            *a += block_dot(xs, &blk, || dot256(xs, &blk));
                         }
                     }
                     acc
@@ -894,6 +1157,14 @@ gguf_qk_kernels! {
     QuantScheme::GgufQ4K => (gemv_q4k, gemm_q4k, rlx_gguf::dequant_q4_k_block),
     QuantScheme::GgufQ5K => (gemv_q5k, gemm_q5k, rlx_gguf::dequant_q5_k_block),
     QuantScheme::GgufQ6K => (gemv_q6k, gemm_q6k, rlx_gguf::dequant_q6_k_block),
+    QuantScheme::GgufIQ4XS => (gemv_iq4_xs, gemm_iq4_xs, rlx_gguf::iq_dequant::dequant_iq4_xs_block),
+    QuantScheme::GgufIQ2XXS => (gemv_iq2_xxs, gemm_iq2_xxs, rlx_gguf::iq_dequant::dequant_iq2_xxs_block),
+    QuantScheme::GgufIQ2XS => (gemv_iq2_xs, gemm_iq2_xs, rlx_gguf::iq_dequant::dequant_iq2_xs_block),
+    QuantScheme::GgufIQ2S => (gemv_iq2_s, gemm_iq2_s, rlx_gguf::iq_dequant::dequant_iq2_s_block),
+    QuantScheme::GgufIQ3XXS => (gemv_iq3_xxs, gemm_iq3_xxs, rlx_gguf::iq_dequant::dequant_iq3_xxs_block),
+    QuantScheme::GgufIQ3S => (gemv_iq3_s, gemm_iq3_s, rlx_gguf::iq_dequant::dequant_iq3_s_block),
+    QuantScheme::GgufIQ1S => (gemv_iq1_s, gemm_iq1_s, rlx_gguf::iq_dequant::dequant_iq1_s_block),
+    QuantScheme::GgufIQ1M => (gemv_iq1_m, gemm_iq1_m, rlx_gguf::iq_dequant::dequant_iq1_m_block),
 }
 
 /// Generic decode GEMV (`m == 1`) for ANY GGUF scheme with a row-aligned `k`.
@@ -920,13 +1191,20 @@ fn gguf_matmul_bt_m1_rows_generic(
     block_bytes: usize,
     block_elems: usize,
 ) {
-    use rayon::prelude::*;
+    if let Some(dot) = packed_row_dot(scheme) {
+        let row_bytes = k / block_elems * block_bytes;
+        par_rows(out, k, |j, slot| {
+            let row = w_bytes.get(j * row_bytes..(j + 1) * row_bytes);
+            *slot = row.map_or(0.0, |row| dot(row, &x_row[..k]));
+        });
+        return;
+    }
     if block_elems == QK_K && gguf_gemv_specialized(scheme, x_row, w_bytes, out, k, block_bytes) {
         return;
     }
     let blocks_per_row = k / block_elems;
     let row_bytes = blocks_per_row * block_bytes;
-    out.par_iter_mut().enumerate().for_each(|(j, slot)| {
+    par_rows(out, k, |j, slot| {
         let start = j * row_bytes;
         let Some(row) = w_bytes.get(start..start + row_bytes) else {
             *slot = 0.0;
@@ -941,8 +1219,13 @@ fn gguf_matmul_bt_m1_rows_generic(
                 &mut blk,
             );
             let xs = &x_row[b * block_elems..(b + 1) * block_elems];
-            for t in 0..block_elems {
-                acc += xs[t] * blk[t];
+            if block_elems.is_multiple_of(32) {
+                let w = &blk[..block_elems];
+                acc += block_dot(xs, w, || xs.iter().zip(w).map(|(x, w)| x * w).sum());
+            } else {
+                for t in 0..block_elems {
+                    acc += xs[t] * blk[t];
+                }
             }
         }
         *slot = acc;
@@ -1038,7 +1321,6 @@ fn gguf_matmul_bt_m1_parallel(
         // Independent output rows — no n-wide partial reduction.
         #[cfg(not(target_family = "wasm"))]
         {
-            use rayon::prelude::*;
             let blocks_per_row = k / QK_K;
             let row_bytes = blocks_per_row * rlx_gguf::Q4K_BLOCK_BYTES;
             debug_assert_eq!(n * row_bytes, w_bytes.len().min(n * row_bytes));
@@ -1084,23 +1366,15 @@ fn gguf_matmul_bt_m1_parallel(
                 if crate::q4k_simd::gemv(&x_row[..k], w_bytes, out, true) {
                     return;
                 }
-                let bb = rlx_gguf::Q4K_BLOCK_BYTES;
-                out.par_iter_mut().enumerate().for_each(|(j, slot)| {
-                    let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
-                    let mut acc = 0f32;
-                    for b in 0..blocks_per_row {
-                        acc += rlx_gguf::q4_k_dot_f32(
-                            &row[b * bb..(b + 1) * bb],
-                            &x_row[b * QK_K..(b + 1) * QK_K],
-                        );
-                    }
-                    *slot = acc;
+                par_rows(out, k, |j, slot| {
+                    *slot =
+                        q4k_dot_row_f32(&w_bytes[j * row_bytes..(j + 1) * row_bytes], &x_row[..k]);
                 });
                 return;
             }
             let mut x_q8 = vec![0u8; blocks_per_row * rlx_gguf::Q8K_BLOCK_BYTES];
             rlx_gguf::quantize_q8_k_row(&x_row[..k], &mut x_q8);
-            out.par_iter_mut().enumerate().for_each(|(j, slot)| {
+            par_rows(out, k, |j, slot| {
                 let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
                 *slot = q4k_dot_row_q8(row, &x_q8, blocks_per_row);
             });
@@ -1202,19 +1476,85 @@ fn q4k_gemv_rowmajor(x: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize) {
 /// [`q4k_gemv_rowmajor`] with the activation kept in f32: each super-block is
 /// dequantized on the fly and dotted against the unquantized `x`.
 fn q4k_gemv_rowmajor_f32(x: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize) {
-    let blocks_per_row = k / QK_K;
-    let bb = rlx_gguf::Q4K_BLOCK_BYTES;
-    let row_bytes = blocks_per_row * bb;
+    let row_bytes = k / QK_K * rlx_gguf::Q4K_BLOCK_BYTES;
     debug_assert!(x.len() >= k);
     debug_assert!(w_bytes.len() >= out.len() * row_bytes);
-    for (j, slot) in out.iter_mut().enumerate() {
-        let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
-        *slot = (0..blocks_per_row)
-            .map(|b| {
-                rlx_gguf::q4_k_dot_f32(&row[b * bb..(b + 1) * bb], &x[b * QK_K..(b + 1) * QK_K])
-            })
-            .sum();
+    for (slot, row) in out.iter_mut().zip(w_bytes.chunks_exact(row_bytes)) {
+        *slot = q4k_dot_row_f32(row, &x[..k]);
     }
+}
+
+/// One Q4_K row against an f32 activation. `portable` keeps the scalar sum,
+/// the same on every host.
+#[inline]
+fn q4k_dot_row_f32(row: &[u8], x: &[f32]) -> f32 {
+    if !crate::config::portable() {
+        return rlx_gguf::q4_k_row_dot_f32(row, x);
+    }
+    row.as_chunks::<{ rlx_gguf::Q4K_BLOCK_BYTES }>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<QK_K>().0)
+        .map(|(block, x)| rlx_gguf::q4_k_dot_f32(block, x))
+        .sum()
+}
+
+/// The kernel that dots a packed row of `scheme` in place, where the CPU has
+/// one. `portable` keeps the plain sums, the same on every host.
+fn packed_row_dot(scheme: QuantScheme) -> Option<rlx_gguf::RowDot> {
+    let ty = match scheme {
+        QuantScheme::GgufQ5K => rlx_gguf::GgmlType::Q5K,
+        QuantScheme::GgufQ6K => rlx_gguf::GgmlType::Q6K,
+        QuantScheme::GgufQ8_0 => rlx_gguf::GgmlType::Q8_0,
+        QuantScheme::GgufQ4_0 => rlx_gguf::GgmlType::Q4_0,
+        _ => return None,
+    };
+    rlx_gguf::row_dot_f32(ty).filter(|_| !crate::config::portable())
+}
+
+/// `f(j, &mut out[j])` for every output row of a `[n, k]` GEMV, over the pool.
+#[cfg(not(target_family = "wasm"))]
+fn par_rows(out: &mut [f32], k: usize, f: impl Fn(usize, &mut f32) + Sync) {
+    let base = out.as_mut_ptr() as usize;
+    crate::pool::par_for(out.len(), crate::pool::grain_for(k), &|off, cnt| {
+        for j in off..off + cnt {
+            // SAFETY: `par_for` hands out disjoint ranges of `0..out.len()`.
+            f(j, unsafe { &mut *(base as *mut f32).add(j) });
+        }
+    });
+}
+
+/// `Σ x·w` over one dequantized block: FMA lanes where the CPU has them,
+/// `plain` elsewhere and under `portable`.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn block_dot(x: &[f32], w: &[f32], plain: impl Fn() -> f32) -> f32 {
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable()
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: the features were just detected.
+        return unsafe { block_dot_fma(x, w) };
+    }
+    let _ = (x, w);
+    plain()
+}
+
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "avx2,fma")]
+fn block_dot_fma(x: &[f32], w: &[f32]) -> f32 {
+    let mut acc = [0f32; 32];
+    for (x, w) in x.as_chunks::<32>().0.iter().zip(w.as_chunks::<32>().0) {
+        for i in 0..32 {
+            acc[i] = x[i].mul_add(w[i], acc[i]);
+        }
+    }
+    let mut half = [0f32; 8];
+    for i in 0..8 {
+        half[i] = (acc[i] + acc[i + 8]) + (acc[i + 16] + acc[i + 24]);
+    }
+    half.iter().sum()
 }
 
 /// Like [`q4k_gemv_rowmajor`] but `x` is already packed Q8_K (for parallel rows).
@@ -1587,8 +1927,7 @@ fn q2_0_gemv_parallel(x: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize) {
 
     #[cfg(not(target_family = "wasm"))]
     {
-        use rayon::prelude::*;
-        out.par_iter_mut().enumerate().for_each(|(j, slot)| {
+        par_rows(out, k, |j, slot| {
             let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
             *slot = q2_0_dot_row_q8(row, &x_q8, blocks_per_row);
         });
@@ -1767,6 +2106,73 @@ mod tests {
             e_exact < 1e-4 * scale,
             "exact arm drifted from the f64 oracle: {e_exact} (scale {scale})"
         );
+    }
+
+    /// Prefill and decode of each format against its dequantized weights, for
+    /// a row count the strips divide and one they do not.
+    #[test]
+    fn dispatch_matches_the_dequantized_product() {
+        use rlx_gguf::GgmlType as G;
+        let k = 512;
+        for (ty, scheme) in [
+            (G::Q4K, QuantScheme::GgufQ4K),
+            (G::Q5K, QuantScheme::GgufQ5K),
+            (G::Q6K, QuantScheme::GgufQ6K),
+            (G::Q8_0, QuantScheme::GgufQ8_0),
+            (G::Q4_0, QuantScheme::GgufQ4_0),
+        ] {
+            for (m, n) in [(1, 70), (5, 70), (8, 128), (33, 201), (270, 50)] {
+                let w: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.37).sin()).collect();
+                let packed = rlx_gguf::quantize(&w, ty).unwrap();
+                let w = rlx_gguf::dequant_typed(ty, &packed, k * n, "w").unwrap();
+                let x: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.11).cos()).collect();
+                let mut out = vec![f32::NAN; m * n];
+                gguf_matmul_bt_dispatch(&x, &packed, &mut out, m, k, n, scheme);
+                // Decode rounds the activation to int8 where that is opted in.
+                let int8 = cfg!(feature = "int8-gemv")
+                    || rlx_ir::env::var_os("RLX_Q4K_FUSED_MIN_N").is_some();
+                let tol = if int8 && m == 1 { 5e-2 } else { 2e-3 };
+                for (i, got) in out.iter().enumerate() {
+                    let (x, w) = (&x[i / n * k..][..k], &w[i % n * k..][..k]);
+                    let want: f64 = x.iter().zip(w).map(|(a, b)| *a as f64 * *b as f64).sum();
+                    assert!(
+                        (*got as f64 - want).abs() < tol,
+                        "{scheme:?} m={m} n={n} at {i}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_few_rows_match_one_at_a_time_to_the_bit() {
+        use rlx_gguf::GgmlType as G;
+        if !few_rows_match_one() {
+            return;
+        }
+        let (k, n) = (768, 70);
+        for (ty, scheme) in [
+            (G::Q4K, QuantScheme::GgufQ4K),
+            (G::Q5K, QuantScheme::GgufQ5K),
+            (G::Q6K, QuantScheme::GgufQ6K),
+            (G::Q8_0, QuantScheme::GgufQ8_0),
+        ] {
+            let w: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.37).sin()).collect();
+            let packed = rlx_gguf::quantize(&w, ty).unwrap();
+            for m in 2..=16 {
+                if ty == G::Q5K && m >= 8 {
+                    continue; // unpacked once for the blocked kernels
+                }
+                let x: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.11).cos()).collect();
+                let mut all = vec![f32::NAN; m * n];
+                gguf_matmul_bt_dispatch(&x, &packed, &mut all, m, k, n, scheme);
+                for (x, all) in x.chunks_exact(k).zip(all.chunks_exact(n)) {
+                    let mut one = vec![f32::NAN; n];
+                    gguf_matmul_bt_dispatch(x, &packed, &mut one, 1, k, n, scheme);
+                    assert_eq!(all, one, "{scheme:?} m={m}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2119,16 +2525,16 @@ mod tests {
         let mut expected = vec![0f32; m * n];
         for r in 0..m {
             for c in 0..n {
-                let mut acc = 0f32;
+                let mut acc = 0f64;
                 for i in 0..k {
-                    acc += x[r * k + i] * w_ref[c * k + i];
+                    acc += f64::from(x[r * k + i]) * f64::from(w_ref[c * k + i]);
                 }
-                expected[r * n + c] = acc;
+                expected[r * n + c] = acc as f32;
             }
         }
         for i in 0..fused.len() {
             assert!(
-                (fused[i] - expected[i]).abs() < 1e-4,
+                (fused[i] - expected[i]).abs() < 4e-6 * expected[i].abs().max(1.0),
                 "i={i}: {} vs {}",
                 fused[i],
                 expected[i]

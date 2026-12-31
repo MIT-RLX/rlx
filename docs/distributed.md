@@ -747,6 +747,10 @@ and `--sync` start the workers again.
   noise re-laid a 60-token job out for an estimated ~1.5 s saving that
   cost ~15 s of weights over Wi-Fi, and the new layout decoded slower.
 - A worker waits for the next rank 0 as long as it takes (`RLX_CONNECT_WAIT=0`).
+- Without persistent workers, a process left over from an earlier run can be kept
+  out of the mesh: give every rank the same `RLX_RUN_ID` (any text, new for each
+  run). Every rank needs a build that knows the setting, and a persistent worker
+  must not have one, as it outlives the run.
 
 **Integrated GPUs between requests.** A pipeline stage spends most of a step
 waiting for the others, and an integrated GPU powers down in that time. On

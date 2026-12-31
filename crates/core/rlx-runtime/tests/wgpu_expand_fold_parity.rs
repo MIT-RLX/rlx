@@ -61,6 +61,9 @@ fn same_bits(what: &str, build: impl Fn() -> Graph, inputs: &[(&str, Vec<f32>)])
 /// `(x * expand(gamma)) + expand(beta)` — the tail of a batch-norm.
 #[test]
 fn per_channel_scale_and_shift() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let full = [4, 8, 3, 33];
     same_bits(
         "bn affine",
@@ -88,6 +91,9 @@ fn per_channel_scale_and_shift() {
 /// widening one, read by a `Mul` against a full-size tensor.
 #[test]
 fn chained_expands_fold_to_their_source() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     same_bits(
         "expand chain",
         || {
@@ -110,6 +116,9 @@ fn chained_expands_fold_to_their_source() {
 /// mistake for zero.
 #[test]
 fn an_expand_with_other_readers_is_kept() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let full = [2, 5, 7];
     for as_output in [false, true] {
         same_bits(
@@ -141,6 +150,9 @@ fn an_expand_with_other_readers_is_kept() {
 /// block, so no `(rep, len)` reads it and the `Expand` must be materialised.
 #[test]
 fn a_non_contiguous_broadcast_stays_expanded() {
+    if rlx_ir::env::skip_unless_device("wgpu", true, rlx_runtime::is_available(Device::Gpu)) {
+        return;
+    }
     let full = [2, 3, 4, 5];
     same_bits(
         "non-contiguous",

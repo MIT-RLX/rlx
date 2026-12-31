@@ -599,7 +599,7 @@ pub fn ensure_blas_threads(n: i32) {
 /// Only safe off the Rayon pool (nested MT BLAS × Rayon oversubscribes).
 #[inline]
 pub fn with_blas_threads<R>(n: i32, f: impl FnOnce() -> R) -> R {
-    if n <= 1 || rayon::current_thread_index().is_some() {
+    if n <= 1 || crate::pool::in_parallel() {
         return f();
     }
     set_blas_num_threads(n);
@@ -610,7 +610,7 @@ pub fn with_blas_threads<R>(n: i32, f: impl FnOnce() -> R) -> R {
 
 #[allow(non_snake_case, clippy::too_many_arguments)]
 #[inline]
-unsafe fn fb_cblas_sgemm(
+pub(crate) unsafe fn fb_cblas_sgemm(
     _order: i32,
     transa: i32,
     transb: i32,
@@ -654,8 +654,8 @@ unsafe fn fb_cblas_sgemm(
         return;
     }
 
-    #[cfg(feature = "portable-gemm")]
-    if !crate::config::portable() && m >= PORTABLE_GEMM_MIN_M && n > 0 && k > 0 {
+    #[cfg(rlx_cpu_blocked_gemm)]
+    if !crate::config::portable() && gemm_is_blocked(m, k, n) {
         unsafe {
             portable_gemm(
                 m, n, k, alpha, a, lda, trans_a, b, ldb, trans_b, beta, c, ldc,
@@ -869,6 +869,121 @@ pub(crate) unsafe fn sgemm_loops(
     c: *mut f32,
     ldc: usize,
 ) {
+    // A release build targets baseline x86-64, whose vectors are SSE2's four
+    // lanes. The same body compiled for wider ones gives the same bits: rustc
+    // never fuses the multiply and the add, and lanes do not interact.
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! wide {
+            ($name:ident, $feat:literal) => {
+                #[target_feature(enable = $feat)]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn $name(
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    alpha: f32,
+                    a: *const f32,
+                    lda: usize,
+                    trans_a: bool,
+                    b: *const f32,
+                    ldb: usize,
+                    trans_b: bool,
+                    beta: f32,
+                    c: *mut f32,
+                    ldc: usize,
+                ) {
+                    unsafe {
+                        sgemm_loops_body(
+                            m, n, k, alpha, a, lda, trans_a, b, ldb, trans_b, beta, c, ldc,
+                        )
+                    }
+                }
+            };
+        }
+        wide!(avx512, "avx512f");
+        wide!(avx2, "avx2");
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F just checked; the caller's contract otherwise.
+            return unsafe {
+                avx512(
+                    m, n, k, alpha, a, lda, trans_a, b, ldb, trans_b, beta, c, ldc,
+                )
+            };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 just checked; the caller's contract otherwise.
+            return unsafe {
+                avx2(
+                    m, n, k, alpha, a, lda, trans_a, b, ldb, trans_b, beta, c, ldc,
+                )
+            };
+        }
+    }
+    unsafe {
+        sgemm_loops_body(
+            m, n, k, alpha, a, lda, trans_a, b, ldb, trans_b, beta, c, ldc,
+        )
+    }
+}
+
+/// `c[j] = (((c[j] + av[0]·b[0][j]) + av[1]·b[1][j]) + …)` over `n` columns of
+/// four rows of B, `ldb` apart, fetching the rows two steps on.
+///
+/// # Safety
+/// Four rows of B and one of C, `n` columns each, are valid and do not overlap.
+#[inline(always)]
+unsafe fn add_4_rows(av: [f32; 4], b: *const f32, ldb: usize, c: *mut f32, n: usize) {
+    const W: usize = 16; // one cache line
+    let mut j = 0;
+    while j + W <= n {
+        #[cfg(target_arch = "x86_64")]
+        for q in 8..12 {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            // Past the end of B on the last rows: a prefetch never faults.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(q * ldb + j).cast()) };
+        }
+        unsafe {
+            let mut acc = c.add(j).cast::<[f32; W]>().read_unaligned();
+            for (q, &v) in av.iter().enumerate() {
+                let r = b.add(q * ldb + j).cast::<[f32; W]>().read_unaligned();
+                for (s, x) in acc.iter_mut().zip(r) {
+                    *s += v * x;
+                }
+            }
+            c.add(j).cast::<[f32; W]>().write_unaligned(acc);
+        }
+        j += W;
+    }
+    while j < n {
+        unsafe {
+            let mut s = *c.add(j);
+            for (q, &v) in av.iter().enumerate() {
+                s += v * *b.add(q * ldb + j);
+            }
+            *c.add(j) = s;
+        }
+        j += 1;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sgemm_loops_body(
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: *const f32,
+    lda: usize,
+    trans_a: bool,
+    b: *const f32,
+    ldb: usize,
+    trans_b: bool,
+    beta: f32,
+    c: *mut f32,
+    ldc: usize,
+) {
     // Fast path: the common NoTrans×NoTrans case, reordered i→p→j so the
     // inner j-loop is unit-stride in both B and C. The compiler
     // auto-vectorizes it (NEON / AVX) and it stays cache-resident — several×
@@ -889,16 +1004,33 @@ pub(crate) unsafe fn sgemm_loops(
                     unsafe { *crow.add(j) *= beta };
                 }
             }
-            for p in 0..k {
+            let row = |p: usize| {
                 let aip = alpha * unsafe { *a.add(i * lda + p) };
                 if aip == 0.0 {
-                    continue;
+                    return;
                 }
                 let brow = unsafe { b.add(p * ldb) };
                 for j in 0..n {
                     unsafe { *crow.add(j) += aip * *brow.add(j) };
                 }
+            };
+            // Four rows of B per pass over C, added in the same order as one
+            // at a time (so to the same bits): C is loaded and stored a quarter
+            // as often. B is usually a weight far larger than the cache and,
+            // split by columns over the pool, read a few lines per row — too
+            // few for the hardware prefetcher, hence the explicit one.
+            let mut p = 0;
+            while p + 4 <= k {
+                let av = [0, 1, 2, 3].map(|q| alpha * unsafe { *a.add(i * lda + p + q) });
+                if av.contains(&0.0) {
+                    (p..p + 4).for_each(row);
+                } else {
+                    // SAFETY: rows p..p + 4 of B and row i of C, n columns each.
+                    unsafe { add_4_rows(av, b.add(p * ldb), ldb, crow, n) };
+                }
+                p += 4;
             }
+            (p..k).for_each(row);
         }
         return;
     }
@@ -1038,8 +1170,24 @@ unsafe fn sme_strided(
 /// kernel: a decode-shaped `m=1` product is a stream over B, and the `gemm`
 /// crate's packing costs more than it saves (33 vs 21 GF/s at m=1, k=1024,
 /// n=3072 on three AVX2 cores).
-#[cfg(feature = "portable-gemm")]
+#[cfg(rlx_cpu_blocked_gemm)]
 const PORTABLE_GEMM_MIN_M: usize = 8;
+
+/// Below this many multiply-adds the loop nest wins at any shape: 8×16×8 ran
+/// 4.1 against 3.6 GMAC/s, 8×16×16 5.5 against 7.7 (AVX-512).
+#[cfg(rlx_cpu_blocked_gemm)]
+const PORTABLE_GEMM_MIN_MACS: usize = 2048;
+
+/// Whether a GEMM of this shape runs the blocked kernels.
+#[cfg(rlx_cpu_blocked_gemm)]
+pub(crate) fn gemm_is_blocked(m: usize, k: usize, n: usize) -> bool {
+    m >= PORTABLE_GEMM_MIN_M && m.saturating_mul(n).saturating_mul(k) >= PORTABLE_GEMM_MIN_MACS
+}
+
+/// Fewest multiply-adds worth spreading over the pool — the cutover
+/// [`prefer_par_sgemm`] uses for the split GEMMs.
+#[cfg(rlx_cpu_blocked_gemm)]
+const PORTABLE_GEMM_PAR_MACS: usize = 1_000_000;
 
 /// Row-major `C = alpha·op(A)·op(B) + beta·C` on the `gemm` crate, with the
 /// transposes expressed as strides. `gemm` computes `dst = α·dst + β·lhs·rhs`,
@@ -1050,7 +1198,7 @@ const PORTABLE_GEMM_MIN_M: usize = 8;
 ///
 /// # Safety
 /// Same contract as `cblas_sgemm`: the pointers cover the strided extents.
-#[cfg(feature = "portable-gemm")]
+#[cfg(rlx_cpu_blocked_gemm)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn portable_gemm(
     m: usize,
@@ -1078,7 +1226,10 @@ unsafe fn portable_gemm(
         (1, ldb as isize)
     };
     let workers = crate::pool::num_threads();
-    let par = if workers > 1 && rayon::current_thread_index().is_none() {
+    let par = if workers > 1
+        && !crate::pool::in_parallel()
+        && m.saturating_mul(k).saturating_mul(n) >= PORTABLE_GEMM_PAR_MACS
+    {
         gemm::Parallelism::Rayon(workers)
     } else {
         gemm::Parallelism::None
@@ -3593,6 +3744,11 @@ pub fn sgemm_accumulate_auto(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: u
         sgemv_t(b, a, c, k, n, 1.0, 1.0);
         return;
     }
+    #[cfg(rlx_cpu_blocked_gemm)]
+    if splits_rows(m, k, n) {
+        row_by_rows(a, b, c, k, n, true);
+        return;
+    }
     // Defined below with `par_sgemm`; call via the public name once both are
     // in scope (same module — order-independent). Prefer parallel when large.
     if prefer_par_sgemm(m, k, n) {
@@ -4049,6 +4205,11 @@ pub fn sgemm_auto(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: us
         // oversubscribed Rayon elementwise (BinaryFull ~5×). Keep
         // `with_blas_threads` for explicit callers.
         let _ = flops;
+        #[cfg(rlx_cpu_blocked_gemm)]
+        if splits_rows(m, k, n) {
+            row_by_rows(a, b, c, k, n, false);
+            return;
+        }
         if prefer_par_sgemm(m, k, n) {
             par_sgemm(a, b, c, m, k, n);
         } else {
@@ -4158,6 +4319,161 @@ fn prefer_par_sgemm(m: usize, k: usize, n: usize) -> bool {
     m.max(n) >= workers.saturating_mul(8)
 }
 
+/// `c = a·B (+ c)` for one row `a`, B's rows shared out between the workers:
+/// each sums its rows into a vector of its own, and those are added up.
+///
+/// The column split of [`par_sgemm`] makes every worker step over a whole row
+/// of B, often a page, to reach the next piece of its strip. Here it reads B
+/// straight through. GPT-2's 48 products per token took 13.6 ms against 18.1,
+/// where reading the weights takes 8.5. The parts do not depend on the number
+/// of workers, so neither does the result.
+///
+/// For the shapes [`splits_rows`] accepts.
+#[cfg(rlx_cpu_blocked_gemm)]
+fn row_by_rows(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize, add: bool) {
+    let (a, b, c) = (&a[..k], &b[..k * n], &mut c[..n]);
+    // Whole groups of the four rows `add_4_rows` takes at once.
+    let step = k.div_ceil(ROW_PARTS).next_multiple_of(4);
+    let parts = k.div_ceil(step);
+    let mut sums = vec![0f32; parts * n];
+    crate::pool::par_chunks_mut(&mut sums, n, 1, |p, sum| {
+        let (k0, k1) = (p * step, ((p + 1) * step).min(k));
+        sgemm(&a[k0..k1], &b[k0 * n..k1 * n], sum, 1, k1 - k0, n);
+    });
+    if !add {
+        c.fill(0.0);
+    }
+    for sum in sums.chunks_exact(n) {
+        for (c, s) in c.iter_mut().zip(sum) {
+            *c += s;
+        }
+    }
+}
+
+#[cfg(rlx_cpu_blocked_gemm)]
+const ROW_PARTS: usize = 8;
+
+/// Whether an `m`-row product goes through [`row_by_rows`]. Not with few
+/// multiply-adds, nor for a B much wider than tall (adding up the sums then
+/// costs more than the strides), nor inside the pool, nor on a host quick to
+/// wake its workers, where it was not measured.
+#[cfg(rlx_cpu_blocked_gemm)]
+fn splits_rows(m: usize, k: usize, n: usize) -> bool {
+    m == 1
+        && k.saturating_mul(n) >= 500_000
+        && k >= 64 * ROW_PARTS
+        && n >= 64
+        && n <= 4 * k
+        && crate::pool::slow_host()
+        && crate::pool::num_threads() >= 4
+        && !crate::pool::in_parallel()
+        && !rlx_ir::reproducible::reproducible()
+}
+
+/// How many tasks to split a GEMM of `macs` multiply-adds into: one per
+/// worker, except on a host that is slow to wake them ([`crate::warm`]). There
+/// a task has to be worth its hand-off — a 1024×1024 matrix-vector product ran
+/// up to twice as fast in 4 tasks as in 16.
+fn split_workers(macs: u64) -> usize {
+    let workers = crate::pool::num_threads();
+    if crate::pool::slow_host() {
+        return workers.min((macs >> 18).max(2) as usize);
+    }
+    workers
+}
+
+/// `C = A·B + beta·C` in column strips the workers claim one by one
+/// ([`crate::pool::par_claim`]): the split for hosts slow to wake their
+/// workers, where a fixed share per worker waits for the slowest vCPU.
+///
+/// Strips span up to 512 rows, so a packed strip of B (which stays in L2) is
+/// used that often. On a 1024×3072 B, 8 cores: 5 ms against 9 ms for the
+/// fixed 4×4 grid at 512 rows, 1.4 against 2.0 ms at 128.
+///
+/// Under 64 rows the `gemm` crate reads B where it lies, a few lines from each
+/// of its rows, which the hardware prefetcher does not follow. There the strip
+/// is first copied together with explicit prefetches, in blocks that stay in
+/// L2: 32 rows ran 2.5 times as fast. From 64 rows on it packs B itself.
+#[cfg(rlx_cpu_blocked_gemm)]
+fn claimed_sgemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, beta: f32) {
+    const ROWS: usize = 512;
+    // Fewer rows than this: copy the strip, DEPTH rows of B at a time.
+    const COPY_BELOW: usize = 64;
+    const DEPTH: usize = 512;
+    let width = n
+        .div_ceil(crate::pool::num_threads())
+        .next_multiple_of(16)
+        .clamp(64, 128);
+    let (rows, cols) = (m.div_ceil(ROWS), n.div_ceil(width));
+    let copy = m < COPY_BELOW;
+    let depth = if copy { DEPTH } else { k };
+    let (a, b, c) = (
+        a.as_ptr() as usize,
+        b.as_ptr() as usize,
+        c.as_mut_ptr() as usize,
+    );
+    crate::pool::par_claim(rows * cols, &|t| {
+        let (m0, n0) = (t / cols * ROWS, t % cols * width);
+        let w = width.min(n - n0);
+        let mut strip = Vec::new();
+        for k0 in (0..k).step_by(depth) {
+            let kb = depth.min(k - k0);
+            // SAFETY: tiles are disjoint in C and inside the checked extents.
+            unsafe {
+                let (mut bp, mut ldb) = ((b as *const f32).add(k0 * n + n0), n);
+                if copy {
+                    copy_strip(bp, n, kb, w, &mut strip);
+                    (bp, ldb) = (strip.as_ptr(), w);
+                }
+                cblas_sgemm(
+                    101,
+                    111,
+                    111,
+                    ROWS.min(m - m0) as i32,
+                    w as i32,
+                    kb as i32,
+                    1.0,
+                    (a as *const f32).add(m0 * k + k0),
+                    k as i32,
+                    bp,
+                    ldb as i32,
+                    if k0 == 0 { beta } else { 1.0 },
+                    (c as *mut f32).add(m0 * n + n0),
+                    n as i32,
+                );
+            }
+        }
+    });
+}
+
+/// `rows` rows of `w` floats, `stride` apart, packed together into `out`.
+///
+/// # Safety
+/// Every row is readable.
+#[cfg(rlx_cpu_blocked_gemm)]
+unsafe fn copy_strip(src: *const f32, stride: usize, rows: usize, w: usize, out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(rows * w);
+    for p in 0..rows {
+        #[cfg(target_arch = "x86_64")]
+        for j in (0..w).step_by(16) {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            // Past the end of B on the last rows: a prefetch never faults.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(src.wrapping_add((p + 8) * stride + j).cast()) };
+        }
+        // SAFETY: the caller's contract.
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(src.add(p * stride), w) });
+    }
+}
+
+/// Whether a split GEMM goes through [`claimed_sgemm`]. Not below the blocked
+/// kernels' row count (a decode step streams B once, whatever the tiles), nor
+/// for a C too narrow to give every worker a strip.
+#[cfg(rlx_cpu_blocked_gemm)]
+fn claims_tiles(m: usize, n: usize) -> bool {
+    crate::pool::slow_host() && m >= PORTABLE_GEMM_MIN_M && n >= 32 * crate::pool::num_threads()
+}
+
 /// Parallel sgemm: split across Rayon workers, each calling single-threaded
 /// CBLAS (see [`limit_inner_threads`]).
 ///
@@ -4166,15 +4482,19 @@ fn prefer_par_sgemm(m: usize, k: usize, n: usize) -> bool {
 /// B-panel instead of re-reading the full shared operand.
 pub fn par_sgemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     alias_check("par_sgemm", a, b, c, m, k, n);
-    let workers = crate::pool::num_threads();
     if !prefer_par_sgemm(m, k, n) {
         sgemm(a, b, c, m, k, n);
         return;
+    }
+    #[cfg(rlx_cpu_blocked_gemm)]
+    if claims_tiles(m, n) {
+        return claimed_sgemm(a, b, c, m, k, n, 0.0);
     }
     let a_addr = a.as_ptr() as usize;
     let b_addr = b.as_ptr() as usize;
     let c_addr = c.as_mut_ptr() as usize;
     let flops = (m as u64).saturating_mul(k as u64).saturating_mul(n as u64);
+    let workers = split_workers(flops);
 
     // 2-D tiling when both output axes are wide enough for a grid.
     if m >= 256 && n >= 256 && flops >= 200_000_000 {
@@ -4285,15 +4605,19 @@ pub fn par_sgemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
 /// Parallel accumulate GEMM: same split as [`par_sgemm`] but β = 1 (add into C).
 pub fn par_sgemm_accumulate(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     alias_check("par_sgemm_accumulate", a, b, c, m, k, n);
-    let workers = crate::pool::num_threads();
     if !prefer_par_sgemm(m, k, n) {
         sgemm_accumulate(a, b, c, m, k, n);
         return;
+    }
+    #[cfg(rlx_cpu_blocked_gemm)]
+    if claims_tiles(m, n) {
+        return claimed_sgemm(a, b, c, m, k, n, 1.0);
     }
     let a_addr = a.as_ptr() as usize;
     let b_addr = b.as_ptr() as usize;
     let c_addr = c.as_mut_ptr() as usize;
     let flops = (m as u64).saturating_mul(k as u64).saturating_mul(n as u64);
+    let workers = split_workers(flops);
 
     if m >= 256 && n >= 256 && flops >= 200_000_000 {
         let tiles_m = ((workers as f64).sqrt().round() as usize).clamp(2, 8);
@@ -4450,7 +4774,7 @@ pub fn par_sgemm_bias(
     n: usize,
 ) {
     alias_check("par_sgemm_bias", a, b, c, m, k, n);
-    let workers = crate::pool::num_threads();
+    let workers = split_workers((m as u64).saturating_mul(k as u64).saturating_mul(n as u64));
     if !prefer_par_sgemm(m, k, n) {
         sgemm_bias(a, b, bias, c, m, k, n);
         return;
@@ -5511,6 +5835,122 @@ mod fallback_gemm_tests {
         }
     }
 
+    /// Every strip and depth block of `claimed_sgemm` lands once and in place,
+    /// on both sides of its copy cutoff and across its row limit.
+    #[cfg(rlx_cpu_blocked_gemm)]
+    #[test]
+    fn claimed_strips_match_a_plain_product() {
+        for (m, k, n) in [(8, 700, 530), (63, 1100, 96), (64, 90, 777), (515, 33, 140)] {
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 37 % 101) as f32) / 50.0 - 1.0)
+                .collect();
+            let b: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 53 % 211) as f32) / 105.0 - 1.0)
+                .collect();
+            for beta in [0.0f32, 1.0] {
+                let c0: Vec<f32> = (0..m * n).map(|i| (i % 9) as f32).collect();
+                let mut got = c0.clone();
+                claimed_sgemm(&a, &b, &mut got, m, k, n, beta);
+                for i in (0..m).step_by(7).chain([m - 1]) {
+                    for j in 0..n {
+                        let dot: f64 = (0..k)
+                            .map(|p| f64::from(a[i * k + p]) * f64::from(b[p * n + j]))
+                            .sum();
+                        let want = dot + f64::from(beta * c0[i * n + j]);
+                        let d = (f64::from(got[i * n + j]) - want).abs();
+                        assert!(
+                            d < 1e-3,
+                            "m{m} k{k} n{n} beta{beta} [{i},{j}]: off by {d:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every row of B counts once in `row_by_rows`, with a short last part too.
+    #[cfg(rlx_cpu_blocked_gemm)]
+    #[test]
+    fn shared_out_rows_match_a_plain_product() {
+        for (k, n) in [(768, 768), (3072, 170), (517, 1001), (9, 64)] {
+            let a: Vec<f32> = (0..k)
+                .map(|i| ((i * 37 % 101) as f32) / 50.0 - 1.0)
+                .collect();
+            let b: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 53 % 211) as f32) / 105.0 - 1.0)
+                .collect();
+            for add in [false, true] {
+                let c0: Vec<f32> = (0..n).map(|i| (i % 9) as f32).collect();
+                let mut got = c0.clone();
+                row_by_rows(&a, &b, &mut got, k, n, add);
+                for j in 0..n {
+                    let dot: f64 = (0..k)
+                        .map(|p| f64::from(a[p]) * f64::from(b[p * n + j]))
+                        .sum();
+                    let want = dot + if add { f64::from(c0[j]) } else { 0.0 };
+                    let d = (f64::from(got[j]) - want).abs();
+                    assert!(d < 1e-3, "k{k} n{n} add {add} [{j}]: off by {d:e}");
+                }
+            }
+        }
+    }
+
+    /// `add_4_rows` gives the bits of adding one row of B at a time, and keeps
+    /// skipping a zero in A (whose row of B may hold an Inf).
+    #[test]
+    fn four_row_passes_match_one_row_at_a_time() {
+        for (m, k, n) in [
+            (1usize, 1usize, 5usize),
+            (1, 9, 40),
+            (3, 14, 16),
+            (2, 32, 67),
+        ] {
+            let mut a: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 37 % 101) as f32) / 7.3 - 6.1)
+                .collect();
+            let mut b: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 53 % 211) as f32) / 9.7 - 11.3)
+                .collect();
+            if k > 6 {
+                (0..m).for_each(|i| a[i * k + 5] = 0.0);
+                b[5 * n + 3] = f32::INFINITY;
+            }
+            for beta in [0.0f32, 1.0, -0.5] {
+                let c0: Vec<f32> = (0..m * n).map(|i| i as f32 * 0.3 - 2.0).collect();
+                let (mut want, mut got) = (c0.clone(), c0);
+                for i in 0..m {
+                    let row = &mut want[i * n..(i + 1) * n];
+                    row.iter_mut()
+                        .for_each(|v| *v = if beta == 0.0 { 0.0 } else { *v * beta });
+                    for p in (0..k).filter(|p| a[i * k + p] != 0.0) {
+                        for (v, w) in row.iter_mut().zip(&b[p * n..]) {
+                            *v += a[i * k + p] * w;
+                        }
+                    }
+                }
+                unsafe {
+                    sgemm_loops(
+                        m,
+                        n,
+                        k,
+                        1.0,
+                        a.as_ptr(),
+                        k,
+                        false,
+                        b.as_ptr(),
+                        n,
+                        false,
+                        beta,
+                        got.as_mut_ptr(),
+                        n,
+                    )
+                };
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&want), bits(&got), "m{m} k{k} n{n} beta{beta}");
+            }
+        }
+    }
+
     #[test]
     fn transposed_fallback_matches_the_scalar_loop_bit_for_bit() {
         let mut x = 0x2545_f491u32;
@@ -5567,9 +6007,9 @@ mod fallback_gemm_tests {
                     // to blocked kernels with another summation order: those
                     // shapes get an error bound (k terms of |a||b| <= 1, one
                     // f32 rounding each), the loop-nest shapes stay bit-exact.
-                    #[cfg(feature = "portable-gemm")]
-                    let exact = m < PORTABLE_GEMM_MIN_M;
-                    #[cfg(not(feature = "portable-gemm"))]
+                    #[cfg(rlx_cpu_blocked_gemm)]
+                    let exact = m < PORTABLE_GEMM_MIN_M || m * n * k < PORTABLE_GEMM_MIN_MACS;
+                    #[cfg(not(rlx_cpu_blocked_gemm))]
                     let exact = true;
                     for i in 0..m {
                         for j in 0..n {

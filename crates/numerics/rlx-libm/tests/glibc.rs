@@ -257,6 +257,9 @@ fn c_erfc(x: f64) -> f64 {
 
 #[test]
 fn erfc_matches_glibc() {
+    if sys::glibc_before(2, 42) {
+        return;
+    }
     for (name, lo, hi) in [
         ("negative", -6.0, 0.0),
         ("small", 0.0, 0.0625),
@@ -292,6 +295,9 @@ fn erfc_matches_glibc() {
 #[cfg(feature = "std")]
 #[test]
 fn erfc_hard_cases_match_glibc() {
+    if sys::glibc_before(2, 42) {
+        return;
+    }
     let xs = rlx_libm::erfc_hard_cases();
     let bad: Vec<f64> = xs
         .iter()
