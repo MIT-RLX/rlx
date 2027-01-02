@@ -776,6 +776,23 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Whether [`Self::set_param`] has somewhere to write `name`: the graph
+    /// as compiled still holds a param of that name. `None` on a backend that
+    /// does not say. `set_param` ignores a name it has no storage for, so a
+    /// caller replacing weights in a live executable asks this first.
+    fn has_param(&self, name: &str) -> Option<bool> {
+        let _ = name;
+        None
+    }
+
+    /// Make [`Self::set_param`] write every param from now on, including one
+    /// whose storage is shared with another executable that filled it
+    /// (CUDA, ROCm: such an upload is otherwise skipped as a repeat of the
+    /// same bytes). For replacing weights in live executables, where the
+    /// bytes are new and the executable that first uploaded them may be
+    /// gone. A no-op where `set_param` always writes.
+    fn allow_param_overwrite(&mut self) {}
+
     /// Where this executable's memory went, on backends that report it.
     fn memory_stats(&self) -> Option<MemoryStats> {
         None

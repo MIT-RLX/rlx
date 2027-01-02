@@ -62,6 +62,25 @@ impl RocmExecutable {
         true
     }
 
+    /// Whether [`Self::set_param`] has somewhere to write `name`: a part of
+    /// a weight pack or an arena slot. It ignores any other name.
+    pub fn has_param(&self, name: &str) -> bool {
+        self.pack_parts.contains_key(name)
+            || self
+                .param_offsets
+                .get(name)
+                .is_some_and(|&id| self.arena.has(id))
+    }
+
+    /// Upload every param from now on, including those resident in the
+    /// shared param region, whose upload is otherwise skipped as a repeat of
+    /// the bytes an earlier executable sent. For replacing weights: the
+    /// bytes are new, and they land on the pages every executable of the
+    /// scope maps.
+    pub fn allow_param_overwrite(&mut self) {
+        self.arena.shared_skip_upload.clear();
+    }
+
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
         let _device = crate::device::device_lock();
         self.invalidate_static_weight_packs();

@@ -1149,6 +1149,21 @@ impl CompiledGraph {
         ok
     }
 
+    /// Whether [`Self::set_param`] has somewhere to write `name` in the
+    /// graph as compiled; `None` when the backend does not say. For
+    /// replacing weights in a live graph, where a name the backend has no
+    /// storage for would be ignored without a word.
+    pub fn has_param(&self, name: &str) -> Option<bool> {
+        self.inner.has_param(name)
+    }
+
+    /// Make [`Self::set_param`] write every param from now on, including
+    /// weights shared with another executable, whose upload some backends
+    /// skip as a repeat. Call before replacing weights in a live graph.
+    pub fn allow_param_overwrite(&mut self) {
+        self.inner.allow_param_overwrite();
+    }
+
     /// Whether param `name` already holds its values (a weight shared with
     /// an executable that bound it): a binder may skip it.
     pub fn param_already_set(&self, name: &str) -> bool {

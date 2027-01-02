@@ -952,6 +952,11 @@ impl ExecutableGraph for CpuExecutable {
         self.shared_present.contains(name)
     }
 
+    fn has_param(&self, name: &str) -> Option<bool> {
+        // Where `set_param` writes: the param's arena slot.
+        Some(self.param_ids.get(name).is_some_and(|&id| self.arena.has_buffer(id)))
+    }
+
     fn capabilities(&self) -> crate::ExecutableCapabilities {
         crate::ExecutableCapabilities {
             clone: true,

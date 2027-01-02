@@ -126,6 +126,17 @@ impl MetalExecutable {
         false
     }
 
+    /// Whether [`Self::set_param`] would write `name` somewhere: a part of a
+    /// weight pack, a slot of the weight buffer, or an arena buffer. It
+    /// ignores any other name.
+    pub fn has_param(&self, name: &str) -> bool {
+        self.pack_parts.contains_key(name)
+            || self
+                .param_ids
+                .get(name)
+                .is_some_and(|id| self.weight_slots.contains_key(id) || self.arena.has_buffer(*id))
+    }
+
     /// Whether param `name`'s weight slot is mapped from another
     /// executable's copy (`crate::shared_weights`): its values are there.
     pub fn param_already_set(&self, name: &str) -> bool {

@@ -94,6 +94,12 @@ impl ExecutableGraph for CudaExecutableWrapper {
     fn set_param(&mut self, name: &str, data: &[f32]) {
         self.inner.set_param(name, data);
     }
+    fn has_param(&self, name: &str) -> Option<bool> {
+        Some(self.inner.has_param(name))
+    }
+    fn allow_param_overwrite(&mut self) {
+        self.inner.allow_param_overwrite();
+    }
     fn run(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
         self.inner.run(inputs)
     }

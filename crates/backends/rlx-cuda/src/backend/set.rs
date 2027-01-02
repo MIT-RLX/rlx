@@ -118,6 +118,23 @@ impl CudaExecutable {
         self.static_once_done = false;
     }
 
+    /// Whether [`Self::set_param`] has a slot to write `name` to. It
+    /// ignores any other name.
+    pub fn has_param(&self, name: &str) -> bool {
+        self.param_offsets
+            .get(name)
+            .is_some_and(|&id| self.arena.has(id))
+    }
+
+    /// Upload every param from now on, including those resident in the
+    /// shared param region, whose upload is otherwise skipped as a repeat of
+    /// the bytes an earlier executable sent. For replacing weights: the
+    /// bytes are new, and they land on the pages every executable of the
+    /// scope maps.
+    pub fn allow_param_overwrite(&mut self) {
+        self.arena.shared_skip_upload.clear();
+    }
+
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
         self.invalidate_static_weight_packs();
         let diag = rlx_ir::env::flag("RLX_CUDA_INPUT_DIAG");

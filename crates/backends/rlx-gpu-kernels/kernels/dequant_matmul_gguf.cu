@@ -1095,7 +1095,7 @@ __device__ __forceinline__ void q4k_gemv(
             float sum = acc[r];
             #pragma unroll
             for (unsigned int s = 16u; s > 0u; s >>= 1u) {
-                sum += __shfl_down_sync(RLX_SHFL_ALL_LANES, sum, s, 32);
+                sum += RLX_SHFL_DOWN(sum, s);
             }
             if (lane == 0u) arena[out_off + (unsigned long long)r * n + j] = sum;
         }

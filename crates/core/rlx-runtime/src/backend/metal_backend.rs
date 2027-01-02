@@ -318,6 +318,10 @@ impl ExecutableGraph for MetalExecutableWrapper {
         self.inner.param_already_set(name)
     }
 
+    fn has_param(&self, name: &str) -> Option<bool> {
+        Some(self.inner.has_param(name))
+    }
+
     fn memory_stats(&self) -> Option<super::MemoryStats> {
         let s = self.inner.memory_stats();
         Some(super::MemoryStats {
